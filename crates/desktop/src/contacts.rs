@@ -102,7 +102,8 @@ fn list(ui: &mut Ui, m: &mut Model, p: Palette, notice: f32) -> Option<Choice> {
 }
 
 fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -> bool {
-    let name = name.unwrap_or(UNNAMED);
+    let hide = p.streamer.elsewhere(peer, None);
+    let name = hide.name(name.unwrap_or(UNNAMED));
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW));
     let id = egui::Id::unique(("contact", m.scope, peer));
     let opening = m.contacts.opening() == Some(peer);
@@ -124,7 +125,13 @@ fn entry(ui: &mut Ui, m: &Model, peer: PeerId, name: Option<&str>, p: Palette) -
     }
     let radius = 19.;
     let center = pos2(r.left() + radius + 7., r.center().y);
-    crate::chats::avatar(ui, center, radius, peer, name, p);
+    if hide.avatar {
+        crate::streamer::avatar(ui, center, radius, p);
+    } else {
+        // The letter would tell the first one of a hidden name.
+        let title = if hide.name { "" } else { name };
+        crate::chats::avatar(ui, center, radius, peer, title, p);
+    }
     let x = center.x + radius + 11.;
     let painter = ui.painter_at(egui::Rect::from_min_max(
         pos2(x, r.top()),

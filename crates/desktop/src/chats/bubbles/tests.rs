@@ -8,7 +8,7 @@ use crate::{
 };
 use eframe::egui::{self, Context, Pos2};
 use jiff::tz::TimeZone;
-use oblique_telegram::{AccountId, MessageId, PeerId, Scope};
+use oblique_telegram::{AccountId, Author, Byline, Event, MessageId, PeerId, Scope, TextKind};
 
 const PEER: PeerId = PeerId(1);
 
@@ -27,7 +27,7 @@ fn model() -> Model {
 }
 
 #[test]
-fn only_known_direct_text_senders_join_across_uninterrupted_local_history() {
+fn only_one_known_author_joins_across_uninterrupted_local_history() {
     let m = model();
     let mut earlier = m.timelines[&PEER].rows[0].clone();
     let mut later = m.timelines[&PEER].rows[1].clone();
@@ -44,6 +44,8 @@ fn only_known_direct_text_senders_join_across_uninterrupted_local_history() {
     later.date = 1_899;
     assert!(!joined(&earlier, &later, &markers));
     later.outgoing = false;
+    assert!(!joined(&earlier, &later, &markers));
+    later.byline = earlier.byline.clone();
     assert!(joined(&earlier, &later, &markers));
     markers.read = Some(earlier.id);
     assert!(!joined(&earlier, &later, &markers));
@@ -57,28 +59,173 @@ fn only_known_direct_text_senders_join_across_uninterrupted_local_history() {
     let zone = TimeZone::fixed(jiff::tz::offset(3));
     markers.zone = &zone;
     assert!(joined(&earlier, &later, &markers));
-    for (a, b) in [(1, 2), (-34, -34), (-1_000_000_000_007, -1_000_000_000_007)] {
+    for (a, b, same) in [(1, 2, false), (-34, -34, true), (-34, -35, false)] {
         earlier.peer = PeerId(a);
         later.peer = PeerId(b);
-        assert!(!joined(&earlier, &later, &markers));
+        assert_eq!(joined(&earlier, &later, &markers), same);
     }
     earlier.peer = PEER;
     later.peer = PEER;
-    for kind in [TextKind::Other, TextKind::Acknowledged] {
-        later.text_kind = kind;
-        assert!(!joined(&earlier, &later, &markers));
-        let geometry = shape(
-            &later,
-            false,
-            false,
-            markers.palette.bubble_radius,
-            Theme::default(),
-        );
-        assert_eq!(geometry.corners, markers.palette.bubble_radius.into());
+    // Captions, forwards and files belong to a group like any other row.
+    later.text_kind = TextKind::Other;
+    assert!(joined(&earlier, &later, &markers));
+    // A caption above its picture still joins, buttons of a bot do not.
+    earlier.byline.end = RowEnd::Media;
+    assert!(joined(&earlier, &later, &markers));
+    earlier.byline.end = RowEnd::Buttons;
+    assert!(!joined(&earlier, &later, &markers));
+    earlier.byline.end = RowEnd::Text;
+    // An unknown author never joins, not even another unknown one.
+    for row in [&mut earlier, &mut later] {
+        row.byline.group = 0;
     }
-    later.text_kind = TextKind::Plain;
+    assert!(!joined(&earlier, &later, &markers));
+    for row in [&mut earlier, &mut later] {
+        row.byline.group = 5;
+    }
+    assert!(joined(&earlier, &later, &markers));
+    // A sent row waits for the server's date.
+    later.date = 0;
+    assert!(!joined(&earlier, &later, &markers));
+    later.date = earlier.date;
     later.id = MessageId(0);
     assert!(!joined(&earlier, &later, &markers));
+}
+
+#[test]
+fn only_text_at_the_bottom_of_a_group_has_a_tail() {
+    let mut row = model().timelines[&PEER].rows[0].clone();
+    let radius = Theme::default().palette(false).bubble_radius;
+    let tail = |row: &Message, joined_below| {
+        let theme = Theme {
+            mode: Mode::Classic,
+            ..Default::default()
+        };
+        shape(row, false, joined_below, radius, theme).pointed
+    };
+    for kind in [TextKind::Plain, TextKind::Other, TextKind::Acknowledged] {
+        row.text_kind = kind;
+        assert!(tail(&row, false) && !tail(&row, true));
+    }
+    for end in [RowEnd::Media, RowEnd::Buttons] {
+        row.byline.end = end;
+        assert!(!tail(&row, false));
+    }
+}
+
+#[test]
+fn a_group_shows_each_author_once_inside_the_bubble() {
+    const GROUP: PeerId = PeerId(-1_000_000_000_042);
+    let long = "Очень длинное имя участника ".repeat(9);
+    let mut m = model();
+    let mut dialog = m.dialogs[0].clone();
+    dialog.peer = GROUP;
+    m.ingest(
+        m.scope,
+        Event::Dialogs {
+            archived: false,
+            dialogs: vec![dialog],
+            more: false,
+        },
+    );
+    let author = |name: &str, color| {
+        Some(Author {
+            name: name.into(),
+            color,
+        })
+    };
+    let rows = [
+        (3, author("Анна", 2)),
+        (3, author("Анна", 2)),
+        (4, author(&long, 5)),
+        (5, None),
+        (6, author("", 1)),
+    ];
+    let messages = rows
+        .into_iter()
+        .zip(1..)
+        .map(|((group, author), id)| Message {
+            peer: GROUP,
+            id: MessageId(id),
+            text: format!("Текст {id}"),
+            text_kind: TextKind::Plain,
+            outgoing: group == 5,
+            date: 1_800_000_000 + id,
+            edited: false,
+            document: None,
+            byline: Byline {
+                group,
+                author,
+                end: RowEnd::Text,
+            },
+        })
+        .collect();
+    m.open(GROUP);
+    fixture::history(&mut m, GROUP, None, messages);
+    m.timelines.get_mut(&GROUP).unwrap().passive = true;
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 640.));
+    for mode in Mode::ALL {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut settings = Settings::default();
+        settings.theme.mode = mode;
+        let p = settings.theme.palette(false);
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let frame = ctx.run_ui(input, |ui| {
+            p.apply(ui);
+            chats::render(ui, &mut m, &mut settings, p, &mut Default::default());
+        });
+        let text = |wanted: &str| -> Vec<_> {
+            let texts = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == wanted => Some((
+                    t.visual_bounding_rect(),
+                    t.galley.job.sections[0].format.color,
+                )),
+                _ => None,
+            });
+            texts.collect()
+        };
+        let bubble = |inside: Rect| {
+            let rects = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == p.incoming.fill && r.rect.contains(inside.center()) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            });
+            rects.min_by(|a, b| a.area().total_cmp(&b.area())).unwrap()
+        };
+        let anna = text("Анна");
+        assert_eq!(anna.len(), 1, "{mode:?}");
+        assert_eq!(anna[0].1, p.names[2]);
+        let body = text("Текст 1")[0].0;
+        assert!(anna[0].0.max.y <= body.min.y);
+        assert_eq!(bubble(anna[0].0), bubble(body));
+        // A long name is cut inside the bubble instead of widening it.
+        let cut = text(long.trim_end());
+        let cut = if cut.is_empty() { text(&long) } else { cut };
+        assert_eq!((cut.len(), cut[0].1), (1, p.names[5]));
+        let shell = bubble(text("Текст 3")[0].0);
+        assert!(shell.contains_rect(cut[0].0) && screen.contains_rect(shell));
+        let nodes = &frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
+        let spoken = |wanted: &str| {
+            nodes
+                .iter()
+                .any(|(_, n)| [n.label(), n.value()].contains(&Some(wanted)))
+        };
+        assert!(spoken("Анна: Текст 1") && spoken("Анна: Текст 2"));
+        assert!(spoken("Текст 4") && spoken("Текст 5"));
+        frame.drop_without_applying_deltas();
+    }
 }
 
 #[test]
@@ -245,6 +392,7 @@ fn grouped_history() -> Model {
     t.passive = true;
     for row in &mut t.rows {
         row.outgoing = false;
+        row.byline.group = 1;
         row.edited = false;
         row.text = format!("ряд {}", row.id.0);
     }
@@ -395,4 +543,83 @@ fn promoting_wide_split_history_preserves_its_independent_anchor() {
     // after the move, this history is wider than the maximum bubble width.
     m.primary = m.secondary.take();
     draw(&mut m);
+}
+
+#[test]
+fn a_sent_row_joins_after_the_server_date_and_a_later_projection_wins() {
+    let mut m = model();
+    let own = m.timelines[&PEER].rows[2].clone();
+    assert!(own.outgoing);
+    let scope = m.scope;
+    let id = MessageId(own.id.0 + 1);
+    let send = |m: &mut Model| {
+        m.drafts.insert(PEER.0, "Ещё".into());
+        m.request_send(PEER);
+        for event in [
+            Event::Pending {
+                options: Default::default(),
+                request: Some(1),
+                peer: PEER,
+                random_id: 9,
+                text: "Ещё".into(),
+            },
+            Event::Sent {
+                peer: PEER,
+                random_id: 9,
+                id,
+            },
+        ] {
+            m.ingest(scope, event);
+        }
+    };
+    let dated = |date, group| Event::SentAt {
+        peer: PEER,
+        id,
+        date,
+        byline: Byline {
+            group,
+            ..Default::default()
+        },
+    };
+    send(&mut m);
+    let last = |m: &Model| m.timelines[&PEER].rows.back().unwrap().clone();
+    assert_eq!((last(&m).id, last(&m).date), (id, 0));
+    assert!(!can_join(&own, &last(&m)));
+    m.ingest(scope, dated(own.date + 5, own.byline.group));
+    assert_eq!(last(&m).date, own.date + 5);
+    assert!(can_join(&own, &last(&m)));
+    // Neither a repeated event nor a late one replaces known values.
+    m.ingest(scope, dated(1, 77));
+    assert_eq!(last(&m).date, own.date + 5);
+    let mut live = last(&m);
+    live.text_kind = TextKind::Plain;
+    live.edited = true;
+    live.date += 1;
+    m.ingest(scope, Event::Message(live.clone()));
+    m.ingest(scope, dated(1, 77));
+    assert!(last(&m) == live);
+}
+
+#[test]
+fn an_update_without_users_keeps_the_known_name_of_the_same_author() {
+    let mut m = model();
+    let named = |name: &str, group| Byline {
+        group,
+        author: Some(Author {
+            name: name.into(),
+            color: 3,
+        }),
+        end: RowEnd::Text,
+    };
+    let mut row = m.timelines[&PEER].rows[0].clone();
+    let mut update = |byline: Byline| {
+        row.byline = byline;
+        m.ingest(m.scope, Event::Message(row.clone()));
+        let rows = &m.timelines[&PEER].rows;
+        rows[0].byline.author.as_ref().unwrap().name.to_string()
+    };
+    assert_eq!(update(named("Анна", 3)), "Анна");
+    assert_eq!(update(named("", 3)), "Анна");
+    assert_eq!(update(named("Анна Ильина", 3)), "Анна Ильина");
+    assert_eq!(update(named("", 4)), "");
 }

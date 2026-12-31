@@ -4,6 +4,7 @@ use oblique_telegram::{Message, TextKind};
 
 fn row(peer: PeerId, n: i32) -> Message {
     Message {
+        byline: Default::default(),
         peer,
         id: MessageId(n),
         text: if n == 9 {
