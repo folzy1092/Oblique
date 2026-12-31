@@ -936,6 +936,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                         .iter()
                         .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
         });
+    if activate_history || jump.is_some() {
+        // Cancel before applying a ready scroll offset. Reaction hit testing
+        // below still decides whether the chat may become active for reads.
+        t.cancel_saved_anchor();
+    }
     // Search navigation is local and passive. Never insert sparse server
     // results into the continuous history or acknowledge unseen messages.
     let now = ui.input(|i| i.time);
@@ -983,8 +988,12 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         .stick_to_bottom(true)
         .auto_shrink([false, false]);
     let mut restoring = None;
-    if !t.loading
+    // The visible row is already loaded even if the worker has started
+    // another page. Apply the user's input to it immediately.
+    let rebasing_input = !t.restoring_saved && t.visible_while_restoring.is_some();
+    if (!t.loading || rebasing_input)
         && !t.rows.is_empty()
+        && !t.seeking_anchor()
         && std::mem::take(&mut t.restore)
         && let Some((anchor, offset)) = t.anchor
         && let Ok(index) = t.rows.binary_search_by_key(&anchor.0, |row| row.id.0)
@@ -1283,18 +1292,25 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         ui.set_height(t.heights.top(n));
     });
     if activate_history {
-        t.passive = false;
+        t.activate_history();
     }
     // Record the position after egui handles scrolling and bottom stickiness.
     // A split or resize can invalidate every earlier row's measured height.
     let y = scroll.state.clamped_offset().y;
     t.at_bottom = y + scroll.inner_rect.height() >= scroll.content_size.y - 0.5;
-    if !t.restore {
+    if !t.restore || t.restoring_saved {
         let first = t.heights.row(y);
-        t.anchor = t
+        let visible = t
             .rows
             .get(first)
             .map(|row| (row.id, (y - t.heights.top(first)).max(0.)));
+        if t.restore {
+            t.visible_while_restoring = visible;
+        } else {
+            t.restoring_saved = false;
+            t.visible_while_restoring = None;
+            t.anchor = visible;
+        }
     }
     if let Some(id) = reply {
         m.replies.insert(peer, id);
@@ -1601,11 +1617,14 @@ fn pane(
                             if was_transient || transient || awaiting {
                                 state.clear_undoer();
                             }
-                            if (response.clicked() || response.changed())
-                                && ui.input(active_window)
+                            if ui.input(active_window)
                                 && let Some(t) = m.timelines.get_mut(&peer)
                             {
-                                t.passive = false;
+                                if response.clicked() || response.changed() {
+                                    t.activate_history();
+                                } else if response.is_pointer_button_down_on() {
+                                    t.cancel_saved_anchor();
+                                }
                             }
                             if !transient
                                 && !awaiting

@@ -953,6 +953,12 @@ async fn channel_read_survives_temporary_failure_but_not_revocation() {
         assert!(events.try_recv().is_err());
         c.boxes.try_set_channel_state(CHANNEL, 500);
         c.process(packet(hint(None))).await.unwrap();
+        if error == Failure::Server {
+            assert!(c.boxes.get_channel_difference().is_none());
+            c.recovery
+                .promote(&mut c.boxes, Instant::now() + Duration::from_secs(6));
+            assert_eq!(c.boxes.get_channel_difference().unwrap().pts, 500);
+        }
         c.recover().await.unwrap();
         if error == Failure::Server {
             assert!(matches!(
