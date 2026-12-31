@@ -1258,6 +1258,8 @@ impl App {
                         self.start.opened();
                     }
                     Ok(Completion::Connected(client)) => {
+                        let closed = self.model.closed_sharing.iter().copied();
+                        client.closed(self.model.scope, closed);
                         self.client = Some(client);
                     }
                     Ok(Completion::Switched(selection)) => {

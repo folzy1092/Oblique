@@ -174,7 +174,7 @@ impl Model {
                     // Whatever the strip above the field can show.
                     match self.timelines.get(&peer).map(|t| t.original(*id)) {
                         Some(Original::Found(_)) => return true,
-                        Some(Original::Gone) => {
+                        Some(Original::Gone(_)) => {
                             "Исходное сообщение удалено. Выберите другой ответ или отмените ответ."
                         }
                         _ => "Исходное сообщение ещё загружается. Подождите или отмените ответ.",

@@ -412,7 +412,8 @@ fn an_answer_across_topics_of_one_group_can_be_followed() {
             let reply = reply(&m).unwrap();
             assert!(matches!(reply.to, Target::Here(MessageId(3))));
             // The answered message itself is newer than these words.
-            assert_eq!(reply.quote, None);
+            assert_eq!(reply.quote.as_deref(), text);
+            assert!(reply.spare);
         }
     }
 }

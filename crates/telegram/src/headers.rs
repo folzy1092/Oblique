@@ -35,6 +35,9 @@ pub struct Reply {
     pub to: Target,
     /// The part which the sender has chosen. It stands instead of the line.
     pub quote: Option<Box<str>>,
+    /// The sender has not chosen it. Telegram gives it for the case that the
+    /// message itself cannot be shown.
+    pub spare: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -68,6 +71,7 @@ impl Headers {
         let reply = Reply {
             to: Target::Here(to),
             quote: None,
+            spare: false,
         };
         Arc::new(Self {
             reply: Some(reply),
@@ -167,6 +171,7 @@ fn reply(m: &t::Message, names: &Names) -> Option<Reply> {
             return Some(Reply {
                 to: elsewhere(author, Kind::Story),
                 quote: None,
+                spare: false,
             });
         }
     };
@@ -210,17 +215,17 @@ fn reply(m: &t::Message, names: &Names) -> Option<Reply> {
             )
         }
     };
-    // Telegram fills in the text also if the sender has not chosen a part. It
-    // is needed only for a message which nobody can ask for.
-    let away = external && matches!(to, Target::Elsewhere(_));
+    // Telegram fills in the text of an external answer also if the sender has
+    // not chosen a part.
     let quote = header.quote_text.as_deref();
-    let quote = quote.filter(|_| header.quote || away).map(|text| {
+    let quote = quote.filter(|_| header.quote || external).map(|text| {
         let marks = entities::marks(text, header.quote_entities.as_ref());
         line(&marks.covered(text))
     });
     Some(Reply {
         to,
         quote: quote.filter(|text| !text.is_empty()),
+        spare: !header.quote,
     })
 }
 

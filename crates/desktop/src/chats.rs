@@ -1090,18 +1090,31 @@ fn header_click() -> egui::Id {
     egui::Id::unique("history-header-click")
 }
 
+/// Where a series of quick clicks has begun.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Series {
+    Header,
+    /// Each of them is a step of its own there.
+    Corner,
+}
+
+fn moved_by_click(ui: &Ui, series: Series) {
+    let now = ui.input(|i| i.time);
+    ui.data_mut(|d| d.insert_temp(header_click(), (now, series)));
+}
+
 /// A click on a header can move the history. The second click of the same
 /// gesture would then hit whatever is under the pointer now.
-fn header_echo(ui: &Ui) -> bool {
+fn header_echo(ui: &Ui) -> Option<Series> {
     let now = ui.input(|i| i.time);
-    let last = ui.data(|d| d.get_temp::<f64>(header_click()));
+    let last = ui.data(|d| d.get_temp::<(f64, Series)>(header_click()));
     let delay = ui.options(|o| o.input_options.max_double_click_delay);
-    let echo = last.is_some_and(|at| now - at < delay);
+    let (_, series) = last.filter(|(at, _)| now - at < delay)?;
     // An impatient person clicks more than twice.
-    if echo && ui.input(|i| i.pointer.primary_clicked()) {
-        ui.data_mut(|d| d.insert_temp(header_click(), now));
+    if ui.input(|i| i.pointer.primary_clicked()) {
+        moved_by_click(ui, series);
     }
-    echo
+    Some(series)
 }
 
 fn found_row(scope: Scope, peer: PeerId) -> egui::Id {
@@ -1141,7 +1154,7 @@ fn show_answered(
     if t.has(id) {
         t.leave_answer(answer, id, room);
         show_row(ctx, t, m.scope, peer, id);
-    } else if matches!(t.original(id), Original::Gone) {
+    } else if matches!(t.original(id), Original::Gone(_)) {
         m.say(crate::model::answered::GONE);
     } else {
         m.find(peer, crate::model::Find::Answered(id));
@@ -1180,7 +1193,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         return;
     };
     let now = ui.input(|i| i.time);
-    let echo = header_echo(ui);
+    let series = header_echo(ui);
+    let echo = series.is_some();
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) || t.search.answered() {
         t.passive = !t.returns.arriving;
@@ -1503,7 +1517,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 let header = ui.interact(link.rect, id, sense);
                 header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
                 if chosen(&header) && !menu {
-                    ui.data_mut(|d| d.insert_temp(header_click(), now));
+                    moved_by_click(ui, Series::Header);
                     answered = link.to.map(|to| (message.id, to));
                 }
                 match link.to {
@@ -1794,7 +1808,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         unread: first_unread,
         count: count.as_deref(),
         width: bubble_width,
-        deaf: echo || menu,
+        deaf: series == Some(Series::Header) || menu,
     };
     let room = corner::Room {
         width: bubble_width,
@@ -1820,7 +1834,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.activate_history();
         t.returns.arriving = true;
         // Another row can lie under the pointer now.
-        ui.data_mut(|d| d.insert_temp(header_click(), now));
+        moved_by_click(ui, Series::Corner);
         ui.ctx().request_repaint();
     }
     let older = older::wanted(ui, t, &scroll, wheel);

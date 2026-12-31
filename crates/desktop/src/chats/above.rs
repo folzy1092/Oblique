@@ -5,7 +5,10 @@
 //! The height is known before the answered message is, so that nothing moves
 //! when it comes.
 use crate::{
-    model::{Timeline, answered::Original},
+    model::{
+        Timeline,
+        answered::{Gone, Original},
+    },
     streamer::HIDDEN,
     theme::{Bubble, Palette},
 };
@@ -67,7 +70,7 @@ impl View<'_> {
         };
         match original {
             Original::Unknown => neutral(WAITING),
-            Original::Gone => neutral(GONE),
+            Original::Gone(_) => neutral(GONE),
             Original::Found(answered) => self.answered(answered, self.title),
         }
     }
@@ -164,9 +167,12 @@ pub(super) fn lay(
         one_line(ui, &[(before, colors.stamp), (&name, ink)], width)
     });
     let reply = above.reply.as_ref().map(|reply| {
+        // In another chat nobody can look for the message itself.
+        let mut missing = true;
         let (to, mut words) = match &reply.to {
             Target::Here(id) => {
                 let mut original = t.original(*id);
+                missing = matches!(original, Original::Gone(Gone::Missing));
                 if above.copied
                     && let Original::Found(answered) = &mut original
                 {
@@ -179,7 +185,7 @@ pub(super) fn lay(
         let width = width - INDENT;
         let mut lines = 2.;
         let mut quoted = None;
-        if let Some(quote) = &reply.quote {
+        if let Some(quote) = reply.quote.as_ref().filter(|_| missing || !reply.spare) {
             let mut job = LayoutJob::simple(quote.to_string(), FONT, colors.text, width);
             job.wrap.max_rows = 2;
             let galley = ui.painter().layout_job(job);
