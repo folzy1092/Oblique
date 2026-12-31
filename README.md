@@ -167,17 +167,30 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 ## Контакты
 
 Кнопка с адресной книгой на боковой панели открывает контакты текущего
-аккаунта Telegram. Список загружается при первом открытии, есть поиск по
-имени. Нажмите на контакт, чтобы перейти в его чат. Если чата ещё нет в
+аккаунта Telegram. Список загружается при первом открытии или вместе с панелью
+сведений личного чата, есть поиск по имени. Нажмите на контакт, чтобы перейти в его чат. Если чата ещё нет в
 загруженной части списка, Oblique запросит у Telegram только его и поставит
 строку после загруженных чатов. Если переписки ещё не было, откроется пустой
 чат, где можно написать первое сообщение. При ошибке на странице появится
 её причина и кнопка «Повторить». Сам Oblique запрос не повторяет.
 
+В том же поле можно найти человека по точному имени: `@имя`, `имя` или ссылка
+`t.me/имя`. Пока вы не нажмёте кнопку поиска, набранное не отправляется.
+Найденного человека или бота можно открыть в чате. Для группы и канала Oblique
+пока показывает только название.
+
+Добавить в контакты можно найденного человека или собеседника из панели
+сведений личного чата. Имя и фамилию перед добавлением можно изменить. Если
+ваши настройки скрывают номер телефона от этого человека, окно предложит его
+показать. По умолчанию эта отметка снята. Крестик в строке или клавиша Delete
+удаляет контакт после подтверждения, чат при этом остаётся. Если Telegram не
+подтвердил изменение, Oblique ничего не повторит сам: обновите список контактов.
+Если список не загружается, в сведениях чата есть **Проверить этот контакт**.
+
 Oblique не читает адресную книгу компьютера и не сохраняет список контактов на
-диск. Если вы запросили чат с контактом, его ID и ключ доступа без имени
+диск. Если вы запросили чат с человеком, его ID и ключ доступа без имени
 останутся в файле сеанса, как для любого загруженного чата, даже если вы затем
-выбрали другой. Время последнего посещения, добавление и удаление контактов
+выбрали другой. Время последнего посещения и добавление по номеру телефона
 пока недоступны.
 
 ## Быстрое переключение аккаунтов
@@ -390,15 +403,27 @@ Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
 The address book button in the side rail lists this account's Telegram
-contacts, with a search by name. Choosing a contact opens its chat. If the
+contacts, with a search by name. The details of a private chat load this list as
+well. Choosing a contact opens its chat. If the
 loaded part of the list does not contain that chat, Oblique asks Telegram for
 this one chat and puts it after the loaded ones. Without any messages yet, an
 empty chat opens for the first one. A failure is explained on the page and
-repeated only on request. Oblique never reads the computer's address book and
-keeps the contact list in memory only. Once you ask for a contact's chat, that
-person's ID and access key, without the name, stay in the session file as for
-any loaded chat, even if you then choose another one. Last seen times, adding
-and removing are not available.
+repeated only on request.
+
+The same field finds somebody by an exact public name: `@name`, `name` or a
+`t.me/name` link. Nothing typed leaves the computer until the search button is
+pressed. A person or a bot can then be opened as a chat. Groups and channels are
+only named, because opening them this way is not available yet. A person found
+this way, or the other side of an open private chat, can be added to contacts.
+The window shows the names, which can be changed. If your privacy settings hide
+your phone number from this person, it offers to show the number, and this choice
+is off at first. The cross in a contact's row or the Delete key removes one
+contact after a confirmation, and the chat stays. An unconfirmed change is never
+repeated by itself: Oblique calls the result unknown and offers to load the list
+again. If the list cannot be loaded, the details of the chat can check this person. Oblique never reads the computer's address book and keeps the contact list
+in memory only. Once you ask for a person's chat, that person's ID and access key,
+without the name, stay in the session file as for any loaded chat, even if you then
+choose another one. Last seen times and adding by phone number are not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded

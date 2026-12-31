@@ -1,5 +1,7 @@
-//! One read-only details view, docked when space allows and modal in a
-//! narrow window or split chat. It never queues a Telegram command.
+//! One details view, docked when space allows and modal in a narrow window or
+//! split chat. Drawing the details of a person asks for the contact list once
+//! per connection and queues no other command. The only action opens the window
+//! which adds or removes a contact.
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -155,6 +157,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
     let group = d.group.as_deref();
     let hide = p.streamer.elsewhere(peer, group);
     let mut jump = None;
+    let mut contact = None;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
@@ -215,6 +218,10 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 }
             });
             ui.add_space(16.);
+            if group.is_none() && peer.0 > 0 {
+                contact = crate::contacts::window::chat_button(ui, m, p, peer);
+                ui.add_space(8.);
+            }
             // File names and links come from the hidden messages.
             if hide.text {
                 shared::dismiss(ui.ctx());
@@ -239,6 +246,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 });
             }
         });
+    if let Some(wish) = contact {
+        crate::contacts::window::fulfil(m, peer, wish);
+    }
     if let Some(id) = jump {
         shared::jump(ui.ctx(), m, peer, id);
         return modal;
@@ -254,7 +264,19 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> boo
 }
 
 pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool) {
+    let returning = egui::Id::unique("details-return-focus");
     let Some((peer, opener)) = m.details.take() else {
+        // One frame later: until then the closed window still keeps the focus
+        // away from everything below it. The key which has closed the window
+        // would also press the button again while it is held down.
+        if !crate::chat_keys::held(ctx)
+            && let Some(opener) = ctx
+                .data_mut(|d| d.remove_temp::<Option<egui::Id>>(returning))
+                .flatten()
+        {
+            ctx.memory_mut(|mem| mem.request_focus(opener));
+            ctx.request_repaint();
+        }
         return;
     };
     if m.auth != Auth::Authorized
@@ -281,7 +303,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool)
         });
     if result.inner || result.should_close() {
         shared::dismiss(ctx);
-        ctx.memory_mut(|mem| mem.request_focus(opener));
+        ctx.data_mut(|d| d.insert_temp(returning, Some(opener)));
         ctx.request_repaint();
     } else {
         m.details = Some((peer, opener));

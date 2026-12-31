@@ -390,6 +390,7 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
         }
         // Do not snapshot the still-editable composer while the worker may
@@ -576,6 +577,7 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
         self.player = Default::default();
         forget_inputs(ctx);
@@ -740,12 +742,17 @@ impl App {
                     }),
                 ),
                 Command::Contacts { request } => {
-                    let contacts = crate::model::fixture::contacts(&self.model);
+                    let contacts = crate::contacts::lab::contacts(&self.model);
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
+                Command::Person { request, ref ask } => {
+                    let result = Ok(crate::contacts::lab::answer(&mut self.model, ask));
+                    self.model
+                        .ingest(scope, tg::Event::Person { request, result });
+                }
                 Command::PeerDialog { request, peer } => {
-                    let dialog = crate::model::fixture::contact_dialog(peer);
+                    let dialog = crate::contacts::lab::dialog(&self.model, peer);
                     self.model
                         .ingest(scope, tg::Event::PeerDialog { request, dialog });
                 }
@@ -2195,6 +2202,7 @@ impl eframe::App for App {
                         });
                 });
         }
+        crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();

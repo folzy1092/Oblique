@@ -623,6 +623,22 @@ fn waiting_rows_count_towards_the_limit_of_the_list() {
     assert_eq!(m.dialogs.len(), MAX_DIALOGS);
 }
 
+/// The last page fills the list and also brings the order of waiting rows.
+#[test]
+fn a_full_list_still_takes_the_order_of_its_last_page() {
+    let mut m = paged();
+    wait_behind(&mut m, EMPTY);
+    wait_behind(&mut m, FAR);
+    let ids: Vec<_> = (4..=MAX_DIALOGS as i64 - 3).collect();
+    page(&mut m, false, &ids, true);
+    assert_eq!(m.dialogs.len(), MAX_DIALOGS - 1);
+    assert!(listed(&m).ends_with(&[EMPTY.0, FAR.0]));
+    let new = 200_000;
+    page(&mut m, false, &[new, FAR.0, new + 1, EMPTY.0], true);
+    assert_eq!((m.dialogs.len(), m.page()), (MAX_DIALOGS, DialogPage::End));
+    assert!(listed(&m).ends_with(&[new, FAR.0, EMPTY.0]));
+}
+
 #[test]
 fn the_latest_choice_waits_for_the_only_outstanding_request() {
     let mut m = paged();

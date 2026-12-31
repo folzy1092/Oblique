@@ -417,7 +417,7 @@ fn a_hidden_picture_opens_neither_by_a_click_nor_after_the_mode_is_turned_on() {
     crate::attachment::fixture::install(&mut x.m, PEER);
     x.settle();
     x.click("Скрытое сообщение");
-    assert!(x.m.save_document.is_none() && x.m.commands.is_empty());
+    assert!(x.m.save_document.is_none() && !asked(&x.m));
     // The details beside the chat do not lead to the file either.
     x.settle();
     let listed = |x: &Screen| x.text.iter().any(|t| t == "В загруженной истории");
@@ -462,7 +462,7 @@ fn a_hidden_poll_opens_neither_by_a_click_nor_stays_open_after_the_mode_is_turne
     row.text = "Опрос · Открыть".into();
     x.settle();
     x.click("Скрытое сообщение");
-    assert!(x.m.poll.is_none() && x.m.commands.is_empty());
+    assert!(x.m.poll.is_none() && !asked(&x.m));
 
     x.s.theme.streamer.set(MODE, false);
     x.settle();
