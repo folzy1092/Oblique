@@ -67,7 +67,7 @@ impl Look {
     }
 }
 
-/// The text in pieces of one look.
+/// The text in pieces of one look. Every mark begins and ends with a piece.
 fn pieces(text: &str, marks: &Marks) -> Vec<(Range<usize>, Look)> {
     let mut turns: Vec<(usize, bool, &Style)> = Vec::new();
     for mark in marks.iter() {
@@ -79,12 +79,8 @@ fn pieces(text: &str, marks: &Marks) -> Vec<(Range<usize>, Look)> {
     let mut result: Vec<(Range<usize>, Look)> = Vec::new();
     let (mut at, mut look) = (0, Look::default());
     let mut piece = |part: Range<usize>, look: Look| {
-        if part.is_empty() {
-            return;
-        }
-        match result.last_mut() {
-            Some((last, same)) if *same == look => last.end = part.end,
-            _ => result.push((part, look)),
+        if !part.is_empty() {
+            result.push((part, look));
         }
     };
     for (place, begins, style) in turns {
@@ -102,26 +98,45 @@ fn pieces(text: &str, marks: &Marks) -> Vec<(Range<usize>, Look)> {
     result
 }
 
-/// The marks in letters. `before` is the number of letters above the text.
-fn letters(text: &str, marks: &Marks, before: usize) -> Vec<Range<usize>> {
-    let ranges = marks.iter().map(Mark::range);
-    let mut ends: Vec<usize> = ranges.flat_map(|range| [range.start, range.end]).collect();
-    ends.sort_unstable();
-    ends.dedup();
-    // One walk through the text, however many marks there are.
-    let (mut at, mut count) = (0, before);
-    let counts: Vec<usize> = ends
-        .iter()
-        .map(|&end| {
-            count += text[at..end].chars().count();
-            at = end;
-            count
-        })
-        .collect();
-    let place = |byte| counts[ends.partition_point(|&end| end < byte)];
+fn glyphs(galley: &Galley) -> usize {
+    let rows = galley.rows.iter();
+    rows.map(|row| row.char_count_including_newline().0).sum()
+}
+
+/// The marks in glyphs of the galley. `first` is the place of the text in it.
+/// Words from right to left take more glyphs than letters, so their pieces are
+/// laid out alone and counted. If that fails too, no mark has a place: a click
+/// must not find another link than the one which it shows.
+fn letters(
+    painter: &Painter,
+    job: &LayoutJob,
+    galley: &Galley,
+    marks: &Marks,
+    first: usize,
+) -> Vec<Range<usize>> {
+    let whole = glyphs(galley);
+    let equal = whole == job.text.chars().count();
+    let (mut at, mut starts) = (0, Vec::with_capacity(job.sections.len() + 1));
+    for section in &job.sections {
+        let Range { start, end } = section.byte_range;
+        starts.push((start.0, at));
+        let part = &job.text[start.0..end.0];
+        at += if equal {
+            part.chars().count()
+        } else {
+            let alone = LayoutJob::single_section(part.to_owned(), section.format.clone());
+            glyphs(&painter.layout_job(alone))
+        };
+    }
+    starts.push((job.text.len(), at));
+    let place = |byte| {
+        let found = starts.binary_search_by_key(&(first + byte), |start| start.0);
+        Some(starts[found.ok()?].1)
+    };
     let ranges = marks.iter().map(Mark::range);
     ranges
-        .map(|range| place(range.start)..place(range.end))
+        .map(|range| Some(place(range.start)?..place(range.end)?))
+        .map(|range| range.filter(|_| at == whole).unwrap_or_default())
         .collect()
 }
 
@@ -141,14 +156,12 @@ impl Text {
         let plain = |ink| TextFormat::simple(FontId::proportional(SIZE), ink);
         let mut job = LayoutJob::default();
         job.wrap.max_width = width.max(70.);
-        let mut before = 0;
         if !line.is_empty() {
             let line = if text.is_empty() {
                 line.to_owned()
             } else {
                 format!("{line}\n")
             };
-            before = line.chars().count();
             job.append(&line, 0., plain(own));
         }
         if marks.is_empty() {
@@ -157,6 +170,7 @@ impl Text {
             }
             return Self::plain(ui.painter().layout_job(job));
         }
+        let first = job.text.len();
         let pieces = pieces(text, marks);
         for (range, look) in &pieces {
             let covered = look.spoiler > 0 && !open;
@@ -174,7 +188,7 @@ impl Text {
             format.italics = look.italic > 0;
             if !covered {
                 let line = Stroke::new(1., format.color);
-                if look.under > 0 || look.link > 0 && colors.link == colors.text {
+                if look.under > 0 || look.link > 0 && colors.lines_links() {
                     format.underline = line;
                 }
                 if look.strike > 0 {
@@ -193,7 +207,7 @@ impl Text {
         }
         let bold = pieces.iter().any(|(_, look)| look.bold > 0).then(|| {
             let mut strong = job.clone();
-            let own = usize::from(before > 0);
+            let own = usize::from(first > 0);
             for (index, section) in strong.sections.iter_mut().enumerate() {
                 let format = &mut section.format;
                 format.background = Color32::TRANSPARENT;
@@ -206,10 +220,11 @@ impl Text {
             }
             ui.painter().layout_job(strong)
         });
+        let galley = ui.painter().layout_job(job.clone());
         Self {
-            galley: ui.painter().layout_job(job),
+            letters: letters(ui.painter(), &job, &galley, marks, first),
+            galley,
             bold,
-            letters: letters(text, marks, before),
             marks: marks.clone(),
             open,
         }

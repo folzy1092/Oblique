@@ -169,13 +169,14 @@ pub(crate) fn marks(text: &str, entities: Option<&Vec<E>>) -> Marks {
     let entities = entities.map(Vec::as_slice).unwrap_or_default();
     let raw: Vec<_> = entities
         .iter()
-        .take(MARKS)
         .filter_map(|entity| {
             let (start, length, style) = shown(entity)?;
             let start = usize::try_from(start).ok()?;
             Some((start, start + usize::try_from(length).ok()?, style))
         })
         .filter(|(start, end, _)| start < end)
+        // Those without a look of their own take no place.
+        .take(MARKS)
         .collect();
     if raw.is_empty() {
         return Marks::default();

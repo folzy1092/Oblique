@@ -224,6 +224,11 @@ fn contrast(a: Color, b: Color) -> f32 {
 }
 
 impl Bubble {
+    /// The ink alone would not tell a link from the words around it.
+    pub fn lines_links(&self) -> bool {
+        contrast(self.link, self.text) < 3.
+    }
+
     // A bright Studio frame can make a dark-theme Glass bubble disappear.
     // Bound the worst possible backdrop in egui's premultiplied sRGB space.
     // A neutral underlay contributes exactly k to alpha, and in day mode
@@ -289,7 +294,7 @@ impl Bubble {
 }
 
 /// The accent, or a tone nearer to the text if the bubble would hide it. Where
-/// none is left it equals the text, and a link needs its line below.
+/// none is left it equals the text.
 fn readable(accent: Color, text: Color, background: Color) -> Color {
     (0..5)
         .map(|step| accent.lerp_to_gamma(text, step as f32 / 8.))

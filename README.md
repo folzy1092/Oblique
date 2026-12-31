@@ -724,7 +724,9 @@ Oblique shows the address first and asks. Other addresses, such as `tg://` and
 the link below the pointer, and Enter does it for the message chosen with Tab.
 Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
-because it would lose its look.
+because it would lose its look. The same goes for a message whose author has
+chosen the size or the address of the card of a site. Oblique shows no cards yet,
+so a message with a card of another site than its text can only be read.
 
 Every message has a row in the chat, a line in the chat list and, if it is
 incoming, a place in the unread count. A video, voice message, sticker, file,

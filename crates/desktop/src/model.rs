@@ -1446,7 +1446,11 @@ impl Model {
                         self.fail_notice(left);
                     }
                     self.typing.clear();
-                    self.links.forget();
+                    if auth == Auth::Offline {
+                        self.links.pause();
+                    } else {
+                        self.links.forget();
+                    }
                     self.incoming_call = None;
                     self.settle_consumed(None);
                     self.suspend_pairs(auth);

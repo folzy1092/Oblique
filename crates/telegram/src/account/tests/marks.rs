@@ -79,10 +79,16 @@ async fn an_own_message_with_a_link_can_be_edited_and_keeps_its_page() {
         let (a, mut events) = account(Arc::new(TestVault::default()));
         let mut c = authorized_fixture(&a, rpc).await;
         c.targets.observe(&old.into(), 5).unwrap();
-        c.command(mutations::edit(PEER)).await.unwrap();
+        let mut command = mutations::edit(PEER);
+        if let Command::Edit { text, .. } = &mut command {
+            // Telegram keeps a text without its outer space.
+            *text = " changed\n".into();
+        }
+        c.command(command).await.unwrap();
         assert!(matches!(events.try_recv(), Ok(Event::Message(m)) if m.text == "changed"));
         let sent = f::messages::EditMessage::from_boxed_bytes(&calls.borrow()[1]).unwrap();
         assert_eq!((sent.no_webpage, sent.invert_media), (without, linked));
+        assert_eq!(sent.message.as_deref(), Some("changed"));
         assert!(sent.media.is_none() && sent.entities.is_none());
     }
 }

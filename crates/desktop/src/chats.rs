@@ -1433,17 +1433,21 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             // The menu stays open while the pointer goes away from the link.
             let below = response.id.with("link");
             if response.secondary_clicked() {
-                let index = match spot_at(response.interact_pointer_pos()) {
-                    Some(rich_text::Spot::Link(index)) => Some(index),
+                let link = match spot_at(response.interact_pointer_pos()) {
+                    Some(rich_text::Spot::Link(index)) => {
+                        links::Link::number(message, index).map(|link| (index, link.address))
+                    }
                     _ => None,
                 };
-                ui.data_mut(|data| data.insert_temp(below, index));
+                ui.data_mut(|data| data.insert_temp(below, link));
             }
             response.context_menu(|ui| {
-                let index = ui.data(|data| data.get_temp::<Option<usize>>(below));
+                let under = ui.data(|data| data.get_temp::<Option<(usize, String)>>(below));
                 if !veiled
-                    && let Some(index) = index.flatten()
+                    && let Some((index, chosen)) = under.flatten()
                     && let Some(address) = links::Link::number(message, index)
+                    // The author can change the text below an open menu.
+                    && address.address == chosen
                     && links::menu(ui, &address, can_copy && content::free(message))
                 {
                     link_press = Some((message.id, Some(index)));

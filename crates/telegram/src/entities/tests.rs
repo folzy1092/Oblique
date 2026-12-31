@@ -103,6 +103,19 @@ fn a_flood_of_marks_has_an_end() {
 }
 
 #[test]
+fn what_brings_no_mark_takes_no_place() {
+    let text = "#a ".repeat(MARKS) + "тайна";
+    let mut list: Vec<E> = (0..MARKS as i32)
+        .map(|i| {
+            let (offset, length) = (i * 3, 2);
+            t::MessageEntityHashtag { offset, length }.into()
+        })
+        .collect();
+    list.push(spoiler(3 * MARKS as i32, 5));
+    assert_eq!(shown(&text, list), [("тайна", Style::Spoiler)]);
+}
+
+#[test]
 fn a_spoiler_stays_covered() {
     let cover = |text: &str, list| marks(text, Some(&list)).covered(text);
     assert_eq!(

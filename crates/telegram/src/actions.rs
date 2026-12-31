@@ -351,6 +351,8 @@ impl Targets {
         expected: &str,
         text: &str,
     ) -> Result<Message, Failure> {
+        // Telegram drops the outer space, and then it is not what was sent.
+        let text = text.trim();
         let (reference, owner, row) = self
             .preflight(wire, (peer, id), expected, Intent::Edit)
             .await?;
