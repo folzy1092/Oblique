@@ -92,7 +92,8 @@
 * В списке чатов видно время последнего сообщения, а в группах и имя автора.
 * «Поиск по сообщениям» находит слова во всех чатах аккаунта, а не только
   в загруженных. Результат открывает чат на найденном сообщении. Запрос уходит
-  в Telegram только по Enter или кнопке «Найти».
+  в Telegram только по Enter или кнопке «Найти». Потеря связи не стирает
+  ни запрос, ни найденное в чатах списка.
 * Над полем ввода видно, на какое сообщение вы отвечаете. Раньше там был
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
@@ -135,7 +136,8 @@ off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.
 **Поиск по сообщениям** finds words in all chats of the account, not only in
 the loaded ones, and opens the chat at the message. The words go to Telegram only
-on Enter or with the button.
+on Enter or with the button. A lost connection erases neither them nor the results
+in the listed chats.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account

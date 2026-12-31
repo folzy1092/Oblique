@@ -398,14 +398,19 @@ Oblique хранит загруженные фотографии только в
 найденного слова. Щелчок открывает чат на этом сообщении. С клавиатуры
 результат выбирают стрелки вверх и вниз, а открывает Enter. Результаты остаются
 рядом, пока вы читаете. Поиск и открытие результата ничего не отмечают
-прочитанным. Следующие сообщения загружает кнопка в конце, всего не больше
-1000 за один запрос. Спойлеры в результатах закрыты, одноразовых сообщений
-и отправленных по расписанию там нет. Публичные каналы и чаты, в которых вас
-нет, Oblique так не ищет.
+прочитанным. Следующие сообщения загружает кнопка в конце или стрелка вниз на
+последнем результате, всего не больше 1000 за один запрос. Спойлеры
+в результатах закрыты, одноразовых сообщений там нет. Если показано не всё,
+что нашёл Telegram, об этом сказано над списком. Публичные каналы, в которых
+вас нет, Oblique так не ищет. Сообщения, написанные до превращения группы
+в супергруппу, открываются в прежней группе, писать там уже нельзя.
 
 Запрос и результаты хранятся только в памяти. Oblique стирает их при
 блокировке, в режиме стримера, при сворачивании окна или уходе в трей, при
-переходе на другую страницу, смене аккаунта и потере соединения.
+переходе на другую страницу, смене аккаунта и отключении от сети. На Mac
+Oblique не узнаёт, что окно свернули в Dock, поэтому там поиск остаётся, пока
+вы его не закроете. Если связь пропала сама, запрос и найденное в чатах списка
+остаются на экране, а искать снова можно после её возвращения.
 
 ## Папки
 
@@ -557,8 +562,9 @@ Enter, текст останется в поле и сам потом не от�
 
 Когда связь вернулась, список и открытые чаты обновляются на месте. Сообщение,
 которое вы читали, не сдвигается. Если вы были в конце чата, а новые сообщения
-не помещаются на экран, вверху окажется первое пропущенное. Найденные сообщения
-и открытый ответ Oblique запрашивает снова.
+не помещаются на экран, вверху окажется первое пропущенное. Сообщения, найденные
+в чате, и открытый ответ Oblique запрашивает снова, а поиск по всем чатам
+повторяете вы сами.
 
 Если пропущено очень много сообщений, на их месте стоит надпись. Она остаётся,
 пока они не загружены, даже если связь прервётся ещё раз. Остальные сообщения
@@ -993,12 +999,18 @@ part, and with the archive open only they do. Each result shows its chat, the au
 date and the text around the word. A click opens the chat at this message, and
 Up, Down and Enter do the same from the keyboard. The results stay beside the
 chat while you read. Neither the search nor an opened result marks anything as
-read. A button at the end loads more, up to 1000 messages for one query.
-Spoilers stay closed, and messages which can be seen once or were sent on a
-schedule are left out. Public channels and chats without you are not searched.
+read. A button at the end or Down on the last result loads more, up to 1000
+messages for one query. Spoilers stay closed, and messages which can be seen
+once are left out. A line above the results says when Telegram has found more
+than they show. Public channels without you are not searched. Messages from
+before a group became a supergroup open in the old group, where nobody can
+write any more.
 The words and the results are kept in memory only. A lock, streamer mode, a
-minimised window, the tray, another page, another account and a lost connection
-erase them.
+minimised window, the tray, another page, another account and disconnecting
+erase them. On a Mac Oblique does not learn that its window was minimised, so
+the search stays there until you close it. If the connection breaks by itself,
+the words and the results in the listed chats stay on the screen, and a new
+search waits for its return.
 
 **Блокировать автоматически** in Settings locks the profile after 1 minute,
 5 minutes, 1 hour or 5 hours without input in this window. It is off until
@@ -1115,8 +1127,9 @@ computer has slept, and so does the automatic lock.
 
 After the return the list and the open chats are renewed in place, and the
 message you were reading does not move. If you were at the end and the missed
-messages do not fit, the first of them is at the top. Found messages and an open
-answered message are asked for again.
+messages do not fit, the first of them is at the top. Messages found in a chat
+and an open answered message are asked for again. The search over all chats is
+repeated only by you.
 
 A heading marks the place of very many missed messages. It stays until they are
 loaded, also after another break. The rest loads when you scroll near it or press
