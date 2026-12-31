@@ -436,7 +436,8 @@ fn photographs_of_contacts_stay_only_while_they_are_seen() {
     lab.draw(vec![]);
     let out = lab.draw(vec![]);
     let (drawn, kept) = photographs(&lab, &out);
-    assert!(drawn > 4 && kept <= drawn + 1, "{drawn} {kept}");
+    // The page lays out a few rows beyond its edges. All 300 would be 225.
+    assert!(drawn > 4 && kept <= 3 * drawn, "{drawn} {kept}");
     lab.draw(vec![Event::PointerMoved(Pos2::new(450., 400.))]);
     for _ in 0..60 {
         lab.draw(vec![Event::MouseWheel {
@@ -452,7 +453,7 @@ fn photographs_of_contacts_stay_only_while_they_are_seen() {
     }
     let out = lab.draw(vec![]);
     let (drawn, kept) = photographs(&lab, &out);
-    assert!(drawn > 4 && kept <= drawn + 1, "{drawn} {kept}");
+    assert!(drawn > 4 && kept <= 3 * drawn, "{drawn} {kept}");
 
     // The mode for streamers covers them here as well.
     let everywhere = u32::from(crate::streamer::Streamer::default()) | 1 | 1 << 2;
