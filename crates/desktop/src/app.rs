@@ -794,6 +794,29 @@ impl App {
             client.want(self.model.scope, pictures);
         }
     }
+    /// Whatever is on the screen, the account goes on. Nobody sees a chat which
+    /// is `covered` by an open photograph, so nothing says that it is read.
+    fn end_frame(&mut self, ctx: &egui::Context, covered: bool) {
+        self.ask_about_chats(ctx);
+        self.tell_drawn(ctx);
+        self.diagnostics.commands(self.model.commands.len());
+        for command in std::mem::take(&mut self.model.commands) {
+            match command {
+                Command::Typing(_) if covered => (),
+                Command::Read { .. } if covered => self.model.commands.push(command),
+                command => self.submit(command),
+            }
+        }
+        if self.local.is_some() {
+            self.model.capture_view();
+        }
+        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
+            self.dirty(ctx);
+        }
+        if self.job.is_some() || self.wizard.busy() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
         egui::CentralPanel::default().show(ui,|ui| {
             ui.vertical_centered(|ui| {
@@ -2328,7 +2351,12 @@ impl eframe::App for App {
                 .draw(&ctx, &mut self.model, self.settings.theme.streamer, allowed);
         if outcome != crate::photo_viewer_egui::Outcome::Hidden {
             self.model.typing.clear();
-            self.tell_drawn(&ctx);
+            if outcome == crate::photo_viewer_egui::Outcome::Showing {
+                self.end_frame(&ctx, true);
+            } else {
+                // A lock may have closed it, and nothing leaves behind that.
+                self.tell_drawn(&ctx);
+            }
             return;
         }
         // Not under an open photograph, so that the list behind it stays ready.
@@ -2618,21 +2646,7 @@ impl eframe::App for App {
         crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
-        self.ask_about_chats(&ctx);
-        self.tell_drawn(&ctx);
-        self.diagnostics.commands(self.model.commands.len());
-        for command in std::mem::take(&mut self.model.commands) {
-            self.submit(command);
-        }
-        if self.local.is_some() {
-            self.model.capture_view();
-        }
-        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
-            self.dirty(&ctx);
-        }
-        if self.job.is_some() || self.wizard.busy() {
-            ctx.request_repaint_after(Duration::from_millis(150));
-        }
+        self.end_frame(&ctx, false);
     }
     fn output_hook(&mut self, _: &egui::Context, _: &mut egui::FullOutput) {
         self.diagnostics.end_frame();
