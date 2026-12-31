@@ -201,10 +201,9 @@ impl Search {
         }
         self.pending = None;
         let next = next_rate.and_then(|rate| rows.last().map(|row| Cursor::new(rate, row.hit)));
-        if rows.len() > PAGE_SIZE
-            || next_rate.is_some() && next.is_none()
-            || next.is_some_and(|c| self.seen_cursors.contains(&c))
-        {
+        // The reference ends the search at a rate which it has seen already.
+        let next = next.filter(|c| !self.seen_cursors.contains(c));
+        if rows.len() > PAGE_SIZE {
             self.stopped = true;
             return Accepted::Rejected;
         }

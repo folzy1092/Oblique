@@ -16,9 +16,6 @@ fn gate(wire: &Wire, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
     if ticket.strong_count() == 0 || wire.session.owner()? != Some(owner) || owner <= 0 {
         return Err(Failure::Stale);
     }
-    if wire.waiting() != 0 {
-        return Err(Failure::Stale);
-    }
     Ok(())
 }
 
@@ -156,7 +153,20 @@ pub(crate) async fn page(
     };
     // Stronger than invoke() at this boundary: the generated TL decoder
     // discards unknown flags, but checked() refuses a lossy round trip.
-    let response = wire.checked(&request).await;
+    let closed = async {
+        while ticket.strong_count() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let response = tokio::select! {
+        biased;
+        response = wire.checked(&request) => response,
+        _ = closed => {
+            request.q.zeroize();
+            state.cancel();
+            return Err(Failure::Stale);
+        }
+    };
     request.q.zeroize();
     tokio::task::yield_now().await;
     if let Err(error) = gate(wire, owner, ticket) {
@@ -182,6 +192,7 @@ pub(crate) async fn page(
         state.fail(request_ticket);
         return Err(Failure::Protocol);
     }
+    chats::cache(wire, users, chats).await?;
     // A milder duplicate is never allowed to admit the stricter copy. A
     // duplicate of an earlier result also invalidates that already shown ID.
     let mut counts = BTreeMap::new();
@@ -189,14 +200,12 @@ pub(crate) async fn page(
     for raw in rows {
         let k = match key(raw) {
             Ok(k) => k,
-            Err(error) => {
-                state.fail(request_ticket);
-                return Err(error);
-            }
+            Err(_) => continue,
         };
         let count = counts.entry(k).or_insert(0usize);
         *count += 1;
-        if *count > 1 || super::Hit::new(k.0, k.1).is_some_and(|h| state.raw_seen.contains(&h)) {
+        let shown = super::Hit::new(k.0, k.1).is_some_and(|h| state.raw_seen.contains(&h));
+        if *count > 1 || shown && !ordinary(raw) {
             repeated.insert(k);
         }
     }

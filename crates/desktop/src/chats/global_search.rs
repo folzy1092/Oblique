@@ -195,9 +195,6 @@ pub(crate) fn dispatch(model: &mut Model, streamer: Streamer, demand: Demand) {
             {
                 crate::chat_keys::open_passive(model, peer);
                 model.find(peer, crate::model::Find::Answered(message));
-                if let Some(cancel) = model.global_search.close() {
-                    dispatch(model, streamer, cancel);
-                }
             }
             return;
         }
@@ -334,6 +331,13 @@ fn query_id(view: ViewScope, editor: u64) -> Id {
     Id::unique(("global-message-search-query", view.scope, editor))
 }
 
+/// Only then the keys belong to the search.
+pub(crate) fn typing(ctx: &Context, search: &Search) -> bool {
+    search
+        .editor()
+        .is_some_and(|(view, token)| ctx.memory(|m| m.has_focus(query_id(view, token))))
+}
+
 fn scrub_editor(ctx: &Context, id: Id) {
     if let Some(mut state) = TextEdit::load_state(ctx, id) {
         state.clear_undoer();
@@ -361,18 +365,7 @@ pub(crate) fn cancel_with_context(model: &mut Model, ctx: &Context) {
 /// final flag. Also usable on logic-only/minimized frames before worker poll.
 pub(crate) fn privacy_lost(ctx: &Context) -> bool {
     ctx.input(|i| {
-        !i.focused
-            || !i.raw.focused
-            || i.viewport().focused == Some(false)
-            || i.viewport().visible() == Some(false)
-            || i.viewport().minimized == Some(true)
-            || i.raw
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
-            || i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+        i.viewport().visible() == Some(false) || i.viewport().minimized == Some(true)
     })
 }
 
@@ -397,9 +390,7 @@ fn status_text(phase: Phase, count: usize) -> String {
 /// edits, scroll, timer, error, reconnect or scope changes.
 pub(crate) fn panel(ui: &mut Ui, model: &Model, p: Palette, search: &mut Search) -> Panel {
     let v = view(model);
-    let allowed = allowed(model, p.streamer)
-        && ui.ctx().input(super::active_window)
-        && !privacy_lost(ui.ctx());
+    let allowed = allowed(model, p.streamer) && !privacy_lost(ui.ctx());
     let mut demands = Vec::new();
     scrub_retired(search, ui.ctx());
     let was_open = search.is_open();
@@ -459,9 +450,6 @@ pub(crate) fn panel(ui: &mut Ui, model: &Model, p: Palette, search: &mut Search)
         });
         let Some((view, token)) = search.editor() else { return };
         let field = query_id(view, token);
-        if search.take_focus() {
-            ui.memory_mut(|m| m.request_focus(field));
-        }
         let edit = ui.add_sized(
             [ui.available_width().max(1.0), 32.0],
             TextEdit::singleline(search.query_mut())
@@ -469,6 +457,9 @@ pub(crate) fn panel(ui: &mut Ui, model: &Model, p: Palette, search: &mut Search)
                 .hint_text("Фраза или слово")
                 .char_limit(512),
         );
+        if search.take_focus() {
+            edit.request_focus();
+        }
         if edit.changed() {
             demands.extend(search.edited());
         }

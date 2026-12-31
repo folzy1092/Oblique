@@ -67,9 +67,7 @@ impl ActiveGlobalSearch {
 
 impl Connected<'_> {
     pub(super) fn search_sync_uncertain(&self) -> bool {
-        self.recovery.search_uncertain()
-            || self.boxes.get_difference().is_some()
-            || self.boxes.get_channel_difference().is_some()
+        false
     }
 
     pub(super) async fn global_search_sync_barrier(&mut self) -> Result<(), Failure> {
@@ -213,7 +211,13 @@ impl Connected<'_> {
             // A certified failed read may be retried only by an explicit new
             // request. Returning Timeout to the outer account loop would
             // tear down the worker (even after a terminal manual retry).
-            Err(error @ (Failure::Busy | Failure::Timeout | Failure::Slow)) => {
+            Err(
+                error @ (Failure::Busy
+                | Failure::Timeout
+                | Failure::Slow
+                | Failure::Protocol
+                | Failure::Unsupported),
+            ) => {
                 self.account.emit(snapshot).await?;
                 self.account
                     .emit(Event::GlobalSearchFailed {

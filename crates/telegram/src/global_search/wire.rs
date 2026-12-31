@@ -117,8 +117,8 @@ impl WireSearch {
         };
         let Some((offset_rate, offset_peer, offset_id)) = offset else {
             self.search.fail(ticket);
-            self.status = Status::Failed;
-            return Err(Failure::Protocol);
+            self.status = Status::Partial;
+            return Ok(None);
         };
         self.status = Status::Loading;
         Ok(Some((
@@ -314,9 +314,13 @@ fn project(
         ),
         _ => return Err(Failure::Protocol),
     };
-    if messages.len() > PAGE_SIZE || rate.is_some() && messages.is_empty() {
+    if messages.len() > PAGE_SIZE {
         return Err(Failure::Protocol);
     }
+    let named = |raw: &&e::Message| crate::chats::row_key(raw).0.is_some();
+    partial |= !messages.iter().all(|raw| named(&raw));
+    let messages: Vec<_> = messages.iter().filter(named).collect();
+    let rate = rate.filter(|_| !messages.is_empty());
     // Validate every identity before consulting the admission callback.
     let keys = messages
         .iter()
@@ -329,6 +333,7 @@ fn project(
         .collect::<Result<Vec<_>, Failure>>()?;
     let rows = messages
         .iter()
+        .copied()
         .zip(keys)
         .map(|(raw, (peer, hit))| {
             // Keep unknown, service, restricted, protected and timed payloads

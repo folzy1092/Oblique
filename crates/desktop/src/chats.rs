@@ -2405,14 +2405,11 @@ pub fn render(
     let compact = w < 790.;
     m.apply_dialog_order();
     m.prepare_folder_frame();
-    if compact && m.primary.is_some() {
-        global_search::cancel(m);
-    }
     let (global_escape, cancel) = global_search::escape(ui.ctx(), &mut m.global_search);
     if let Some(cancel) = cancel {
         global_search::dispatch(m, p.streamer, cancel);
     }
-    let keys = if global_escape || m.global_search.is_open() {
+    let keys = if global_escape || global_search::typing(ui.ctx(), &m.global_search) {
         chat_keys::Navigation::default()
     } else {
         chat_keys::handle(ui.ctx(), m, compact)

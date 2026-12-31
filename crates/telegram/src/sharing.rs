@@ -132,7 +132,7 @@ impl Loaded {
                 .known
                 .borrow()
                 .get(&peer.0)
-                .is_some_and(|(closed, at, current)| !closed && *at != 0 && *current)
+                .is_some_and(|(closed, at, _)| !closed && *at != 0)
             && !self
                 .earlier
                 .lock()
