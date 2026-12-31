@@ -538,3 +538,31 @@ async fn pin_intent_waits_for_ordered_gap_and_weak_close_cancels() {
     c.execute(open(0, 4, &last)).await.unwrap();
     snapshot(&mut events, 0, 4, Some(&[9]), true, false);
 }
+
+#[tokio::test]
+async fn pin_intent_deadline_expires_with_live_lease_and_without_rpc() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.recovery.missing_seq = true;
+    let lease = Arc::new(());
+    c.execute(open(0, 1, &lease)).await.unwrap();
+    pending(&mut events, 0, 1);
+    c.pins_pending[0]
+        .as_mut()
+        .unwrap()
+        .set_deadline(std::time::Instant::now());
+    c.recovery.missing_seq = false;
+    c.resume_pins().await.unwrap();
+    snapshot(&mut events, 0, 1, None, false, true);
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::PinsFailed {
+            error: Failure::Busy,
+            ..
+        }
+    ));
+    assert!(c.pins_pending[0].is_none());
+    assert!(c.pins[0].is_none());
+    c.resume_pins().await.unwrap();
+    assert!(events.try_recv().is_err());
+}
