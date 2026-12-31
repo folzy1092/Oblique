@@ -1476,6 +1476,27 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 ui.scope_id().with(("message", m.scope, peer, message.id)),
                 Sense::click(),
             );
+            let photo_ready = place.is_some_and(|rect| rect.intersect(visible).is_positive())
+                && state.viewer_ready
+                && state.action.is_none()
+                && !veiled
+                && can_copy
+                && !message.extra.protected
+                && message.extra.expires.is_none()
+                && !message.extra.scheduled
+                && message.document.is_none()
+                && matches!(message.extra.kind, oblique_telegram::Kind::Photo);
+            let keyboard_caption = (message.extra.marks.has_spoiler() && !open)
+                || (links_seen && links::has_links(message));
+            // Preserve Enter on a caption's own interactive text. Shift+Enter
+            // deliberately selects the separate photo action from that row.
+            let photo_key = photo_ready
+                && !menu
+                && response.has_focus()
+                && ui.input(|i| i.events.iter().any(|e| matches!(e,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                    if *modifiers == egui::Modifiers::SHIFT)))
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter));
             response.widget_info(|| {
                 // Every row names its author here, not only the first one.
                 let author = message.byline.author.as_ref();
@@ -1504,8 +1525,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     Some(author) => format!("{}: {text}", author.name),
                     None => text,
                 };
+                let label = if photo_ready && keyboard_caption {
+                    format!("Открыть фотографию. Shift+Enter для фото, Enter для подписи. {label}")
+                } else if photo_ready {
+                    format!("Открыть фотографию. {label}")
+                } else {
+                    label
+                };
                 egui::WidgetInfo::labeled(
                     if state.action.is_some()
+                        || photo_ready
                         || message.document.is_some()
                         || message.text_kind == oblique_telegram::TextKind::Poll
                     {
@@ -1571,6 +1600,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     && !veiled
                     && response.interact_pointer_pos().is_none()
                     && state.action.is_none()
+                    && !photo_key
                     && message.document.is_none() =>
                 {
                     // A key which is held goes on pressing.
@@ -1724,6 +1754,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             let on_picture = place
                 .zip(pressed)
                 .is_none_or(|(rect, at)| rect.contains(at));
+            if photo_ready {
+                crate::photo_viewer_integration::note_opener(&response);
+            }
             if let Some(action) = state.action
                 && chosen(&response)
                 && on_picture
@@ -1731,6 +1764,28 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 && let Some(picture) = photo::of(message)
             {
                 press = Some((picture.id(), (peer, message.id), action));
+            } else if photo_ready
+                && !menu
+                && !taken
+                && (photo_key || (chosen(&response)
+                    && on_picture
+                    && (response.clicked_by(egui::PointerButton::Primary)
+                        && pointer_released_here(&response, egui::PointerButton::Primary)
+                        || !keyboard_caption
+                            && !response.clicked_by(egui::PointerButton::Primary)
+                            && response.interact_pointer_pos().is_none()
+                            && !ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { repeat: true, .. }))))))
+                && let Some(picture) = photo::of(message)
+            {
+                crate::photo_viewer_integration::offer(ui.ctx(), crate::photo_viewer_integration::Intent {
+                    scope: m.scope,
+                    panes: [m.primary, m.secondary],
+                    history_epoch: t.history_epoch,
+                    peer,
+                    message: message.id,
+                    photo: picture.id(),
+                    opener: response.id,
+                });
             } else if chosen(&response)
                 && response.clicked_by(egui::PointerButton::Primary)
                 && !taken
