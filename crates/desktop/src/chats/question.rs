@@ -203,6 +203,12 @@ fn click(response: &Response, control: Control) -> Click {
     }
 }
 
+/// Whether the person has certainly answered with this button. It is for the
+/// other windows whose answer cannot be taken back. They have no pause.
+pub(crate) fn meant(response: &Response) -> bool {
+    click(response, Control::Accept) == Click::Own
+}
+
 /// What the person does with the buttons of a question.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reply {

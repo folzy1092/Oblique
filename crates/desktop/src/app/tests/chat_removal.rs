@@ -269,6 +269,61 @@ pub(super) fn press(lab: &mut Lab, label: &str) {
     lab.draw(vec![button(false)]);
 }
 
+/// The window was busy, and egui gives the click to the place where the pointer
+/// has gone in the meantime.
+fn drift(lab: &mut Lab, label: &str, end: &str) {
+    lab.draw(vec![]);
+    let out = lab.draw(vec![]);
+    let place = |label: &str| {
+        let text = out.shapes.iter().rev().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => Some(crate::text_layout_bounds(t)),
+            _ => None,
+        });
+        text.unwrap().center()
+    };
+    let (pos, end) = (place(label), place(end));
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Default::default(),
+    };
+    lab.draw(vec![
+        Event::PointerMoved(pos),
+        button(true),
+        button(false),
+        Event::PointerMoved(end),
+    ]);
+}
+
+#[test]
+fn a_click_on_cancel_neither_ends_the_session_nor_drops_the_changes() {
+    const LEAVE: &str = "Завершить этот сеанс";
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = sent(&temp).0;
+    network::attach_idle_worker(&mut lab);
+    lab.app.model.removal = None;
+    lab.app.go(Page::SignOut);
+    drift(&mut lab, "Отмена", LEAVE);
+    assert!(lab.app.page == Page::SignOut);
+    drift(&mut lab, LEAVE, "Отмена");
+    assert!(lab.app.page == Page::SignOut);
+    press(&mut lab, LEAVE);
+    assert!(lab.app.page == Page::Chats);
+    lab.app.client.take().unwrap().shutdown().unwrap();
+
+    const LOSE: &str = "Подтверждаю выход без сохранения";
+    lab.app.shield = Some(AfterSave::Close);
+    lab.app.confirm_exit = true;
+    drift(&mut lab, "Отмена", LOSE);
+    assert!(lab.app.confirm_exit && !lab.app.joining);
+    drift(&mut lab, LOSE, "Отмена");
+    assert!(lab.app.confirm_exit && !lab.app.joining);
+    press(&mut lab, LOSE);
+    assert!(lab.app.joining);
+    lab.app.local.take().unwrap().finish();
+}
+
 /// Otherwise either would wait behind every part of a long history.
 #[test]
 fn leaving_the_network_or_the_session_stops_a_deletion() {

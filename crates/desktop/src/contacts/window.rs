@@ -2,6 +2,7 @@
 //! The window which adds or removes one contact, over the page or the chat it
 //! was opened from. Its buttons are always visible, whatever the names are.
 use super::{ADD, ADDING, CHECK, REFRESH, REMOVE, REMOVING, UNSURE};
+use crate::chats::question::meant;
 use crate::model::Model;
 use crate::model::contacts::State;
 use crate::model::contacts::people::{Form, Note, Stage, not_done, reason};
@@ -364,7 +365,7 @@ fn buttons(ui: &mut Ui, stage: &Stage, focus: Focus, early: bool, action: &mut O
     // this window is a choice in it.
     let chosen = |button: &egui::Response| {
         let pointer = button.clicked_by(egui::PointerButton::Primary);
-        button.clicked() && if pointer { !early } else { !held }
+        meant(button) && if pointer { !early } else { !held }
     };
     ui.horizontal_wrapped(|ui| {
         let close = ui.button(close);

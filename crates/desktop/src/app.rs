@@ -1,5 +1,6 @@
 use crate::{
-    Startup, chats,
+    Startup,
+    chats::{self, question::meant},
     model::Model,
     profile::{self, Local, Reply, Settings},
     theme::{Mode, Palette},
@@ -843,11 +844,11 @@ impl App {
                 }
                 if self.confirm_exit {
                     ui.colored_label(Color32::from_rgb(229,90,90), "Несохранённые изменения и черновики будут потеряны.");
-                    if ui.button("Подтверждаю выход без сохранения").clicked(){
+                    if meant(&ui.button("Подтверждаю выход без сохранения")) {
                         self.joining=true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if ui.button("Отмена").clicked() {self.confirm_exit=false;}
+                    if meant(&ui.button("Отмена")) {self.confirm_exit=false;}
                 } else if action==AfterSave::Close && ui.button("Закрыть без сохранения…").clicked(){
                     self.confirm_exit=true;
                 }
@@ -2313,13 +2314,13 @@ impl App {
             Page::SignOut => {
                 ui.heading(format!("Завершить сеанс №{}?", self.settings.active));
                 ui.label("Для этого аккаунта в Oblique потребуется новый вход в Telegram. Локальные черновики сохранятся. Другие сеансы остаются открыты.");
-                if p.action(ui, "Отмена", true).clicked() {
+                if meant(&p.action(ui, "Отмена", true)) {
                     self.back();
                 }
                 if self.model.auth == Auth::Authorized && self.client.is_some() {
                     if !self.model.pending.is_empty() || !self.model.send_requested.is_empty() {
                         ui.label("Сначала проверьте неподтверждённые сообщения.");
-                    } else if p.action(ui, "Завершить этот сеанс", false).clicked()
+                    } else if meant(&p.action(ui, "Завершить этот сеанс", false))
                     {
                         self.model.drop_group();
                         crate::chats::question::withdraw(&mut self.model);

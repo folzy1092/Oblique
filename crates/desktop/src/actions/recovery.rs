@@ -69,6 +69,38 @@ fn click(ctx: &Context, m: &mut Model, label: &str) {
     draw(ctx, m, vec![button(false)], "");
 }
 
+/// The window was busy, and egui gives the click to the place where the pointer
+/// has gone in the meantime.
+#[test]
+fn a_click_on_one_button_never_counts_for_the_other() {
+    const CANCEL: &str = "Отмена";
+    for (pressed, ends) in [(CANCEL, SAVE), (SAVE, CANCEL)] {
+        let ctx = Context::default();
+        let mut m = editing();
+        draw(&ctx, &mut m, vec![], "");
+        let pos = draw(&ctx, &mut m, vec![], pressed).unwrap();
+        let end = draw(&ctx, &mut m, vec![], ends).unwrap();
+        let button = |pressed| Input::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![
+            Input::PointerMoved(pos),
+            button(true),
+            button(false),
+            Input::PointerMoved(end),
+        ];
+        draw(&ctx, &mut m, events, "");
+        assert!(m.commands.is_empty(), "{pressed}");
+        // What was typed is still there.
+        assert!(m.change.as_ref().unwrap().replacement == "Новый текст");
+        click(&ctx, &mut m, SAVE);
+        assert_eq!(m.commands.len(), 1);
+    }
+}
+
 #[test]
 fn edit_keeps_the_entire_text_on_refusal_and_never_resubmits_automatically() {
     for error in [

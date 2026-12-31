@@ -1,7 +1,7 @@
 //! A message mutation targets one visible revision. The connection performs
 //! a second check against Telegram before attempting the write.
 use crate::{
-    chats::indicators,
+    chats::{indicators, question::meant},
     model::{Model, held::Waits},
     theme::Palette,
 };
@@ -452,7 +452,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
                 && (!m.guard.enabled || !change.sensitive || change.confirmed)
         };
         ui.horizontal_wrapped(|ui| {
-            cancel = ui.button("Отмена").clicked();
+            cancel = meant(&ui.button("Отмена"));
             let action = if rejected {
                 "Проверить сообщение"
             } else {
@@ -461,7 +461,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             let waits = m.waits_for(change.peer, change.id);
             let ready = waits.is_none() && (rejected || valid);
             let button = ui.add_enabled(ready, Button::new(action));
-            ok = Waits::over(waits, button).clicked();
+            ok = meant(&Waits::over(waits, button));
         });
     });
     if ok || cancel || (change.pending().is_none() && result.should_close()) {
