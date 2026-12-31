@@ -55,6 +55,16 @@ fn page(rows: Vec<e::Message>, next_rate: Option<i32>, chats: Vec<e::Chat>) -> V
     .to_bytes()
 }
 
+/// An answer which takes this person for the owner of the account.
+fn owned_by(id: i64) -> Vec<u8> {
+    let answer = page(vec![private(5, 10)], None, vec![]);
+    let mut answer = e::messages::Messages::from_bytes(&answer).unwrap();
+    if let e::messages::Messages::Slice(page) = &mut answer {
+        page.users.push(user(id, true));
+    }
+    answer.to_bytes()
+}
+
 fn ask(request: u64, after: Option<Cursor>, lease: &Arc<()>) -> Command {
     Command::GlobalSearch {
         request,
@@ -342,7 +352,10 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         Ok(own(70, Some(14))),
         // An answer which does not come would end the connection as well.
         Err(Failure::Timeout),
-        Ok(own(80, None)),
+        Ok(own(80, Some(15))),
+        // Somebody else as the owner of this account.
+        Ok(owned_by(9)),
+        Ok(own(110, None)),
     ];
     let (tx, commands) = mpsc::channel(8);
     let run = a.run_with_transport(commands, move |session, _, _| {
@@ -401,6 +414,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             (50, Err(Failure::Unsupported)),
             (60, Err(Failure::Denied)),
             (70, Err(Failure::Slow)),
+            (80, Err(Failure::Unsupported)),
         ] {
             let Ok((rows, End::More(next))) = answer(None).await else {
                 panic!("another page follows")
@@ -408,7 +422,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             assert_eq!(rows, [first]);
             assert_eq!(answer(Some(next)).await, second);
         }
-        assert_eq!(answer(None).await, Ok((vec![80], End::Complete)));
+        assert_eq!(answer(None).await, Ok((vec![110], End::Complete)));
     };
     tokio::select! {
         biased;

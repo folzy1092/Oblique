@@ -16,7 +16,7 @@ use crate::folder_projection::{DialogMetadata, Kind};
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
-use crate::{Answered, Dialog, Failure, GroupInfo, Marks, Message, MessageId, PeerId};
+use crate::{Answered, Dialog, Failure, GroupInfo, Marks, Message, MessageId, PeerId, VaultError};
 
 pub(crate) const PAGE: i32 = 50;
 /// A page which nobody waits for.
@@ -241,7 +241,14 @@ pub(crate) async fn cache(
     users: &[e::User],
     chats: &[e::Chat],
 ) -> Result<(), Failure> {
-    wire.session.cache_peers(peer_infos(users, chats)?).await?;
+    let peers = peer_infos(users, chats)?;
+    // Impossible people are a fault of this answer. The stored session is
+    // still good, so the connection can go on.
+    match wire.session.validate_peers(&peers) {
+        Err(VaultError::Corrupt) => return Err(Failure::Unsupported),
+        result => result?,
+    }
+    wire.session.cache_peers(peers).await?;
     wire.faces.learn(users, chats);
     wire.signed.learn(chats);
     Ok(())
