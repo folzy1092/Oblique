@@ -1000,13 +1000,25 @@ impl<'a> Connected<'a> {
         persisted
     }
 
-    fn reaction_current(&self, scope: crate::Scope, peer: PeerId, id: MessageId,
-                        ticket: &std::sync::Weak<()>) -> bool {
-        self.auth == Auth::Authorized && scope.account == self.account.id
-            && ticket.strong_count() > 0 && !self.search_sync_uncertain() && self.wire.waiting() == 0
+    fn reaction_current(
+        &self,
+        scope: crate::Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: &std::sync::Weak<()>,
+    ) -> bool {
+        self.auth == Auth::Authorized
+            && scope.account == self.account.id
+            && ticket.strong_count() > 0
+            && !self.search_sync_uncertain()
+            && self.wire.waiting() == 0
             && self.account.shown.borrow().contains(&Some(peer))
-            && self.account.sharing.search_allowed(peer) && self.typing.allows(peer.0)
-            && !self.restrictions.get(&(peer.0, id.0)).is_some_and(|(_, r)| r.any())
+            && self.account.sharing.search_allowed(peer)
+            && self.typing.allows(peer.0)
+            && !self
+                .restrictions
+                .get(&(peer.0, id.0))
+                .is_some_and(|(_, r)| r.any())
             && self.reactions.target(peer, id)
     }
 
@@ -1104,13 +1116,30 @@ impl<'a> Connected<'a> {
                 return self.authorize(Proof::Password).await;
             }
             _ if self.auth != Auth::Authorized => return Err(Failure::State),
-            Command::InspectReaction { request, scope, peer, id, ref ticket } => {
+            Command::InspectReaction {
+                request,
+                scope,
+                peer,
+                id,
+                ref ticket,
+            } => {
                 self.reactions.revoke();
                 let current = || self.reaction_current(scope, peer, id, ticket);
                 let mut result = if current() {
-                    Box::pin(crate::reaction_send::inspect(&self.wire, peer, id, ticket, current)).await
-                } else { Err(Failure::Stale) };
-                if matches!(result, Err(Failure::Revoked | Failure::ConflictingSession | Failure::Identity | Failure::Protocol)) {
+                    Box::pin(crate::reaction_send::inspect(
+                        &self.wire, peer, id, ticket, current,
+                    ))
+                    .await
+                } else {
+                    Err(Failure::Stale)
+                };
+                if matches!(
+                    result,
+                    Err(Failure::Revoked
+                        | Failure::ConflictingSession
+                        | Failure::Identity
+                        | Failure::Protocol)
+                ) {
                     return result.map(|_| ());
                 }
                 if let Err(Failure::FloodWait(seconds)) = result {
@@ -1118,25 +1147,54 @@ impl<'a> Connected<'a> {
                 }
                 // Reserve before publication, not before network I/O. During
                 // backpressure a rights packet or dropped view may arrive.
-                let slot = self.account.events.reserve().await.map_err(|_| Failure::Stopped)?;
+                let slot = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
                 tokio::task::yield_now().await;
                 if result.is_ok() && !self.reaction_current(scope, peer, id, ticket) {
                     result = Err(Failure::Stale);
                 }
                 if let Ok(ref snapshot) = result {
-                    self.reactions.grant(scope, peer, id, ticket.clone(), snapshot.clone());
+                    self.reactions
+                        .grant(scope, peer, id, ticket.clone(), snapshot.clone());
                 }
-                slot.send(Event::ReactionOpened { request, peer, id, result });
+                slot.send(Event::ReactionOpened {
+                    request,
+                    peer,
+                    id,
+                    result,
+                });
                 self.account.notify();
                 return Ok(());
             }
-            Command::React { request, scope, peer, id, ref intent, ref ticket } => {
+            Command::React {
+                request,
+                scope,
+                peer,
+                id,
+                ref intent,
+                ref ticket,
+            } => {
                 let allowed = self.reactions.consume(scope, peer, id, ticket, intent);
                 let current = || self.reaction_current(scope, peer, id, ticket);
                 let mut result = if allowed && current() {
-                    Box::pin(crate::reaction_send::send(&self.wire, peer, id, intent, ticket, current)).await
-                } else { Err(Failure::Stale) };
-                if matches!(result, Err(Failure::Revoked | Failure::ConflictingSession | Failure::Identity | Failure::Protocol)) {
+                    Box::pin(crate::reaction_send::send(
+                        &self.wire, peer, id, intent, ticket, current,
+                    ))
+                    .await
+                } else {
+                    Err(Failure::Stale)
+                };
+                if matches!(
+                    result,
+                    Err(Failure::Revoked
+                        | Failure::ConflictingSession
+                        | Failure::Identity
+                        | Failure::Protocol)
+                ) {
                     return result.map(|_| ());
                 }
                 if let Err(Failure::FloodWait(seconds)) = result {
@@ -1145,21 +1203,41 @@ impl<'a> Connected<'a> {
                 // For confirmed counts and scoped receipt, reserve both
                 // queue slots together; nothing awaits between final fence
                 // and either publication.
-                let count = if matches!(result, Ok(crate::ReactionOutcome::Confirmed { .. })) { 2 } else { 1 };
-                let mut slots = self.account.events.reserve_many(count).await.map_err(|_| Failure::Stopped)?;
+                let count = if matches!(result, Ok(crate::ReactionOutcome::Confirmed { .. })) {
+                    2
+                } else {
+                    1
+                };
+                let mut slots = self
+                    .account
+                    .events
+                    .reserve_many(count)
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
                 tokio::task::yield_now().await;
                 if result.is_ok() && !self.reaction_current(scope, peer, id, ticket) {
                     result = Ok(crate::ReactionOutcome::Unconfirmed);
                 }
                 if let Ok(crate::ReactionOutcome::Confirmed { ref snapshot, date }) = result {
-                    let values = snapshot.chips.iter().map(|&(emoji,count,_)| (emoji,count)).collect();
+                    let values = snapshot
+                        .chips
+                        .iter()
+                        .map(|&(emoji, count, _)| (emoji, count))
+                        .collect();
                     if let Some(changes) = self.reactions.confirm(peer, id, date, values) {
                         for event in changes.events(false) {
                             slots.next().ok_or(Failure::Stopped)?.send(event);
                         }
-                    } else { result = Ok(crate::ReactionOutcome::Unconfirmed); }
+                    } else {
+                        result = Ok(crate::ReactionOutcome::Unconfirmed);
+                    }
                 }
-                slots.next().ok_or(Failure::Stopped)?.send(Event::Reacted { request, peer, id, result });
+                slots.next().ok_or(Failure::Stopped)?.send(Event::Reacted {
+                    request,
+                    peer,
+                    id,
+                    result,
+                });
                 self.account.notify();
                 return Ok(());
             }

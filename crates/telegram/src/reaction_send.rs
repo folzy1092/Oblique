@@ -148,8 +148,13 @@ fn eligible(raw: &t::Message, peer: PeerId, id: MessageId, owner: i64) -> bool {
         && raw.quick_reply_shortcut_id.is_none()
         && raw.schedule_repeat_period.is_none()
         && !chats::restricted(raw)
-        && !raw.media_unread && raw.report_delivery_until_date.is_none()
-        && !raw.entities.as_ref().is_some_and(|entities| entities.iter().any(|e| matches!(e, e::MessageEntity::Spoiler(_))))
+        && !raw.media_unread
+        && raw.report_delivery_until_date.is_none()
+        && !raw.entities.as_ref().is_some_and(|entities| {
+            entities
+                .iter()
+                .any(|e| matches!(e, e::MessageEntity::Spoiler(_)))
+        })
         && raw.reply_to.is_none()
         && crate::actions::text_kind(raw).ordinary()
         && raw
@@ -160,9 +165,17 @@ fn eligible(raw: &t::Message, peer: PeerId, id: MessageId, owner: i64) -> bool {
 
 /// Current data for the exact target. No peer cache changes, no body retention.
 fn direct_user(user: &t::User) -> Result<(), Failure> {
-    if user.min { return Err(Failure::Unconfirmed); }
-    if user.is_self || user.bot || user.deleted || user.restricted || user.restriction_reason.is_some()
-        || user.contact_require_premium || user.send_paid_messages_stars.is_some() {
+    if user.min {
+        return Err(Failure::Unconfirmed);
+    }
+    if user.is_self
+        || user.bot
+        || user.deleted
+        || user.restricted
+        || user.restriction_reason.is_some()
+        || user.contact_require_premium
+        || user.send_paid_messages_stars.is_some()
+    {
         return Err(Failure::Denied);
     }
     Ok(())
@@ -175,31 +188,63 @@ fn direct_rights(response: &e::users::UserFull, peer: PeerId) -> Result<(), Fail
         return Err(Failure::Unconfirmed);
     }
     let mut matched = full.users.iter().filter(|u| u.id() == peer.0);
-    let Some(e::User::User(user)) = matched.next() else { return Err(Failure::Unconfirmed); };
-    if matched.next().is_some() { return Err(Failure::Unconfirmed); }
+    let Some(e::User::User(user)) = matched.next() else {
+        return Err(Failure::Unconfirmed);
+    };
+    if matched.next().is_some() {
+        return Err(Failure::Unconfirmed);
+    }
     direct_user(user)?;
     let e::PeerSettings::Settings(settings) = &info.settings;
-    if info.blocked || info.bot_info.is_some() || info.contact_require_premium
-        || info.noforwards_my_enabled || info.noforwards_peer_enabled || info.ttl_period.is_some()
-        || info.send_paid_messages_stars.is_some() || settings.charge_paid_message_stars.is_some() {
+    if info.blocked
+        || info.bot_info.is_some()
+        || info.contact_require_premium
+        || info.noforwards_my_enabled
+        || info.noforwards_peer_enabled
+        || info.ttl_period.is_some()
+        || info.send_paid_messages_stars.is_some()
+        || settings.charge_paid_message_stars.is_some()
+    {
         return Err(Failure::Denied);
     }
     Ok(())
 }
 
-fn fresh(response: e::messages::Messages, peer: PeerId, id: MessageId, owner: i64) -> Result<Snapshot, Failure> {
-    let e::messages::Messages::Messages(mut batch) = response else { return Err(Failure::Changed); };
-    if batch.messages.len() != 1 || batch.users.len().saturating_add(batch.chats.len()).saturating_add(batch.topics.len()) > 10_000 {
+fn fresh(
+    response: e::messages::Messages,
+    peer: PeerId,
+    id: MessageId,
+    owner: i64,
+) -> Result<Snapshot, Failure> {
+    let e::messages::Messages::Messages(mut batch) = response else {
+        return Err(Failure::Changed);
+    };
+    if batch.messages.len() != 1
+        || batch
+            .users
+            .len()
+            .saturating_add(batch.chats.len())
+            .saturating_add(batch.topics.len())
+            > 10_000
+    {
         return Err(Failure::Changed);
     }
     let mut matched = batch.users.iter().filter(|u| u.id() == peer.0);
     if let Some(user) = matched.next() {
-        if matched.next().is_some() { return Err(Failure::Unconfirmed); }
-        let e::User::User(user) = user else { return Err(Failure::Unconfirmed); };
+        if matched.next().is_some() {
+            return Err(Failure::Unconfirmed);
+        }
+        let e::User::User(user) = user else {
+            return Err(Failure::Unconfirmed);
+        };
         direct_user(user)?;
     }
-    let Some(e::Message::Message(row)) = batch.messages.pop() else { return Err(Failure::Changed); };
-    if !eligible(&row, peer, id, owner) { return Err(Failure::Changed); }
+    let Some(e::Message::Message(row)) = batch.messages.pop() else {
+        return Err(Failure::Changed);
+    };
+    if !eligible(&row, peer, id, owner) {
+        return Err(Failure::Changed);
+    }
     Ok(snapshot(row.reactions.as_ref()))
 }
 
@@ -338,15 +383,20 @@ async fn preflight(
     wire.within(Duration::from_secs(12), async {
         let target = chats::resolve(wire, peer).await?;
         active()?;
-        if target.id.bot_api_dialog_id() != Some(peer.0) { return Err(Failure::Unconfirmed); }
+        if target.id.bot_api_dialog_id() != Some(peer.0) {
+            return Err(Failure::Unconfirmed);
+        }
         let full = f::users::GetFullUser { id: target.into() };
         let before = wire.checked_read_origin(&full).await.map_err(read_error)?;
         tokio::task::yield_now().await;
         active()?;
         direct_rights(&before, peer)?;
-        let response = wire.checked_read_origin(&f::messages::GetMessages {
-            id: vec![t::InputMessageId { id: id.0 }.into()],
-        }).await.map_err(read_error)?;
+        let response = wire
+            .checked_read_origin(&f::messages::GetMessages {
+                id: vec![t::InputMessageId { id: id.0 }.into()],
+            })
+            .await
+            .map_err(read_error)?;
         let snapshot = fresh(response, peer, id, owner)?;
         tokio::task::yield_now().await;
         active()?;
@@ -355,7 +405,8 @@ async fn preflight(
         active()?;
         direct_rights(&after, peer)?;
         Ok((target, owner, snapshot))
-    }).await
+    })
+    .await
 }
 
 /// Explicit picker/read-back request. No read receipt is sent.
