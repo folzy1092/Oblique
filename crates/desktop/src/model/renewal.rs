@@ -154,7 +154,10 @@ impl Timeline {
 
     /// A photograph is open, perhaps one of this chat.
     pub(crate) fn cover(&mut self, photo: Option<MessageId>) {
-        let last = self.rows.back().filter(|_| self.at_bottom);
+        let last = self
+            .rows
+            .back()
+            .filter(|_| self.at_bottom && !self.restoring_saved);
         let end = last.map(|row| row.id);
         self.covered = Covered { photo, end };
     }
@@ -200,6 +203,16 @@ impl Timeline {
         self.drawn.text = first.map(|((id, _), text)| (id, text));
         if end && let Some((_, place)) = &mut self.holes.end {
             *place = self.anchor;
+        }
+    }
+
+    /// Before the first page the last row is the old end, whoever stands there.
+    pub(crate) fn note_old_end(&mut self) {
+        if self.at_bottom
+            && let Some(renewal) = &self.renewal
+            && renewal.from.is_none()
+        {
+            self.holes.end = Some((renewal.kept, self.anchor));
         }
     }
 

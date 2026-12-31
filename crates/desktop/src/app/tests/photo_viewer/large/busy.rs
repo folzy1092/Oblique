@@ -174,6 +174,114 @@ fn whoever_was_at_the_end_begins_with_the_new_messages() {
     }
 }
 
+/// The first page after the break is still on its way when the view closes.
+#[test]
+fn missed_messages_are_not_read_when_the_view_closes_before_their_page() {
+    let row = |id: i32| match id {
+        200 => photo(200, 9001, (640, 480)),
+        _ => text(id),
+    };
+    // Some come before the break, or the first one after it.
+    for (before, after, first) in [(2, 0, 203), (0, 1, 201), (0, 0, 201)] {
+        let (_dir, mut lab) = chat((150..=200).map(row).collect());
+        let at = place(&mut lab);
+        assert!(opens(&mut lab, at));
+        for id in 201..201 + before {
+            tell(&mut lab, WireEvent::Message(text(id)));
+            rest(&mut lab);
+        }
+        tell(&mut lab, WireEvent::Repairing);
+        rest(&mut lab);
+        back(&mut lab);
+        let last = 240 + before + after;
+        let mut dialogs = lab.app.model.dialogs.clone();
+        let dialog = dialogs.iter_mut().find(|d| d.peer == PEER).unwrap();
+        dialog.top_message = MessageId(last - after);
+        dialog.unread = (last - after - 200) as u32;
+        list(&mut lab, dialogs);
+        // The commands of a frame go to the stand.
+        let commands = std::mem::take(&mut lab.app.model.commands);
+        for id in last - after + 1..=last {
+            tell(&mut lab, WireEvent::Message(text(id)));
+        }
+        rest(&mut lab);
+        assert!(lab.app.photo_viewer.is_open());
+        escape(&mut lab);
+        rest(&mut lab);
+        lab.app.model.commands = commands;
+        assert!(!pages(&mut lab, (150, last), row).is_empty());
+        rest(&mut lab);
+        let rows = seen(&mut lab);
+        assert_eq!(rows[0], first, "{before} {after}");
+        assert!(!lab.app.model.timelines[&PEER].at_bottom);
+        let unseen = last - unread(&lab) as i32 - rows.last().unwrap();
+        assert!((-1..=1).contains(&unseen), "{before} {after} {unseen}");
+    }
+}
+
+/// It is still being looked for, and the chat shows its end meanwhile.
+#[test]
+fn a_photograph_leaves_the_saved_place_of_the_other_pane() {
+    const OTHER: PeerId = PeerId(2);
+    let (_dir, mut lab) = chat(vec![photo(200, 9001, (640, 480))]);
+    lab.viewport = vec2(1500., 820.);
+    let m = &mut lab.app.model;
+    m.timelines.remove(&OTHER);
+    m.secondary = Some(OTHER);
+    let place = (MessageId(420), 0.);
+    let t = m.timelines.entry(OTHER).or_default();
+    t.restore_anchor(Some(place));
+    m.request_history(OTHER);
+    let request = |lab: &mut Lab| {
+        let mut commands = lab.app.model.commands.drain(..);
+        commands.find_map(|command| match command {
+            Command::History {
+                peer: OTHER,
+                request,
+                before,
+            } => Some((request, before)),
+            _ => None,
+        })
+    };
+    let answer = |lab: &mut Lab, request, to: i32| {
+        let row = |id| Message {
+            peer: OTHER,
+            ..text(id)
+        };
+        let page = WireEvent::History {
+            peer: OTHER,
+            request,
+            head: None,
+            next: Some(MessageId(to - 49)),
+            messages: (to - 49..=to).map(row).collect(),
+        };
+        tell(lab, page);
+    };
+    let (first, _) = request(&mut lab).unwrap();
+    answer(&mut lab, first, 500);
+    let mut next = request(&mut lab);
+    let at = loaded(&mut lab, 1)[0].center();
+    assert!(opens(&mut lab, at));
+    tell(
+        &mut lab,
+        WireEvent::Message(Message {
+            peer: OTHER,
+            ..text(501)
+        }),
+    );
+    rest(&mut lab);
+    escape(&mut lab);
+    rest(&mut lab);
+    while let Some((request_id, before)) = next {
+        answer(&mut lab, request_id, before.unwrap().0 - 1);
+        next = request(&mut lab);
+    }
+    rest(&mut lab);
+    let t = &lab.app.model.timelines[&OTHER];
+    assert_eq!(t.anchor.map(|(id, _)| id), Some(place.0));
+    assert!(!t.at_bottom);
+}
+
 #[test]
 fn whoever_was_not_at_the_end_comes_back_to_the_same_place() {
     let mut rows: Vec<_> = (150..200).map(text).collect();
