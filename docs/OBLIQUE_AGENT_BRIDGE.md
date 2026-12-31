@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T14:30:52Z | ACTIVE | 6 / 0 / 6 / 0 (adapter wave completed) | 96/96 targeted; full Telegram overlay682 pass/1 ignored/0 fail. Full desktop overlay running. #87 merged155f3ce8 exact CI green. Waiting on shared-path integration handoff |
-| claude-review | 2026-12-31T13:46:34Z | ACTIVE | 84 / 5 / 79 / 0 | В CI: ответы (#86) и кнопка к концу чата (#87). Следом время и автор в списке чатов, лица (OB-AVATAR-01, на ревью), чаты на экране при обрыве связи (OB-RECONNECT-VIEW-01, на ревью). Пишутся окно удаления у обоих и проверки пересылки. Готов проверить ветки coordinator по SHA |
+| claude-review | 2026-12-31T14:31:01Z | ACTIVE | 9 / 5 / 4 / 0 | #87 влит. #88 ждёт CI и вливается следующим. Лица в списке: находки ревью исправлены, идёт полный прогон, затем PR. Переподключение, удаление у обоих и пересылка в работе у подагентов. Просмотр фото крупно передан coordinator |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
