@@ -70,6 +70,98 @@ fn logic_only(lab: &mut Lab, raw: RawInput) {
 }
 
 #[test]
+fn inline_copy_does_not_resurrect_after_closed_then_reopened_events() {
+    for group in [false, true] {
+        let (_dir, mut lab) = fixture();
+        // Keep the exact loaded keyboard Arc across both authority updates.
+        let allowed = oblique_telegram::GroupDetails {
+            kind: oblique_telegram::GroupKind::Group,
+            members: Some(3),
+            role: Some(oblique_telegram::GroupRole::Member),
+            protected: false,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+            community: false,
+        };
+        if group {
+            let index = lab
+                .app
+                .model
+                .dialogs
+                .iter()
+                .position(|d| d.peer == PEER)
+                .unwrap();
+            lab.app.model.dialogs[index].group = Some(Arc::new(
+                oblique_telegram::GroupInfo::Active(allowed.clone()),
+            ));
+        }
+        let at = label(&mut lab, "Далее");
+        click(&mut lab, at, PointerButton::Secondary);
+        let menu = label(&mut lab, "Скопировать callback");
+        assert!(crate::chats::inline_copy_pending(&lab.ctx));
+        let before = lab.app.model.timelines[&PEER]
+            .rows
+            .back()
+            .unwrap()
+            .extra
+            .inline
+            .as_ref()
+            .unwrap()
+            .clone();
+        let events = if group {
+            let mut denied = allowed.clone();
+            denied.personal = Some(oblique_telegram::Limits {
+                actions: Box::new([oblique_telegram::GroupAction::ViewMessages]),
+                until_date: 0,
+            });
+            vec![
+                tg::Event::Groups(vec![(
+                    PEER,
+                    Arc::new(oblique_telegram::GroupInfo::Active(denied)),
+                )]),
+                tg::Event::Groups(vec![(
+                    PEER,
+                    Arc::new(oblique_telegram::GroupInfo::Active(allowed.clone())),
+                )]),
+            ]
+        } else {
+            vec![
+                tg::Event::Sharing(vec![(PEER, true)]),
+                tg::Event::Sharing(vec![(PEER, false)]),
+            ]
+        };
+        // Same production account delivery function as the 64-event poll loop;
+        // no UI pass between restriction and subsequent reopening.
+        for event in events {
+            App::deliver_account_event(&mut lab.app.desk, &mut lab.app.model, &lab.ctx, event);
+            assert!(
+                !crate::chats::inline_copy_pending(&lab.ctx),
+                "lease survived authority boundary"
+            );
+        }
+        let after = lab.app.model.timelines[&PEER]
+            .rows
+            .back()
+            .unwrap()
+            .extra
+            .inline
+            .as_ref()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&before, after),
+            "unchanged keyboard proves sticky authority fence"
+        );
+        click(&mut lab, menu, PointerButton::Primary);
+        assert!(!crate::chats::inline_copy_pending(&lab.ctx));
+        assert!(lab.app.model.commands.iter().all(|c| !matches!(
+            c,
+            tg::Command::Send { .. } | tg::Command::CopyMessageLink { .. }
+        )));
+    }
+}
+
+#[test]
 fn inline_copy_menu_and_press_are_revoked_without_paint() {
     for case in 0..4 {
         let (_dir, mut lab) = fixture();

@@ -279,7 +279,7 @@ impl App {
         {
             crate::chats::revoke_inline_copy(ctx);
         } else {
-            crate::chats::reconcile_inline_copy(ctx, &self.model);
+            crate::chats::reconcile_inline_copy(ctx, &self.model, true);
         }
     }
 
@@ -1318,6 +1318,19 @@ impl App {
         self.desk.deliver(&mut self.model, tg::Event::Failed(error));
     }
 
+    fn deliver_account_event(
+        desk: &mut desktop::Desk,
+        model: &mut Model,
+        ctx: &egui::Context,
+        event: tg::Event,
+    ) {
+        crate::chats::inline_copy_before_event(ctx, &event);
+        desk.deliver(model, event);
+        // Keep the privacy boundary sticky even when opposite facts arrive in
+        // the same 64-event poll batch, before any UI is painted.
+        crate::chats::reconcile_inline_copy(ctx, model, true);
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.job {
             let res = match rx.try_recv() {
@@ -1472,7 +1485,7 @@ impl App {
                     self.entry.zeroize();
                     self.page = self.page.after_auth(*auth);
                 }
-                self.desk.deliver(&mut self.model, event);
+                Self::deliver_account_event(&mut self.desk, &mut self.model, ctx, event);
                 if event_number == 63 {
                     ctx.request_repaint();
                 }

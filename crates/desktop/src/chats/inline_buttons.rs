@@ -81,6 +81,7 @@ fn description(effect: &Effect) -> String {
 pub(super) struct Identity {
     pub scope: Scope,
     pub peer: PeerId,
+    pub secondary: bool,
     pub epoch: u64,
     pub message: MessageId,
 }
@@ -137,9 +138,16 @@ pub(crate) fn inline_copy_modal_free(model: &crate::model::Model) -> bool {
         && model.guard.pending.is_none()
 }
 
-fn still_current(model: &crate::model::Model, l: &CopyLease) -> bool {
+fn still_current(model: &crate::model::Model, l: &CopyLease, require_drawn: bool) -> bool {
     let k = l.identity;
+    let pane = if k.secondary {
+        model.secondary
+    } else {
+        model.primary
+    };
     if model.scope != k.scope
+        || pane != Some(k.peer)
+        || (require_drawn && model.drawn[usize::from(k.secondary)] != Some(k.peer))
         || !super::may_copy(model, k.peer)
         || !model
             .dialog(k.peer)
@@ -164,18 +172,40 @@ fn still_current(model: &crate::model::Model, l: &CopyLease) -> bool {
 }
 
 /// Recheck current row/scope/rights even on logic-only worker updates.
-pub(crate) fn reconcile_inline_copy(ctx: &egui::Context, model: &crate::model::Model) {
+pub(crate) fn reconcile_inline_copy(
+    ctx: &egui::Context,
+    model: &crate::model::Model,
+    require_drawn: bool,
+) {
     if !inline_copy_modal_free(model) {
         revoke_inline_copy(ctx);
         return;
     }
     if lease(ctx, menu_key()).is_some_and(|l| {
-        !still_current(model, &l) || !egui::Popup::is_id_open(ctx, l.widget.with("popup"))
+        !still_current(model, &l, require_drawn)
+            || !egui::Popup::is_id_open(ctx, l.widget.with("popup"))
     }) {
         close_copy(ctx);
     }
-    if lease(ctx, press_key()).is_some_and(|l| !still_current(model, &l)) {
+    if lease(ctx, press_key()).is_some_and(|l| !still_current(model, &l, require_drawn)) {
         forget(ctx, press_key());
+    }
+}
+
+/// Observe restrictions before model ingestion, including multiple opposite
+/// sharing/group facts in one event. Later reopening cannot resurrect a lease.
+pub(crate) fn inline_copy_before_event(ctx: &egui::Context, event: &oblique_telegram::Event) {
+    let denies = |l: CopyLease| match event {
+        oblique_telegram::Event::Sharing(rows) => rows
+            .iter()
+            .any(|(peer, closed)| *peer == l.identity.peer && *closed),
+        oblique_telegram::Event::Groups(rows) => rows
+            .iter()
+            .any(|(peer, info)| *peer == l.identity.peer && !allowed_chat(*peer, Some(info))),
+        _ => false,
+    };
+    if lease(ctx, menu_key()).is_some_and(denies) || lease(ctx, press_key()).is_some_and(denies) {
+        revoke_inline_copy(ctx);
     }
 }
 
@@ -936,6 +966,7 @@ mod tests {
                                     generation: 1,
                                 },
                                 peer: PeerId(1),
+                                secondary: false,
                                 epoch: 1,
                                 message: MessageId(1),
                             },
