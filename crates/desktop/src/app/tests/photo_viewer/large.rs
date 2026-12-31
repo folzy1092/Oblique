@@ -6,6 +6,8 @@ use super::*;
 use crate::streamer::Streamer;
 use egui::CursorIcon;
 
+mod busy;
+
 const WHOLE: (u16, u16) = (1280, 960);
 
 /// With the usual files of one photograph: m, x and y.

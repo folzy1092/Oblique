@@ -5,7 +5,7 @@
 
 use crate::{
     chats,
-    model::Model,
+    model::{Model, Timeline, held::Waits},
     photo_viewer_egui::{self, Outcome},
     photo_viewer_state::Viewer,
     streamer::Streamer,
@@ -181,6 +181,16 @@ impl Session {
             return false;
         }
         (self.target, self.return_to) = (Some(intent), None);
+        for peer in model.drawn.into_iter().flatten() {
+            if let Some(t) = model.timelines.get_mut(&peer) {
+                t.cover((peer == intent.peer).then_some(intent.message));
+            }
+        }
+        if model.waits_for(intent.peer, intent.message) == Some(Waits::Message) {
+            // Its larger file may be asked for only when the pages of the chat
+            // have reached it, and after a long break they stop before.
+            model.renew_more(intent.peer);
+        }
         ctx.request_repaint();
         true
     }
@@ -205,6 +215,9 @@ impl Session {
             .filter(|_| allowed)
             .and_then(|intent| intent.texture(ctx, &self.viewer, model, streamer));
         let outcome = photo_viewer_egui::show(&mut self.viewer, ctx, modal_id(), texture);
+        if outcome != Outcome::Showing && self.target.is_some() {
+            model.timelines.values_mut().for_each(Timeline::uncover);
+        }
         match outcome {
             Outcome::Showing => {}
             Outcome::Dismissed => {

@@ -168,8 +168,11 @@ impl Model {
             let visible = id.0 > 0 && messages.iter().any(|m| m.peer == peer && m.id == id);
             (id, visible)
         });
+        let pictures = messages.iter().filter_map(|m| m.extra.picture.clone());
+        let named: Vec<_> = pictures.collect();
         if renews.is_some() {
             self.renew_page(peer, next, messages);
+            named.iter().for_each(|picture| self.loads.named(picture));
             self.show_head(peer, snapshot);
             self.settle_renewal(peer);
             return;
@@ -183,8 +186,6 @@ impl Model {
             t.confirm_before(id);
         }
         let empty = messages.is_empty();
-        let pictures = messages.iter().filter_map(|m| m.extra.picture.clone());
-        let named: Vec<_> = pictures.collect();
         t.page(peer, messages);
         named.iter().for_each(|picture| self.loads.named(picture));
         let active = self.primary == Some(peer) || self.secondary == Some(peer);

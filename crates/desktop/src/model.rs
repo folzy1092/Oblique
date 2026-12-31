@@ -153,6 +153,7 @@ pub struct Timeline {
     pub(crate) renewal: Option<renewal::Renewal>,
     holes: renewal::Holes,
     drawn: renewal::Drawn,
+    covered: renewal::Covered,
     /// The answers from which the person has gone up to other messages.
     pub(crate) returns: crate::chats::corner::Returns,
     pub end: bool,

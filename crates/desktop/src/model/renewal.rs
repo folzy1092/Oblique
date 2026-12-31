@@ -49,6 +49,15 @@ pub(crate) struct Drawn {
     text: Option<(MessageId, f32)>,
 }
 
+/// While an open photograph lies over the chat.
+#[derive(Default)]
+pub(crate) struct Covered {
+    /// The row of the photograph. It is looked at, so it stays loaded.
+    photo: Option<MessageId>,
+    /// The end was on the screen: the newest row then.
+    end: Option<MessageId>,
+}
+
 fn same(a: Place, b: Place) -> bool {
     match (a, b) {
         (Some((a, from)), Some((b, to))) => a == b && (from - to).abs() < 1.,
@@ -140,6 +149,25 @@ impl Timeline {
         match before.filter(hole) {
             Some(above) => self.show_hole(above),
             None => self.begin_at(id),
+        }
+    }
+
+    /// A photograph is open, perhaps one of this chat.
+    pub(crate) fn cover(&mut self, photo: Option<MessageId>) {
+        let last = self.rows.back().filter(|_| self.at_bottom);
+        let end = last.map(|row| row.id);
+        self.covered = Covered { photo, end };
+    }
+
+    /// It is closed. Nobody has seen what has come below the end meanwhile, so
+    /// the view begins with that. If all of it fits, this is the end again.
+    pub(crate) fn uncover(&mut self) {
+        let Some(last) = std::mem::take(&mut self.covered).end else {
+            return;
+        };
+        let new = self.rows.partition_point(|row| row.id.0 <= last.0);
+        if let Some(id) = self.rows.get(new).map(|row| row.id) {
+            self.begin_at_new(id);
         }
     }
 
@@ -304,7 +332,7 @@ impl Model {
     }
 
     /// The person wants the messages of a chat which is being renewed.
-    pub(super) fn renew_more(&mut self, peer: PeerId) {
+    pub(crate) fn renew_more(&mut self, peer: PeerId) {
         if let Some(t) = self.timelines.get_mut(&peer)
             && let Some(renewal) = &mut t.renewal
         {
@@ -333,7 +361,9 @@ impl Model {
         // Above the first row nothing is missing, it is only not loaded.
         let first = t.rows.front().map_or(i32::MAX, |row| row.id.0);
         t.holes.after.retain(|after| first <= after.0);
-        let seen = t.anchor.map_or(i32::MAX, |(id, _)| id.0);
+        let first = t.anchor.map(|(id, _)| id);
+        let seen = first.into_iter().chain(t.covered.photo);
+        let seen = seen.map(|id| id.0).min().unwrap_or(i32::MAX);
         let covered = |from| from == 0 || seen >= from && t.holes.after.is_empty();
         if renewal.from.is_some_and(covered) {
             t.finish_renewal();
