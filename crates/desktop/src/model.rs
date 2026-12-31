@@ -347,6 +347,9 @@ pub struct Model {
     notify_asked: bool,
     /// After a refusal: when to ask again, and how often it was refused.
     notify_retry: (Option<Instant>, u8),
+    /// Chats whose own mute setting is being changed, with the request.
+    pub(crate) muting: HashMap<PeerId, u64>,
+    pub(crate) clock: oblique_telegram::ServerClock,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
@@ -409,6 +412,8 @@ impl Model {
             notify_defaults: Default::default(),
             notify_asked: false,
             notify_retry: Default::default(),
+            muting: Default::default(),
+            clock: Default::default(),
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
@@ -495,6 +500,28 @@ impl Model {
             MuteState::MutedUntil(at) => Some(at.seconds()),
             MuteState::Audible | MuteState::Unknown => None,
         }
+    }
+
+    /// Whether this chat notifies, for its menu. `None` when the menu has no
+    /// such item: Saved Messages and forums, as in MawGram, a community, which
+    /// needs a request of its own, and any chat which could still be one.
+    pub(crate) fn mute_state(
+        &self,
+        dialog: &Dialog,
+        now: Option<i64>,
+    ) -> Option<oblique_telegram::dialog_mute::MuteState> {
+        let offered = match dialog.group.as_deref() {
+            Some(group) => group.can_mute(),
+            None => {
+                let owner = self.notify_defaults.owner;
+                dialog.peer.0 > 0 && owner.is_some_and(|owner| owner != dialog.peer)
+            }
+        };
+        if self.auth != Auth::Authorized || !offered {
+            return None;
+        }
+        let now = oblique_telegram::dialog_mute::UnixTime::new(now?).ok()?;
+        Some(dialog.mute.effective(self.mute_default(dialog), now))
     }
 
     pub fn group_unavailable(&self, peer: PeerId) -> bool {
@@ -639,8 +666,11 @@ impl Model {
         let start = self.dialogs.len();
         let mut pinned = !found.is_empty();
         for dialog in dialogs {
-            if self.dialogs.len() + found.len() == MAX_DIALOGS {
-                break;
+            // A waiting row has its place already, even in a full list.
+            if self.dialogs.len() + found.len() == MAX_DIALOGS
+                && !found.iter().any(|row| row.peer == dialog.peer)
+            {
+                continue;
             }
             // Overlapping pages must not undo a later live pin, move or edit.
             if dialog.archived != archived || self.indices.contains_key(&dialog.peer) {
@@ -728,17 +758,72 @@ impl Model {
         crate::chats::forward::cancel(self);
         self.shot = None;
         self.save_document = None;
+        self.warn(message);
+    }
+    /// Worker loss can arrive as Offline followed by a generic failure. Keep
+    /// the advice about an unknown result visible until the user dismisses it.
+    pub(crate) fn warn(&mut self, message: impl Into<String>) {
         self.error = true;
-        // Worker loss can arrive as Offline followed by a generic failure.
-        // Keep the advice visible until the user dismisses the notice.
-        let mut message = new_group::warned(self.notice.as_deref(), message.into());
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.contains(warning)) && !message.contains(warning)
-        {
-            message.push(' ');
-            message.push_str(warning);
+        self.notice = Some(self.with_advice(message.into()));
+    }
+    /// Good news keeps the advice as well. It looks like an error only if
+    /// something of it is still in doubt.
+    pub(crate) fn say(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let notice = self.with_advice(message.clone());
+        self.error = Self::doubtful(&notice);
+        self.notice = Some(notice);
+    }
+    /// The result is known by now, so nothing is left to check.
+    pub(crate) fn drop_advice(&mut self, advice: &str) {
+        let Some(shown) = self
+            .notice
+            .as_deref()
+            .filter(|shown| shown.contains(advice))
+        else {
+            return;
+        };
+        let rest: Vec<_> = shown.split(advice).map(str::trim).collect();
+        let rest = rest.join(" ").trim().to_owned();
+        self.error &= !rest.is_empty();
+        self.notice = (!rest.is_empty()).then_some(rest);
+    }
+    const DOUBTS: [&str; 5] = [
+        crate::chats::forward::UNCERTAIN,
+        new_group::UNCERTAIN,
+        new_group::NOT_CREATED,
+        invite::UNCERTAIN,
+        contacts::people::UNCERTAIN,
+    ];
+    fn doubtful(notice: &str) -> bool {
+        Self::DOUBTS.iter().any(|doubt| notice.contains(doubt))
+    }
+    fn with_advice(&self, mut message: String) -> String {
+        let shown = self.notice.as_deref().unwrap_or_default();
+        let settled = [
+            new_group::CREATED,
+            new_group::PARTLY,
+            new_group::NO_ROOM,
+            invite::PARTIAL,
+            invite::ADDED,
+        ];
+        for advice in Self::DOUBTS.into_iter().chain(settled) {
+            if shown.contains(advice) && !message.contains(advice) {
+                message.push(' ');
+                message.push_str(advice);
+            }
         }
-        self.notice = Some(message);
+        message
+    }
+    pub(crate) fn change_mute(&mut self, peer: PeerId, change: oblique_telegram::MuteChange) {
+        self.next_request += 1;
+        let request = self.next_request;
+        self.muting.insert(peer, request);
+        self.commands.push(Command::Mute {
+            request,
+            peer,
+            change,
+        });
     }
     pub(crate) fn next_edit_request(&mut self) -> u64 {
         self.next_request += 1;
@@ -1065,9 +1150,7 @@ impl Model {
     }
 
     pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
-        self.error = true;
-        let message = crate::errors::network(error);
-        self.notice = Some(new_group::warned(self.notice.as_deref(), message));
+        self.warn(crate::errors::network(error));
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1086,6 +1169,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
+                    self.muting.clear();
                     crate::chats::forward::cancel(self);
                     crate::chats::poll::cancel(self);
                     self.shot = None;
@@ -1106,7 +1190,7 @@ impl Model {
                     }
                 } else {
                     self.pages = Default::default();
-                    self.contacts.suspend();
+                    self.suspend_contacts();
                     self.suspend_group(auth);
                     self.suspend_invite(auth);
                     self.change = None;
@@ -1176,7 +1260,7 @@ impl Model {
                 crate::errors::network(err)
             )),
             Event::Contacts { request, contacts } => {
-                self.contacts.loaded(request, &contacts);
+                self.contacts_loaded(request, &contacts);
                 self.refresh_group();
                 self.refresh_invite();
             }
@@ -1196,10 +1280,13 @@ impl Model {
             | Event::HistoryFailed { error, .. }
             | Event::ContactsFailed { error, .. }
             | Event::PeerDialogFailed { error, .. }
-                if self.auth == Auth::Offline =>
-            {
-                self.network_error(error)
-            }
+            | Event::Muted {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => self.network_error(error),
+            Event::Person {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => self.fail_action(crate::errors::network(error)),
+            Event::Person { request, result } => self.person_answered(request, result),
             // Without this the account would go offline and never say why.
             Event::NotifyDefaultsFailed(
                 error @ (Failure::Revoked
@@ -1283,6 +1370,7 @@ impl Model {
                 dialogs,
                 more,
             } => self.append_dialogs(archived, dialogs, more),
+            Event::Owner(peer) => self.notify_defaults.owner = Some(peer),
             Event::NotifyDefaults(defaults) => {
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
@@ -1424,6 +1512,32 @@ impl Model {
                     }
                 }
             }
+            Event::Muted {
+                request,
+                peer,
+                result,
+            } => {
+                // An answer from an earlier connection means nothing now.
+                if self.muting.get(&peer) != Some(&request) {
+                    return;
+                }
+                self.muting.remove(&peer);
+                let mute = match result {
+                    Ok(mute) => mute,
+                    Err(Failure::Unconfirmed) => {
+                        self.warn(
+                            "Telegram не подтвердил изменение уведомлений. \
+                             Выберите нужное в меню чата ещё раз.",
+                        );
+                        oblique_telegram::dialog_mute::DialogMute::Unknown
+                    }
+                    Err(error) => return self.network_error(error),
+                };
+                if let Some(&i) = self.indices.get(&peer) {
+                    self.dialogs[i].mute = mute;
+                }
+            }
+            // This may be another device, so a change under way stays so.
             Event::DialogMute { peer, mute } => {
                 if let Some(&i) = self.indices.get(&peer)
                     && !self.group_unavailable(peer)
@@ -1523,8 +1637,7 @@ impl Model {
                 }) {
                     self.pending.remove(idx);
                     let time = crate::chats::schedule::label(schedule_date);
-                    self.error = false;
-                    self.notice = Some(format!("Запрос на отправку {time} принят."));
+                    self.say(format!("Запрос на отправку {time} принят."));
                 }
             }
             Event::Sent {
@@ -2679,7 +2792,10 @@ mod tests {
             m.ingest(m.scope, unrelated);
             assert_eq!(m.pending.len(), 1);
         }
+        // The advice about something unknown is not over with this receipt.
+        m.warn(new_group::UNCERTAIN);
         m.ingest(m.scope, receipt(peer, 7, date));
+        assert!(m.error && m.notice.as_ref().unwrap().ends_with(new_group::UNCERTAIN));
         assert!(m.pending.is_empty());
         assert_eq!(m.timelines[&peer].rows.len(), rows);
         assert_eq!(m.dialog(peer).unwrap().preview, preview);

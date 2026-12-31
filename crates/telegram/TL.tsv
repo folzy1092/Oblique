@@ -149,7 +149,7 @@ layer	kind	symbol	id	consumer
 233	rpc	account.updateConnectedBot	66a08c7e	binding only
 233	rpc	account.updateDeviceLocked	38df3532	binding only
 233	rpc	account.updateEmojiStatus	fbd3de6b	binding only
-233	rpc	account.updateNotifySettings	84be5b93	binding only
+233	rpc	account.updateNotifySettings	84be5b93	mute_change.rs
 233	rpc	account.updatePasswordSettings	a59b102f	binding only
 233	rpc	account.updatePersonalChannel	d94305e0	binding only
 233	rpc	account.updateProfile	78515775	binding only
@@ -571,7 +571,7 @@ layer	kind	symbol	id	consumer
 233	type	contactBirthday	1d998733	binding only
 233	type	contactStatus	16d9703b	binding only
 233	rpc	contacts.acceptContact	f831a20f	binding only
-233	rpc	contacts.addContact	d9ba2e54	binding only
+233	rpc	contacts.addContact	d9ba2e54	contact_edit.rs
 233	rpc	contacts.block	2e2e8734	binding only
 233	rpc	contacts.blockFromReplies	29a8962c	binding only
 233	type	contacts.blocked	ade1591	binding only
@@ -580,7 +580,7 @@ layer	kind	symbol	id	consumer
 233	type	contacts.contacts	eae87e42	binding only
 233	type	contacts.contactsNotModified	b74ba9d2	binding only
 233	rpc	contacts.deleteByPhones	1013fd9e	binding only
-233	rpc	contacts.deleteContacts	96a0e00	binding only
+233	rpc	contacts.deleteContacts	96a0e00	contact_edit.rs
 233	rpc	contacts.editCloseFriends	ba6705f0	binding only
 233	rpc	contacts.exportContactToken	f8654027	binding only
 233	rpc	contacts.exportNoPaidMessagesToken	83c586ae	binding only
@@ -601,7 +601,7 @@ layer	kind	symbol	id	consumer
 233	rpc	contacts.resetSaved	879537f1	binding only
 233	rpc	contacts.resetTopPeerRating	1ae373ac	binding only
 233	rpc	contacts.resolvePhone	8af94344	binding only
-233	rpc	contacts.resolveUsername	725afbbc	binding only
+233	rpc	contacts.resolveUsername	725afbbc	people_search.rs
 233	type	contacts.resolvedPeer	7f077ad9	binding only
 233	rpc	contacts.search	5f58d0f	binding only
 233	rpc	contacts.setBlocked	94c65c76	binding only

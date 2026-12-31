@@ -3,38 +3,37 @@
 //! progress and the result. After MawGram 0.7.0 add_participants_box.cpp.
 use super::{
     Choice,
-    new_group::{Press, Window, members, notices, people, pressed, primary},
+    new_group::{Press, Window, members, notices, people, pressed, primary, settled},
 };
 use crate::model::{
     Model,
     invite::{Fate, Step, explain, fate},
 };
 use crate::theme::Palette;
-use eframe::egui::{self, Response, Ui};
+use eframe::egui::{self, Ui};
 use oblique_telegram::{Invited, SHOWN_MESSAGES};
-use std::time::Duration;
 
 /// The open step in place of the contact list.
 pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     let top = ui.cursor().top();
     ui.heading("Добавить участников");
     let portion = m.invite_target();
-    let meant = settled(ui.ctx(), m);
+    let settled = settled(ui.ctx(), "invite-step", (m.scope, m.invite.turn()));
     let choice = match (m.invite.step(), portion) {
         (Step::Closed | Step::Done, _) => Some(Choice::Back),
-        (Step::Running, _) => running(ui, m, p, top, meant),
+        (Step::Running, _) => running(ui, m, p, top, settled),
         (_, None) => {
             ui.colored_label(p.danger, "В эту группу сейчас нельзя добавлять людей.");
             let back = p.action(ui, "К чатам", true);
-            pressed(&back).then(|| {
+            (pressed(&back) && settled).then(|| {
                 // The choice waits, in case the rights come back.
                 m.invite.leave();
                 Choice::Back
             })
         }
-        (Step::People, _) => choose(ui, m, p, top),
+        (Step::People, _) => choose(ui, m, p, top, settled),
         (Step::Confirm, Some(portion)) => {
-            confirm(ui, m, p, top, meant, portion == 1);
+            confirm(ui, m, p, top, settled, portion == 1);
             None
         }
     };
@@ -42,29 +41,22 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     choice
 }
 
-/// See `Invite::settled`. Asks for a frame at which the buttons wake up.
-fn settled(ctx: &egui::Context, m: &mut Model) -> bool {
-    let (now, pressing, down) =
-        ctx.input(|i| (i.time, i.pointer.any_pressed(), i.pointer.any_down()));
-    let meant = m.invite.settled(now, pressing, down);
-    if !meant {
-        ctx.request_repaint_after(Duration::from_millis(100));
-    }
-    meant
-}
-
-/// Neither a held key nor the rest of a double click.
-fn single(response: &Response) -> bool {
-    pressed(response) && !response.double_clicked() && !response.triple_clicked()
-}
-
-fn choose(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) -> Option<Choice> {
+fn choose(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Option<Choice> {
     ui.strong(m.invite.title.as_str());
     ui.weak(
         "Oblique не показывает, кто уже состоит в группе. Для таких людей ничего не изменится.",
     );
     unsure(ui, m, p);
-    match people(ui, m.scope, &mut m.contacts, &mut m.invite.pick, p, top)? {
+    let press = people(
+        ui,
+        m.scope,
+        &mut m.contacts,
+        &mut m.invite.pick,
+        p,
+        top,
+        settled,
+    );
+    match press? {
         Press::Next => m.invite.ask_confirm(),
         Press::Back => return Some(Choice::Back),
         Press::Cancel => {
@@ -85,7 +77,7 @@ fn unsure(ui: &mut Ui, m: &Model, p: Palette) {
     }
 }
 
-fn confirm(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, meant: bool, ordinary: bool) {
+fn confirm(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool, ordinary: bool) {
     ui.label("Добавить этих людей в группу?");
     ui.strong(m.invite.title.as_str());
     unsure(ui, m, p);
@@ -103,22 +95,22 @@ fn confirm(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, meant: bool, ordina
         if m.invite.take_moved() {
             back.request_focus();
         }
-        if meant && single(&back) {
+        if pressed(&back) && settled {
             m.invite_back();
         }
         let cancel = ui.button("Отмена");
-        let ready = meant && !m.invite.pick.chosen().is_empty();
+        let ready = !m.invite.pick.chosen().is_empty();
         let add = primary(ui, p, ready, "Добавить");
-        if meant && single(&cancel) {
+        if pressed(&cancel) && settled {
             m.cancel_invite();
-        } else if ready && single(&add) {
+        } else if pressed(&add) && settled {
             m.send_invites();
         }
     });
     members(ui, m.scope, &m.invite.pick, p, top);
 }
 
-fn running(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, meant: bool) -> Option<Choice> {
+fn running(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Option<Choice> {
     let mut choice = None;
     let moved = m.invite.take_moved();
     let series = m.invite.running()?;
@@ -134,11 +126,11 @@ fn running(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, meant: bool) -> Opt
         if moved {
             stop.request_focus();
         }
-        if meant && single(&stop) {
+        if pressed(&stop) && settled {
             m.invite.stop();
         }
         let chats = ui.button("К чатам");
-        if meant && single(&chats) {
+        if pressed(&chats) && settled {
             choice = Some(Choice::Back);
         }
     });
@@ -153,11 +145,7 @@ fn running(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, meant: bool) -> Opt
 
 /// Over the chats: who was added, who was not, and what is still unknown.
 pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
-    if m.new_group.report().is_some() || m.invite.report().is_none() {
-        return;
-    }
-    let meant = settled(ctx, m);
-    let Some(report) = m.invite.report() else {
+    let Some(report) = m.invite.report().filter(|_| m.new_group.report().is_none()) else {
         return;
     };
     let added = report.added();
@@ -172,7 +160,9 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
     // First those who are missing, or may be.
     let mut rows: Vec<_> = report.rows.iter().collect();
     rows.sort_by_key(|row| row.fate == Fate::Told(Invited::Added));
-    let people = rows.iter().map(|row| (row.name.as_str(), fate(row.fate)));
+    let people = rows
+        .iter()
+        .map(|row| (row.peer, row.name.as_str(), fate(row.fate)));
     let mut end = String::from("Приглашения и ссылки никому не отправлены.");
     if report.untouched() > 0 {
         end.push_str(" Те, для кого запрос не выполнен, остались отмеченными. Их можно добавить ещё раз из сведений группы.");
@@ -188,7 +178,7 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
         end: &end,
     };
     let id = egui::Id::unique(("invite-report", m.scope));
-    if window.show(ctx, id, p, meant) {
+    if window.show(ctx, id, m.invite.turn(), p) {
         m.close_invite_report();
         ctx.request_repaint();
     }

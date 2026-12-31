@@ -103,6 +103,8 @@ pub struct App {
     wallpaper: oblique_wallpaper::Wallpaper,
     local: Option<Local>,
     model: Model,
+    /// Advice about an unknown result waits here until its account is open again.
+    advice: std::collections::HashMap<u64, String>,
     client: Option<Telegram>,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
@@ -174,6 +176,7 @@ impl App {
             updates: Default::default(),
             wallpaper: Default::default(),
             model,
+            advice: Default::default(),
             local: None,
             client: None,
             player: Default::default(),
@@ -245,7 +248,7 @@ impl App {
         }
         self.overview = Default::default();
         self.model.contacts.leave();
-        self.model.new_group.leave();
+        self.model.leave_group();
         self.model.invite.leave();
         self.page = page;
     }
@@ -305,16 +308,22 @@ impl App {
         self.model.draft_changed = false;
         true
     }
+    fn keep_advice(&mut self) {
+        if let Some(advice) = self.model.last_advice() {
+            self.advice.insert(self.model.scope.account.0, advice);
+        }
+    }
     fn reset_slot(&mut self, slot: u64) {
         self.diagnostics = Default::default();
+        self.keep_advice();
         self.settings.active = slot;
-        let remains = self.model.invite_remains();
         self.model = Model::new(Scope {
             account: AccountId(slot),
             generation: self.model.scope.generation + 1,
         });
-        self.model.error = remains.is_some();
-        self.model.notice = remains;
+        if let Some(advice) = self.advice.remove(&slot) {
+            self.model.recall_advice(advice);
+        }
         self.read_error = false;
         self.go(Page::Login);
     }
@@ -398,7 +407,9 @@ impl App {
             self.model.typing.clear();
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
+            self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
+            self.model.revoke_group();
             self.model.invite.stop();
         }
         // Do not snapshot the still-editable composer while the worker may
@@ -410,7 +421,13 @@ impl App {
                 .fail("Дождитесь подтверждения отправки и выберите аккаунт ещё раз.");
             return;
         }
-        // The next account must not take the place of an unread result.
+        // The answer would find neither its account nor its screen.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_)) && self.model.new_group.busy()
+        {
+            self.model.fail(crate::model::new_group::WAIT);
+            return;
+        }
+        // Nor must the next account take the place of an unread result.
         if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
             && let Some(reason) = self.model.invite_unsettled()
         {
@@ -592,9 +609,9 @@ impl App {
         self.model.typing.clear();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
+        self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
-        self.model.drop_group();
-        self.model.drop_invite();
+        self.keep_advice();
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -678,13 +695,11 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
-        let remains = self.model.invite_remains();
+        self.keep_advice();
         self.model = Model::new(Scope {
             account: AccountId(1),
             generation: self.model.scope.generation + 1,
         });
-        self.model.error = remains.is_some();
-        self.model.notice = remains;
         self.proxy.zeroize();
         self.read_error = false;
         self.updates = Default::default();
@@ -761,12 +776,17 @@ impl App {
                     }),
                 ),
                 Command::Contacts { request } => {
-                    let contacts = crate::model::fixture::contacts(&self.model);
+                    let contacts = crate::contacts::lab::contacts(&self.model);
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
                 }
+                Command::Person { request, ref ask } => {
+                    let result = Ok(crate::contacts::lab::answer(&mut self.model, ask));
+                    self.model
+                        .ingest(scope, tg::Event::Person { request, result });
+                }
                 Command::PeerDialog { request, peer } => {
-                    let dialog = crate::model::fixture::contact_dialog(peer);
+                    let dialog = crate::contacts::lab::dialog(&self.model, peer);
                     self.model
                         .ingest(scope, tg::Event::PeerDialog { request, dialog });
                 }
@@ -941,6 +961,29 @@ impl App {
                 Command::PinDialog { peer, pinned } => self
                     .model
                     .ingest(scope, tg::Event::DialogPinned { peer, pinned }),
+                Command::Mute {
+                    request,
+                    peer,
+                    change,
+                } => {
+                    use tg::dialog_mute::{DialogMute, MuteSetting, UnixTime};
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let mute = match change {
+                        tg::MuteChange::Off => Ok(MuteSetting::Audible),
+                        tg::MuteChange::Forever => Ok(MuteSetting::Forever),
+                        tg::MuteChange::For(seconds) => UnixTime::new(now)
+                            .and_then(|now| MuteSetting::for_duration(now, i64::from(seconds))),
+                    };
+                    let mute = mute.map_or(DialogMute::Unknown, DialogMute::Explicit);
+                    let answer = tg::Event::Muted {
+                        request,
+                        peer,
+                        result: Ok(mute),
+                    };
+                    self.model.ingest(scope, answer);
+                }
                 Command::Search {
                     peer,
                     request,
@@ -1098,6 +1141,7 @@ impl App {
             return;
         }
         if let Some(client) = &mut self.client {
+            self.model.clock = client.clock();
             if self.model.auth == Auth::Qr {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
@@ -1444,6 +1488,7 @@ impl App {
             dirty |= self.settings.theme.motion_controls(ui);
         });
         ui.strong("Безопасность сообщений");
+        dirty |= self.settings.theme.streamer.controls(ui);
         dirty |= ui
             .checkbox(
                 &mut self.settings.paste_guard,
@@ -1957,9 +2002,12 @@ impl eframe::App for App {
         if let Some(account) = account {
             account.apply(self, ctx);
         }
+        // An unlocked or imported profile may have brought its own choice.
+        self.settings.theme.streamer.protect(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::streamer::Streamer::cover(&ctx);
         if self.pending.is_some() || self.protection.is_some() || self.joining {
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -2217,6 +2265,7 @@ impl eframe::App for App {
                         });
                 });
         }
+        crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
@@ -2264,6 +2313,7 @@ mod tests {
     mod network;
     mod new_group;
     mod notify_defaults;
+    mod streamer;
 
     struct Lab {
         ctx: egui::Context,

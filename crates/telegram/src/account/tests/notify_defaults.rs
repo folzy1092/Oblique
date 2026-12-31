@@ -52,6 +52,11 @@ fn next() -> i32 {
     now.unwrap().as_secs() as i32 + 1
 }
 
+/// Every reading of the settings starts with this.
+fn owner(events: &mut mpsc::Receiver<Event>) {
+    assert!(matches!(events.try_recv(), Ok(Event::Owner(PeerId(5)))));
+}
+
 fn known(events: &mut mpsc::Receiver<Event>) -> [Option<MuteSetting>; 3] {
     let Ok(Event::NotifyDefaults(d)) = events.try_recv() else {
         panic!("expected the settings");
@@ -72,6 +77,7 @@ async fn one_command_reads_three_categories_and_a_missing_value_is_muted() {
     });
     let mut c = authorized_fixture(&a, script).await;
     c.command(Command::NotifyDefaults).await.unwrap();
+    owner(&mut events);
     assert_eq!(
         known(&mut events),
         [Some(Audible), Some(Forever), Some(Forever)]
@@ -97,6 +103,7 @@ async fn a_later_change_replaces_its_category_and_a_doubtful_one_only_forgets_it
         .unwrap();
     assert!(events.try_recv().is_err());
     c.command(Command::NotifyDefaults).await.unwrap();
+    owner(&mut events);
     assert_eq!(known(&mut events), [Some(Audible); 3]);
 
     let later = next();
@@ -134,9 +141,11 @@ async fn a_refusal_keeps_the_values_from_before() {
     }
     let mut c = authorized_fixture(&a, scripted(answers)).await;
     c.command(Command::NotifyDefaults).await.unwrap();
+    owner(&mut events);
     known(&mut events);
     for _ in 0..3 {
         assert_eq!(c.command(Command::NotifyDefaults).await, Ok(()));
+        owner(&mut events);
         assert!(matches!(
             events.try_recv(),
             Ok(Event::NotifyDefaultsFailed(_))
@@ -159,6 +168,7 @@ async fn every_category_follows_its_own_updates_and_a_new_answer() {
     let answers = [0, 0, 0, i32::MAX, 0, i32::MAX].map(|value| reply(Some(value)));
     let mut c = authorized_fixture(&a, scripted(answers.into())).await;
     c.command(Command::NotifyDefaults).await.unwrap();
+    owner(&mut events);
     assert_eq!(known(&mut events), [Some(Audible); 3]);
     // A packet from before the answer cannot bring back an old value.
     let old = next() - 500;
@@ -173,6 +183,7 @@ async fn every_category_follows_its_own_updates_and_a_new_answer() {
     while events.try_recv().is_ok() {}
     // A second reading replaces everything, also what was in doubt.
     c.command(Command::NotifyDefaults).await.unwrap();
+    owner(&mut events);
     assert_eq!(
         known(&mut events),
         [Some(Forever), Some(Audible), Some(Forever)]
@@ -204,7 +215,12 @@ async fn every_category_follows_its_own_updates_and_a_new_answer() {
 /// The loop which decides about the connection, not only the command.
 #[tokio::test]
 async fn only_the_end_of_a_session_takes_the_account_offline() {
-    for (error, offline) in [
+    // Both are sent without a wish of the user.
+    let requests = [
+        || Command::NotifyDefaults,
+        || Command::Contacts { request: 7 },
+    ];
+    for ((error, offline), request) in [
         (Failure::Server, false),
         (Failure::Timeout, false),
         (Failure::Protocol, false),
@@ -214,7 +230,10 @@ async fn only_the_end_of_a_session_takes_the_account_offline() {
         (Failure::Denied, false),
         (Failure::Revoked, true),
         (Failure::ConflictingSession, true),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| requests.map(|request| (case, request)))
+    {
         let (a, mut events) = account(Arc::new(TestVault::default()));
         drop(authorized_fixture(&a, scripted(vec![])).await);
         let (tx, commands) = mpsc::channel(4);
@@ -236,7 +255,7 @@ async fn only_the_end_of_a_session_takes_the_account_offline() {
         let ui = async {
             tx.send(disconnected(Command::Connect)).await.unwrap();
             while !matches!(events.recv().await, Some(Event::Auth(Auth::Authorized))) {}
-            let command = Command::NotifyDefaults;
+            let command = request();
             let dispatch = Dispatch {
                 observed: 1,
                 history_seen: 0,
@@ -248,7 +267,8 @@ async fn only_the_end_of_a_session_takes_the_account_offline() {
                 match events.recv().await.unwrap() {
                     Event::Auth(auth) => went_offline |= auth == Auth::Offline,
                     Event::Failed(_) => panic!("{error:?}: an error for the user"),
-                    Event::NotifyDefaultsFailed(seen) => {
+                    Event::NotifyDefaultsFailed(seen)
+                    | Event::ContactsFailed { error: seen, .. } => {
                         assert_eq!(seen, error);
                         break;
                     }
@@ -293,6 +313,7 @@ async fn the_owner_and_service_chats_have_no_badge() {
     let answers = vec![reply(Some(0)), reply(Some(0)), reply(Some(0))];
     let mut c = authorized_fixture(&a, scripted(answers)).await;
     c.command(Command::NotifyDefaults).await.unwrap();
+    owner(&mut events);
     let Ok(Event::NotifyDefaults(defaults)) = events.try_recv() else {
         panic!("expected the settings");
     };
@@ -310,6 +331,7 @@ async fn a_new_sign_in_starts_without_the_old_values() {
     let answers = vec![reply(Some(0)), reply(Some(0)), reply(Some(0))];
     let mut c = authorized_fixture(&a, scripted(answers)).await;
     c.command(Command::NotifyDefaults).await.unwrap();
+    owner(&mut events);
     known(&mut events);
     c.transition(Auth::Login).await.unwrap();
     c.transition(Auth::Authorized).await.unwrap();
@@ -372,6 +394,7 @@ async fn a_change_is_trusted_when_the_computer_clock_is_ten_minutes_off() {
         let server = next() + drift;
         c.mutes.observe_server(server, Instant::now());
         c.command(Command::NotifyDefaults).await.unwrap();
+        owner(&mut events);
         assert_eq!(known(&mut events), [Some(Audible); 3]);
         c.process(change(
             server + 1,
@@ -400,6 +423,7 @@ async fn a_change_made_before_the_answer_only_asks_again() {
     c.mutes
         .observe_server(connected, Instant::now() - Duration::from_secs(10));
     c.command(Command::NotifyDefaults).await.unwrap();
+    owner(&mut events);
     assert_eq!(known(&mut events), [Some(Audible); 3]);
     c.process(change(
         connected + 5,

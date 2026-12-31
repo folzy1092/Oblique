@@ -519,12 +519,11 @@ fn the_end_of_a_session_leaves_one_line_without_names() {
     let mut m = prepared(SUPER);
     let sent = press(&mut m);
     told(&mut m, &sent, MISSED);
-    let remains = m.invite_remains().unwrap();
-    assert!(remains.contains(PARTIAL) && !remains.contains("Анна"));
-    assert!(ready().invite_remains().is_none());
+    assert_eq!(m.last_advice().as_deref(), Some(PARTIAL));
+    assert!(ready().last_advice().is_none());
     let mut draft = prepared(SUPER);
     draft.notice = Some("Сбой.".into());
-    assert!(draft.invite_remains().is_none() && ticked(&draft).is_empty());
+    assert!(draft.last_advice().is_none() && ticked(&draft).is_empty());
 }
 
 #[test]
@@ -609,21 +608,6 @@ fn leaving_the_page_keeps_the_series_going_and_returns_to_it() {
     m.invite.stop();
     told(&mut m, &second, Invited::Added);
     assert_eq!(m.invite.step(), Step::Closed);
-}
-
-#[test]
-fn a_press_counts_half_a_second_after_the_step_appears() {
-    let mut invite = Invite::default();
-    let (up, down, hold) = ((false, false), (true, true), (false, true));
-    let mut at = |now, (pressing, down)| invite.settled(now, pressing, down);
-    assert!(!at(10., up) && !at(10.45, up));
-    // Pressed too early, released in time: still not meant.
-    assert!(!at(10.45, down) && !at(10.6, hold) && !at(10.6, up));
-    assert!(at(10.7, up) && at(10.8, down) && at(10.9, up));
-    // A whole click within one frame.
-    invite.show(Step::Running);
-    assert!(!invite.settled(20., true, false));
-    assert!(invite.settled(20.5, true, false));
 }
 
 #[test]

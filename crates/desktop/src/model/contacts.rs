@@ -9,6 +9,7 @@ use oblique_telegram::{Auth, Command, Contact, Dialog, Failure, PeerId, Scope};
 use std::collections::{HashMap, HashSet};
 use zeroize::Zeroizing;
 
+pub mod people;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +27,7 @@ pub struct Contacts {
     refused: Option<(PeerId, Failure)>,
     /// Loaded chats which no page has listed yet. They wait behind the pages.
     apart: HashSet<PeerId>,
+    pub people: people::People,
 }
 
 /// The only outstanding request for a chat outside the loaded pages.
@@ -61,6 +63,7 @@ impl Contacts {
             ready: None,
             refused: None,
             apart: HashSet::new(),
+            people: Default::default(),
         }
     }
 
@@ -144,7 +147,10 @@ impl Contacts {
                 .collect();
             match self.list.apply(key, &page, !next.is_empty()) {
                 PageResult::More(following) => (key, rest) = (following, next),
-                PageResult::Complete => return self.filter(),
+                PageResult::Complete => {
+                    self.people.relisted();
+                    return self.filter();
+                }
                 PageResult::Stale | PageResult::Limit => {
                     self.error = Some(Failure::Unsupported);
                     return;
@@ -174,6 +180,7 @@ impl Contacts {
         self.ready = None;
         self.refused = None;
         self.apart = HashSet::new();
+        self.people.revoke();
     }
 
     /// The person whose chat is being requested for the user.
@@ -198,6 +205,7 @@ impl Contacts {
         }
         self.ready = None;
         self.refused = None;
+        self.people.leave();
     }
 
     /// The page decides where a chat belongs. Its content is already live.
@@ -220,10 +228,22 @@ impl Model {
         }
     }
 
+    pub(in crate::model) fn contacts_loaded(&mut self, request: u64, contacts: &[Contact]) {
+        self.contacts.loaded(request, contacts);
+        let people = &self.contacts.people;
+        // Otherwise the user may not have read yet that something was unclear.
+        if people.asked && !people.unsure() {
+            self.drop_advice(people::UNCERTAIN);
+        }
+    }
+
     pub fn request_contacts(&mut self) {
+        // The first list of a connection loads by itself.
+        let asked = self.contacts.state() != State::Idle;
         if self.auth == Auth::Authorized
             && let Some(request) = self.contacts.begin()
         {
+            self.contacts.people.asked = asked;
             self.commands.push(Command::Contacts { request });
         }
     }

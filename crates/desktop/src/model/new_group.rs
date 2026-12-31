@@ -5,7 +5,7 @@ use super::{MAX_DIALOGS, Model, contacts::State};
 use oblique_telegram::{
     Auth, Command, Dialog, Failure, GroupCreation, MAX_GROUP_PEOPLE, NotAdded, PeerId, group_title,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -13,8 +13,20 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 mod tests;
 
-pub const UNCERTAIN: &str =
-    "Создание группы не подтверждено. Перед повтором проверьте список чатов.";
+/// The chat list shows a group from an unusable answer only after a new
+/// connection, so the list alone would be a wrong advice.
+pub const UNCERTAIN: &str = "Прошлая попытка создать группу не подтверждена. Переподключитесь и проверьте список чатов, прежде чем повторять.";
+pub const NOT_CREATED: &str = "Группа не создана.";
+pub const CREATED: &str = "Группа создана. Она в списке чатов.";
+pub const PARTLY: &str = "Группа создана, но Telegram добавил в неё не всех.";
+pub const NO_ROOM: &str = "Группа создана, но в списке чатов нет места для неё.";
+
+/// Another account cannot be opened before the answer.
+pub const WAIT: &str = "Дождитесь ответа о создании группы и выберите аккаунт ещё раз.";
+
+/// Everything that a notice may say about a group. `Model::with_advice` keeps
+/// these sentences when another message arrives, `end_news` takes them back.
+const NEWS: [&str; 5] = [UNCERTAIN, NOT_CREATED, CREATED, PARTLY, NO_ROOM];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
@@ -56,8 +68,9 @@ pub struct Person {
 
 struct Sending {
     request: u64,
-    /// The worker checks it right before the request leaves.
-    ticket: Arc<()>,
+    /// The worker checks it right before the request leaves. Without it, only
+    /// a request which has already left can still create the group.
+    ticket: Option<Arc<()>>,
     /// The user is still on the page and expects the group to open.
     open: bool,
 }
@@ -71,6 +84,8 @@ pub struct Report {
 #[derive(Default)]
 pub struct NewGroup {
     step: Step,
+    /// Changes whenever other buttons appear, even in the same place.
+    turn: u64,
     pub(super) focus: Option<Focus>,
     pub(super) chosen: Vec<Person>,
     pub title: Zeroizing<String>,
@@ -79,13 +94,16 @@ pub struct NewGroup {
     pub(super) gone: usize,
     /// The choice has changed by itself since it was last drawn.
     pub(super) unseen: bool,
+    /// The answer waits in the open step and has not been drawn yet.
+    unread: bool,
     sending: Option<Sending>,
-    /// A request given up after a loss. A late receipt may still settle it.
-    lost: Option<u64>,
-    /// An earlier attempt may have created a group already.
-    unsure: bool,
+    /// Requests given up after a loss. A late receipt may still settle them.
+    lost: Vec<u64>,
+    /// Earlier attempts, each of which may have created a group already.
+    unsure: Vec<u64>,
     ready: Option<PeerId>,
-    report: Option<Report>,
+    /// One for each group, the oldest first.
+    reports: VecDeque<Report>,
     /// The opened group which gets the keyboard back after its report.
     pub(super) returning: Option<PeerId>,
 }
@@ -128,15 +146,20 @@ impl NewGroup {
     }
 
     pub fn unsure(&self) -> bool {
-        self.unsure
+        !self.unsure.is_empty()
     }
 
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+
+    /// The first report that has not been closed yet.
     pub fn report(&self) -> Option<&Report> {
-        self.report.as_ref()
+        self.reports.front()
     }
 
     pub fn close_report(&mut self) {
-        self.returning = self.report.take().map(|report| report.group);
+        self.returning = self.reports.pop_front().map(|report| report.group);
     }
 
     pub fn take_returning(&mut self) -> Option<PeerId> {
@@ -155,9 +178,11 @@ impl NewGroup {
     /// The current choice has been drawn. A press can mean only this one.
     pub fn seen(&mut self) {
         self.unseen = false;
+        self.unread = false;
     }
 
     fn show(&mut self, step: Step, focus: Focus) {
+        self.turn += 1;
         self.step = step;
         self.focus = Some(focus);
     }
@@ -208,8 +233,9 @@ impl NewGroup {
 
     fn forget(&mut self) {
         *self = Self {
-            lost: self.lost,
-            report: self.report.take(),
+            turn: self.turn + 1,
+            lost: std::mem::take(&mut self.lost),
+            reports: std::mem::take(&mut self.reports),
             ..Self::default()
         };
     }
@@ -220,6 +246,7 @@ impl NewGroup {
         self.step = Step::Closed;
         self.focus = None;
         self.trouble = None;
+        self.unread = false;
         self.ready = None;
         self.returning = None;
         if let Some(sending) = &mut self.sending {
@@ -248,21 +275,6 @@ impl NewGroup {
             self.unseen = true;
         }
     }
-}
-
-/// Later errors of the same loss must not hide this advice.
-pub(super) fn warned(notice: Option<&str>, mut message: String) -> String {
-    if notice.is_some_and(|shown| shown.contains(UNCERTAIN)) && !message.contains(UNCERTAIN) {
-        message.push(' ');
-        message.push_str(UNCERTAIN);
-    }
-    for line in super::invite::LINES {
-        if notice.is_some_and(|shown| shown.contains(line)) && !message.contains(line) {
-            message.push(' ');
-            message.push_str(line);
-        }
-    }
-    message
 }
 
 impl Model {
@@ -319,6 +331,7 @@ impl Model {
         };
         group.trouble = None;
         group.gone = 0;
+        group.turn += 1;
         for person in &mut group.chosen {
             person.unreachable = false;
         }
@@ -334,45 +347,53 @@ impl Model {
         });
         group.sending = Some(Sending {
             request,
-            ticket,
+            ticket: Some(ticket),
             open: true,
         });
+        // These were visible up to this press. An unknown attempt stays unknown.
+        self.end_news(&NEWS[1..]);
     }
 
     pub(super) fn group_creation(&mut self, request: u64, outcome: GroupCreation) {
         let group = &mut self.new_group;
+        // The permission to send ends with the answer.
         let Some(sending) = group.sending.take_if(|sent| sent.request == request) else {
-            if group.lost.take_if(|lost| *lost == request).is_some() {
-                self.late_group(outcome);
+            if let Some(index) = group.lost.iter().position(|lost| *lost == request) {
+                group.lost.remove(index);
+                self.late_group(request, outcome);
             }
             return;
         };
-        // The answer is here, so the permission to send ends with it.
-        drop(sending.ticket);
+        self.end_news(&[WAIT]);
+        let group = &mut self.new_group;
         let trouble = match outcome {
             GroupCreation::Created(created) => {
                 let peer = created.dialog.peer;
                 let people = named(&group.chosen, created.missing);
                 group.forget();
-                group.report = (!people.is_empty()).then_some(Report {
-                    group: peer,
-                    people,
-                });
+                if !people.is_empty() {
+                    group.reports.push_back(Report {
+                        group: peer,
+                        people,
+                    });
+                }
+                self.end_news(&NEWS[..2]);
                 if !self.insert_group(created.dialog) {
-                    self.say("Группа создана, но в списке чатов нет места для неё.");
+                    self.say(NO_ROOM);
                 } else if sending.open {
                     self.new_group.ready = Some(peer);
                 } else {
-                    self.say("Группа создана. Она в списке чатов.");
+                    self.say(CREATED);
                 }
                 return;
             }
             GroupCreation::Unknown => {
-                group.unsure = true;
+                group.unsure.push(request);
                 if sending.open {
                     group.show(Step::Unknown, Focus::Chats);
+                    group.unread = true;
                 } else {
-                    self.warn();
+                    self.warn(UNCERTAIN);
                 }
                 return;
             }
@@ -386,49 +407,81 @@ impl Model {
         };
         if sending.open {
             group.trouble = Some(trouble);
-            group.focus = Some(Focus::Create);
+            group.show(Step::Name, Focus::Create);
+            group.unread = true;
         } else {
-            self.error = true;
-            self.notice = Some(explain(trouble));
+            self.warn(explain(trouble));
         }
         self.refresh_group();
     }
 
     /// The connection was lost first, and then the worker reported what had
     /// happened to the request.
-    fn late_group(&mut self, outcome: GroupCreation) {
-        match outcome {
+    fn late_group(&mut self, request: u64, outcome: GroupCreation) {
+        let trouble = match outcome {
             GroupCreation::Created(created) => {
                 let complete = created.missing.is_empty();
-                self.new_group.unsure = false;
+                self.new_group.unsure.clear();
                 if self.auth == Auth::Authorized {
                     self.insert_group(created.dialog);
                 }
+                self.end_news(&NEWS[..2]);
                 // The names have been dropped together with the draft.
-                self.say(if complete {
-                    "Группа создана."
-                } else {
-                    "Группа создана, но Telegram добавил в неё не всех."
-                });
+                self.say(if complete { CREATED } else { PARTLY });
+                return;
             }
-            GroupCreation::Refused(error) => {
-                self.new_group.unsure = false;
-                self.error = true;
-                self.notice = Some(explain(Trouble::Refused(error)));
-            }
-            // It cannot be told from here whether anything has left.
-            GroupCreation::Unreachable(_) | GroupCreation::Unknown => (),
+            GroupCreation::Refused(error) => Trouble::Refused(error),
+            GroupCreation::Unreachable(_) => Trouble::Unreachable,
+            GroupCreation::Unknown => return,
+        };
+        // Only this attempt is settled. An earlier one stays unknown.
+        self.new_group.unsure.retain(|unsure| *unsure != request);
+        if !self.new_group.unsure() {
+            self.end_news(&NEWS[..1]);
+        }
+        self.warn(explain(trouble));
+    }
+
+    /// Take sentences about groups back once they are no longer true.
+    fn end_news(&mut self, over: &[&str]) {
+        let Some(shown) = self.notice.as_deref() else {
+            return;
+        };
+        if !over.iter().any(|news| shown.contains(news)) {
+            return;
+        }
+        // Such a notice was only about the group, whatever else it explained.
+        let ours = over.iter().any(|news| shown.starts_with(news));
+        let mut rest = if ours {
+            self.with_advice(String::new())
+        } else {
+            shown.to_owned()
+        };
+        for news in over {
+            rest = rest.replace(&format!(" {news}"), "").replace(news, "");
+        }
+        let rest = rest.trim();
+        self.error &= !rest.is_empty();
+        self.notice = (!rest.is_empty()).then(|| rest.to_owned());
+    }
+
+    /// An answer which nobody has seen in its step goes to the notice.
+    fn tell_group(&mut self) {
+        let group = &mut self.new_group;
+        let unread = std::mem::take(&mut group.unread);
+        if group.ready.take().is_some() {
+            self.say(CREATED);
+        } else if unread && group.step == Step::Unknown {
+            self.warn(UNCERTAIN);
+        } else if unread && let Some(trouble) = group.trouble {
+            self.warn(explain(trouble));
         }
     }
 
-    fn say(&mut self, message: &str) {
-        self.error = false;
-        self.notice = Some(message.into());
-    }
-
-    fn warn(&mut self) {
-        self.error = true;
-        self.notice = Some(UNCERTAIN.into());
+    /// Another page is opening, see `NewGroup::leave`.
+    pub fn leave_group(&mut self) {
+        self.tell_group();
+        self.new_group.leave();
     }
 
     /// The newest chat goes above the others, but below the pins. The state of
@@ -440,8 +493,8 @@ impl Model {
         if self.dialogs.len() >= MAX_DIALOGS {
             return false;
         }
-        let pins = self.dialogs.iter().take_while(|row| row.pinned).count();
-        self.dialogs.insert(pins, dialog);
+        self.dialogs.insert(0, dialog);
+        // Puts the pins back on top.
         self.reorder();
         true
     }
@@ -457,26 +510,57 @@ impl Model {
     /// The connection is gone, and with it the permission to send. A mere loss
     /// keeps the draft for the same account. Any other state ends the session.
     pub(super) fn suspend_group(&mut self, auth: Auth) {
-        self.give_up_group();
-        self.new_group.leave();
-        if auth != Auth::Offline {
-            self.new_group.forget();
-            self.new_group.report = None;
+        if auth == Auth::Offline {
+            self.give_up_group();
+            self.leave_group();
+        } else {
+            self.drop_group();
+        }
+    }
+
+    /// Another account is requested. What waits in the queue is not sent any
+    /// more, but the answer still comes to the same place.
+    pub fn revoke_group(&mut self) {
+        if let Some(sending) = &mut self.new_group.sending {
+            sending.ticket = None;
         }
     }
 
     /// Lock, sign-out and exit: nothing may be sent any more, or be left here.
+    /// Only the results remain in the notice, without a single name.
     pub fn drop_group(&mut self) {
         self.give_up_group();
+        self.tell_group();
+        if self.new_group.unsure() {
+            self.warn(UNCERTAIN);
+        }
+        if !self.new_group.reports.is_empty() {
+            self.say(PARTLY);
+        }
         self.new_group.forget();
-        self.new_group.report = None;
+        self.new_group.reports.clear();
+    }
+
+    /// The model is about to be replaced. What its user must still learn about
+    /// this account, if anything.
+    pub fn last_advice(&mut self) -> Option<String> {
+        self.drop_group();
+        self.drop_invite();
+        let advice = self.with_advice(String::new());
+        (!advice.is_empty()).then(|| advice.trim_start().to_owned())
+    }
+
+    /// The same account is open again.
+    pub fn recall_advice(&mut self, advice: String) {
+        self.error = Self::doubtful(&advice);
+        self.notice = Some(advice);
     }
 
     fn give_up_group(&mut self) {
         if let Some(sending) = self.new_group.sending.take() {
-            self.new_group.lost = Some(sending.request);
-            self.new_group.unsure = true;
-            self.warn();
+            self.new_group.lost.push(sending.request);
+            self.new_group.unsure.push(sending.request);
+            self.warn(UNCERTAIN);
         }
     }
 }
@@ -499,9 +583,11 @@ pub fn explain(trouble: Trouble) -> String {
         ),
         Trouble::NoName => "Введите название группы.".into(),
         Trouble::Unreachable => "Группа не создана. К отмеченным людям сейчас нельзя обратиться. Уберите их из выбора или обновите контакты.".into(),
-        Trouble::Refused(Failure::Denied) => "Группа не создана: Telegram отклонил запрос. Возможно, выбранные люди запретили добавлять себя в группы или ваш аккаунт временно ограничен.".into(),
+        // Only a revoked permission. The worker checks it before sending.
+        Trouble::Refused(Failure::Stale) => "Группа не создана. Запрос отменён до отправки. Если группа ещё нужна, нажмите «Создать» снова.".into(),
+        Trouble::Refused(Failure::Denied) => "Группа не создана. Telegram отклонил запрос. Возможно, выбранные люди запретили добавлять себя в группы или ваш аккаунт временно ограничен.".into(),
         Trouble::Refused(error) => {
-            format!("Группа не создана. {}", crate::errors::network(error))
+            format!("{NOT_CREATED} {}", crate::errors::network(error))
         }
     }
 }

@@ -69,6 +69,7 @@ fn redact(err: InvocationError, proxy: bool) -> RpcFailure {
         Rpc(e) if e.is("PASSWORD_HASH_INVALID") => Failure::InvalidPassword,
         Rpc(e) if e.is("PHONE_NUMBER_INVALID") => Failure::Input,
         Rpc(e) if e.is("API_ID_INVALID") || e.is("API_ID_PUBLISHED_FLOOD") => Failure::Credentials,
+        Rpc(e) if e.is("USERNAME_NOT_OCCUPIED") || e.is("USERNAME_INVALID") => Failure::UnknownPeer,
         Rpc(e) if e.is("RANDOM_ID_DUPLICATE") => Failure::Unconfirmed,
         Rpc(e) if e.is("AUTH_KEY_DUPLICATED") => Failure::ConflictingSession,
         Rpc(e) if e.code == 401 => Failure::Revoked,
@@ -397,6 +398,13 @@ mod tests {
             rpc(400, "PHONE_CODE_EXPIRED", None),
             RpcFailure::Other(Failure::Expired)
         );
+        // Nobody has this public name. Any other refusal is not that answer.
+        for name in ["USERNAME_NOT_OCCUPIED", "USERNAME_INVALID"] {
+            assert_eq!(
+                rpc(400, name, None),
+                RpcFailure::Other(Failure::UnknownPeer)
+            );
+        }
         assert_eq!(
             rpc(400, "PASSWORD_HASH_INVALID", None),
             RpcFailure::Other(Failure::InvalidPassword)

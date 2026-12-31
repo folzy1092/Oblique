@@ -18,13 +18,8 @@ use zeroize::Zeroizing;
 mod tests;
 
 pub const UNCERTAIN: &str = "Добавление людей в группу не подтверждено. Перед повтором проверьте участников группы в другом приложении Telegram.";
-const PARTIAL: &str = "Telegram добавил в группу не всех выбранных людей.";
-const ADDED: &str = "Все выбранные люди добавлены в группу.";
-/// Results which a later error in the same line must not push out.
-pub(super) const LINES: [&str; 3] = [UNCERTAIN, PARTIAL, ADDED];
-/// Seconds before a new step takes presses, enough for a slow double click
-/// made on the previous one.
-const SETTLE: f64 = 0.5;
+pub(super) const PARTIAL: &str = "Telegram добавил в группу не всех выбранных людей.";
+pub(super) const ADDED: &str = "Все выбранные люди добавлены в группу.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
@@ -59,7 +54,7 @@ pub enum Stop {
 }
 
 pub struct Row {
-    peer: PeerId,
+    pub peer: PeerId,
     pub name: Zeroizing<String>,
     pub fate: Fate,
 }
@@ -80,6 +75,9 @@ pub struct Series {
 #[derive(Default)]
 pub struct Invite {
     step: Step,
+    /// Changes whenever something else appears under the pointer: a step, the
+    /// next report, another name of the group or other people.
+    turn: u64,
     group: Option<PeerId>,
     /// The name of the group as it was drawn last.
     pub title: Zeroizing<String>,
@@ -100,10 +98,6 @@ pub struct Invite {
     asked: Option<PeerId>,
     /// The step has just changed, and the keyboard goes to its safe control.
     moved: bool,
-    /// When the present content of the step was drawn first.
-    since: Option<f64>,
-    /// The pointer went down before the step was ready for it.
-    early: bool,
 }
 
 // The stage and counts only. Neither names nor identifiers.
@@ -184,6 +178,10 @@ impl Invite {
         self.step
     }
 
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+
     pub fn running(&self) -> Option<&Series> {
         self.running.as_ref()
     }
@@ -208,25 +206,10 @@ impl Invite {
     fn show(&mut self, step: Step) {
         self.step = step;
         self.moved = true;
-        self.since = None;
+        self.turn += 1;
         if step == Step::People {
             self.pick.focus = Some(Focus::Search);
         }
-    }
-
-    /// Whether a press on this step or report was meant for it. `pressing` is
-    /// the frame in which a pointer button goes down, `down` one in which it
-    /// is still held.
-    pub fn settled(&mut self, now: f64, pressing: bool, down: bool) -> bool {
-        let settled = now - *self.since.get_or_insert(now) >= SETTLE;
-        if pressing {
-            self.early = !settled;
-        }
-        let meant = settled && !self.early;
-        if !down {
-            self.early = false;
-        }
-        meant
     }
 
     pub fn ask_confirm(&mut self) {
@@ -270,6 +253,7 @@ impl Invite {
     /// Results, read or not, do not depend on the present choice.
     fn forget(&mut self) {
         *self = Self {
+            turn: self.turn + 1,
             lost: self.lost,
             reports: std::mem::take(&mut self.reports),
             unsure: std::mem::take(&mut self.unsure),
@@ -283,7 +267,6 @@ impl Invite {
         self.step = Step::Closed;
         self.pick.leave();
         self.moved = false;
-        self.since = None;
         if let Some(series) = &mut self.running {
             series.open = false;
         }
@@ -349,7 +332,7 @@ impl Model {
             let title = Zeroizing::new(title.to_owned());
             self.invite.title = title;
             self.invite.pick.unseen = true;
-            self.invite.since = None;
+            self.invite.turn += 1;
         }
         self.portion(group)
     }
@@ -454,9 +437,10 @@ impl Model {
         let mut reports = self.invite.reports.iter();
         if late && let Some(index) = reports.position(|series| series.request == request) {
             let mut series = self.invite.reports.remove(index);
+            self.invite.turn += 1;
             series.settle(outcome);
             if series.added() < series.rows.len() && !series.unknown() {
-                self.tell(PARTIAL, true);
+                self.say(PARTIAL);
             }
             self.conclude_invite(index, series);
         }
@@ -476,12 +460,18 @@ impl Model {
     /// behind the reports which have not been read yet.
     fn conclude_invite(&mut self, place: usize, series: Series) {
         self.invite.learn(&series);
-        if series.added() == series.rows.len() {
-            self.tell(ADDED, false);
-        } else {
+        let everyone = series.added() == series.rows.len();
+        if !everyone {
             self.invite.reports.insert(place, series);
         }
-        self.settle_advice();
+        // The advice goes together with the last doubt behind it.
+        let invite = &self.invite;
+        if invite.unsure.is_empty() && !invite.reports.iter().any(Series::unknown) {
+            self.drop_advice(UNCERTAIN);
+        }
+        if everyone {
+            self.say(ADDED);
+        }
     }
 
     pub fn close_invite_report(&mut self) {
@@ -490,7 +480,7 @@ impl Model {
         }
         let series = self.invite.reports.remove(0);
         self.invite.learn(&series);
-        self.invite.since = None;
+        self.invite.turn += 1;
         self.new_group.returning = Some(series.group);
     }
 
@@ -499,7 +489,7 @@ impl Model {
         if self.invite.running.is_none() && self.contacts.state() == State::Ready {
             self.invite.pick.prune(&self.contacts.names());
             if self.invite.pick.unseen {
-                self.invite.since = None;
+                self.invite.turn += 1;
             }
         }
     }
@@ -529,7 +519,7 @@ impl Model {
         self.invite.leave();
         if auth != Auth::Offline {
             self.drop_invite();
-            self.invite = Default::default();
+            self.invite.unsure.clear();
         }
     }
 
@@ -540,8 +530,11 @@ impl Model {
         self.invite.lost = None;
         for series in std::mem::take(&mut self.invite.reports) {
             self.invite.learn(&series);
-            let line = if series.unknown() { UNCERTAIN } else { PARTIAL };
-            self.tell(line, true);
+            if series.unknown() {
+                self.warn(UNCERTAIN);
+            } else {
+                self.say(PARTIAL);
+            }
         }
         self.invite.forget();
     }
@@ -551,46 +544,7 @@ impl Model {
             self.invite.lost = Some(series.request);
             series.stop = Some(Stop::NoAnswer);
             self.invite.reports.push(series);
-            self.tell(UNCERTAIN, true);
-        }
-    }
-
-    /// What this model still has to say when another one takes its place.
-    pub fn invite_remains(&mut self) -> Option<String> {
-        self.drop_invite();
-        let shown = self.notice.as_deref()?;
-        let lines: Vec<_> = LINES.into_iter().filter(|l| shown.contains(l)).collect();
-        (!lines.is_empty()).then(|| format!("Прошлый сеанс. {}", lines.join(" ")))
-    }
-
-    /// An error stays until the user closes it. It may be the only word about
-    /// another action with an unknown result.
-    fn tell(&mut self, line: &str, error: bool) {
-        let kept = self
-            .notice
-            .take()
-            .filter(|shown| self.error || LINES.iter().any(|line| shown.contains(line)));
-        self.error = error || (self.error && kept.is_some());
-        self.notice = Some(match kept {
-            Some(shown) if shown.contains(line) => shown,
-            Some(shown) => format!("{shown} {line}"),
-            None => line.into(),
-        });
-    }
-
-    /// The advice goes together with the last doubt behind it.
-    fn settle_advice(&mut self) {
-        let doubt =
-            !self.invite.unsure.is_empty() || self.invite.reports.iter().any(Series::unknown);
-        if let Some(shown) = self
-            .notice
-            .as_ref()
-            .filter(|s| !doubt && s.contains(UNCERTAIN))
-        {
-            let rest = shown.replace(UNCERTAIN, "");
-            let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
-            self.error &= !rest.is_empty() && rest != ADDED;
-            self.notice = (!rest.is_empty()).then_some(rest);
+            self.warn(UNCERTAIN);
         }
     }
 }

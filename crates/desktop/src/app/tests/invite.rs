@@ -53,11 +53,11 @@ fn stand(temp: &tempfile::TempDir) -> Lab {
 /// Everything up to the last step, by pointer.
 fn confirmed(temp: &tempfile::TempDir, people: &[&str]) -> Lab {
     let mut lab = stand(temp);
-    lab.click(OPEN);
+    click(&mut lab, OPEN);
     for person in people {
-        lab.click(person);
+        click(&mut lab, person);
     }
-    lab.click("Далее");
+    click(&mut lab, "Далее");
     assert_eq!(lab.app.model.invite.step(), Step::Confirm);
     lab
 }
@@ -69,6 +69,13 @@ fn wait(lab: &mut Lab, seconds: f64) {
         ..Default::default()
     });
     lab.draw(vec![]);
+}
+
+/// A deliberate click, some time after its button has appeared.
+fn click(lab: &mut Lab, label: &str) {
+    lab.draw(vec![]);
+    wait(lab, 0.6);
+    lab.click(label);
 }
 
 fn answer(lab: &mut Lab, outcome: GroupInvitation) {
@@ -107,7 +114,13 @@ fn key(key: Key, pressed: bool) -> Event {
     }
 }
 
+/// A deliberate press, some time after its control has appeared.
 fn press(lab: &mut Lab, pressed: Key) {
+    wait(lab, 0.6);
+    hit(lab, pressed);
+}
+
+fn hit(lab: &mut Lab, pressed: Key) {
     lab.draw(vec![key(pressed, true)]);
     lab.draw(vec![key(pressed, false)]);
     lab.draw(vec![]);
@@ -194,8 +207,7 @@ fn people_are_added_after_the_confirmation_and_the_missing_are_named() {
         assert!(shows(&mut lab, text), "{text}");
     }
     assert!(shows(&mut lab, "Показать им последние сообщения (до 100)"));
-    wait(&mut lab, 0.6);
-    lab.click("Добавить");
+    click(&mut lab, "Добавить");
     // The stand answers one request in a frame.
     for _ in 0..3 {
         lab.draw(vec![]);
@@ -211,8 +223,8 @@ fn people_are_added_after_the_confirmation_and_the_missing_are_named() {
         assert!(shows(&mut lab, text), "{text}");
     }
     // Neither an early key nor a click beside the window closes it.
-    press(&mut lab, Key::Enter);
-    press(&mut lab, Key::Escape);
+    hit(&mut lab, Key::Enter);
+    hit(&mut lab, Key::Escape);
     assert!(shows(&mut lab, REPORT));
     wait(&mut lab, 0.6);
     click_at(&mut lab, Pos2::new(3., 940.));
@@ -223,7 +235,7 @@ fn people_are_added_after_the_confirmation_and_the_missing_are_named() {
     let composer = crate::chat_keys::composer_id(lab.app.model.scope, GROUP);
     assert!(lab.ctx.memory(|memory| memory.has_focus(composer)));
     // Everyone has been asked for, so the next choice starts empty.
-    lab.click(OPEN);
+    click(&mut lab, OPEN);
     assert!(lab.app.model.invite.pick.chosen().is_empty());
 }
 
@@ -234,14 +246,15 @@ fn a_second_click_at_the_same_place_confirms_nothing() {
         for (pause, counts) in [(0., false), (0.2, false), (0.4, false), (0.7, true)] {
             let temp = tempfile::tempdir().unwrap();
             let mut lab = stand(&temp);
-            lab.click(OPEN);
-            lab.click(FAR);
+            click(&mut lab, OPEN);
+            click(&mut lab, FAR);
             lab.viewport = size;
             let next = place(&mut lab, "Далее");
             // Where the button will be, whatever the window looks like.
             lab.app.model.invite.ask_confirm();
             let add = place(&mut lab, "Добавить");
             assert!(lab.app.model.invite_back());
+            lab.draw(vec![]);
             wait(&mut lab, 1.);
             click_at(&mut lab, next);
             assert_eq!(step(&lab), Step::Confirm);
@@ -352,14 +365,13 @@ fn escape_goes_one_step_back_and_cancel_forgets_the_choice() {
     assert!(step(&lab) == Step::People && lab.app.page == Page::Contacts);
     press(&mut lab, Key::Escape);
     assert!(lab.app.page == Page::Chats && step(&lab) == Step::Closed);
-    lab.click(OPEN);
+    click(&mut lab, OPEN);
     assert_eq!(lab.app.model.invite.pick.chosen().len(), 1);
-    lab.click("Далее");
-    wait(&mut lab, 0.6);
-    lab.click("Отмена");
+    click(&mut lab, "Далее");
+    click(&mut lab, "Отмена");
     lab.draw(vec![]);
     assert!(lab.app.page == Page::Chats && idle(&lab));
-    lab.click(OPEN);
+    click(&mut lab, OPEN);
     assert!(lab.app.model.invite.pick.chosen().is_empty());
     // The contact page itself is not affected.
     press(&mut lab, Key::Escape);
@@ -378,12 +390,11 @@ fn escape_leaves_a_running_series_and_the_details_lead_back_to_it() {
         assert_eq!(focused(lab).as_deref(), Some("Остановить"));
         press(lab, Key::Escape);
         assert!(lab.app.page == Page::Chats && ticket.strong_count() == 1);
-        lab.click("Добавление людей…");
-        wait(lab, 0.6);
-        lab.click("Остановить");
+        click(lab, "Добавление людей…");
+        click(lab, "Остановить");
         assert_eq!(ticket.strong_count(), 0);
         assert!(shows(lab, "Ждём ответ на последний."));
-        lab.click("К чатам");
+        click(lab, "К чатам");
         assert!(lab.app.page == Page::Chats);
     });
     let told = vec![(PeerId(900_001), Invited::Added)];
@@ -418,7 +429,7 @@ fn the_button_and_the_last_step_need_known_rights() {
         &mut lab,
         "В эту группу сейчас нельзя добавлять людей."
     ));
-    lab.click("К чатам");
+    click(&mut lab, "К чатам");
     assert!(lab.app.page == Page::Chats);
 }
 
@@ -454,6 +465,10 @@ fn a_lost_connection_keeps_the_advice_on_the_screen() {
 /// A chosen series in a real profile, with its request on the way.
 fn profile(root: &std::path::Path) -> (Lab, std::sync::Weak<()>) {
     let mut lab = slot_lab(root, true);
+    // Without its owner the slot could be left, but not opened again.
+    let store = &lab.app.local.as_ref().unwrap().store;
+    let owner = oblique_store::Record::Owner(1);
+    store.write(owner, &1i64.to_le_bytes()).unwrap();
     let m = &mut lab.app.model;
     crate::model::fixture::load(m, 3, 4);
     // The first chat plays the group. Nothing here reaches a worker.
@@ -494,16 +509,19 @@ fn switching_the_account_revokes_at_once_and_loses_no_result() {
     assert!(lab.app.model.notice.is_none());
     lab.app.local.take().unwrap().finish();
 
-    // Without a connection there is no answer to wait for. The advice stays.
+    // Without a connection there is no answer to wait for. The advice waits
+    // where it belongs.
     let root = crate::lab_dir(&dir).unwrap().join("offline");
     let (mut lab, _) = profile(&root);
     let scope = lab.app.model.scope;
     lab.app.model.ingest(scope, Update::Auth(Auth::Offline));
     lab.app.switch(&lab.ctx.clone(), 7);
     wait_for_slot(&mut lab);
-    assert_eq!(lab.app.settings.active, 7);
-    assert!(notice(&lab).starts_with("Прошлый сеанс.") && notice(&lab).contains(UNCERTAIN));
-    assert!(lab.app.model.invite.report().is_none());
+    assert_eq!((lab.app.settings.active, notice(&lab)), (7, String::new()));
+    lab.app.switch(&lab.ctx.clone(), 1);
+    wait_for_slot(&mut lab);
+    assert_eq!((lab.app.settings.active, &*notice(&lab)), (1, UNCERTAIN));
+    assert!(lab.app.model.error && lab.app.model.invite.report().is_none());
     lab.app.local.take().unwrap().finish();
 }
 
@@ -518,9 +536,9 @@ fn locking_revokes_at_once_and_leaves_the_advice_without_names() {
     let invite = &lab.app.model.invite;
     assert!(invite.pick.chosen().is_empty() && invite.report().is_none());
     wait_for_slot(&mut lab);
-    assert!(lab.app.page == Page::Unlock);
-    let notice = lab.app.model.notice.clone().unwrap();
-    assert!(notice.contains(UNCERTAIN) && !notice.contains(FAR));
+    // A locked profile tells nothing. The unlocked one will.
+    assert!(lab.app.page == Page::Unlock && lab.app.model.notice.is_none());
+    assert_eq!(lab.app.advice[&1], UNCERTAIN);
 }
 
 #[test]
@@ -529,28 +547,13 @@ fn signing_out_revokes_the_permission_before_the_session_ends() {
     let root = crate::lab_dir(&dir).unwrap().join("sign-out");
     let (mut lab, ticket) = profile(&root);
     lab.app.model.commands.clear();
-    // The button needs a worker. This one stays idle and offline, and the
-    // stand keeps every command from it.
+    // The worker is idle, and the stand keeps every command from it.
     lab.app.startup.lab = true;
-    let scope = lab.app.model.scope;
-    let mut client = Telegram::with_profile(
-        scope,
-        lab.app.local.as_ref().unwrap().store.clone(),
-        tg::Credentials::new(1, "0".repeat(32)).unwrap(),
-        Network::default(),
-        Arc::new(|| {}),
-    )
-    .unwrap();
-    let start = Instant::now();
-    while client.poll_scoped(scope).unwrap().is_none() {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        thread::yield_now();
-    }
-    lab.app.client = Some(client);
+    super::network::attach_idle_worker(&mut lab);
     lab.app.go(Page::SignOut);
     lab.draw(vec![]);
     assert_eq!(ticket.strong_count(), 1);
-    lab.click("Завершить этот сеанс");
+    click(&mut lab, "Завершить этот сеанс");
     assert_eq!(ticket.strong_count(), 0);
     let notice = lab.app.model.notice.clone().unwrap();
     assert!(notice.contains(UNCERTAIN) && !notice.contains(FAR));
@@ -566,7 +569,7 @@ fn every_step_fits_small_windows_and_large_scales() {
         lab.viewport = size;
         lab.app.settings.profile = false;
         lab.app.model.details = Some((GROUP, egui::Id::unique("opener")));
-        lab.click(OPEN);
+        click(&mut lab, OPEN);
         assert!(lab.app.model.details.is_none());
         for person in [FAR, NAMELESS] {
             tab_to(&mut lab, person);
@@ -575,7 +578,7 @@ fn every_step_fits_small_windows_and_large_scales() {
         for label in ["Далее", "Назад", "Отмена", TITLE] {
             place(&mut lab, label);
         }
-        lab.click("Далее");
+        click(&mut lab, "Далее");
         for label in ["Добавить", "Назад", "Отмена", TITLE] {
             place(&mut lab, label);
         }
@@ -612,11 +615,11 @@ fn the_longest_report_keeps_its_button_in_sight() {
         let dialogs = lab.app.model.dialogs.iter_mut();
         let group = dialogs.into_iter().find(|d| d.peer == GROUP).unwrap();
         group.title = "Длинное название ".repeat(8).trim().into();
-        lab.click(OPEN);
+        click(&mut lab, OPEN);
         for person in [FAR, NAMELESS, "Елена"] {
-            lab.click(person);
+            click(&mut lab, person);
         }
-        lab.click("Далее");
+        click(&mut lab, "Далее");
         lab.viewport = size;
         held(&mut lab);
         answer(&mut lab, GroupInvitation::Unknown);
@@ -626,18 +629,17 @@ fn the_longest_report_keeps_its_button_in_sight() {
         for label in ["Добавление не подтверждено", FAR] {
             place(&mut lab, label);
         }
-        wait(&mut lab, 0.6);
-        lab.click("Понятно");
+        click(&mut lab, "Понятно");
         assert!(idle(&lab), "{size:?}");
         lab.viewport = SIZES[0];
-        lab.click(OPEN);
+        click(&mut lab, OPEN);
         assert!(shows(
             &mut lab,
             "Прошлое добавление в эту группу не подтверждено."
         ));
         // The unanswered person is not ticked again by itself.
         assert_eq!(lab.app.model.invite.pick.chosen().len(), 2);
-        lab.click("Далее");
+        click(&mut lab, "Далее");
         assert!(shows(
             &mut lab,
             "Прошлое добавление в эту группу не подтверждено."

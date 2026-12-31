@@ -226,20 +226,42 @@ impl ContactProjection {
             return PageResult::More(next);
         }
         self.rows = pending.rows.into_values().collect();
-        // Deterministic, locale-independent display ordering. No inference of
-        // online/last-seen status. Unknown names follow known names.
-        self.rows.sort_by_cached_key(|row| {
-            (
-                row.display_name.is_none(),
-                row.display_name
-                    .as_ref()
-                    .map(|name| name.to_lowercase())
-                    .unwrap_or_default(),
-                row.peer.0,
-            )
-        });
+        self.rows.sort_by_cached_key(order);
         self.status = Status::Ready;
         PageResult::Complete
+    }
+
+    /// Show one confirmed addition or new name in the current snapshot. During
+    /// a refresh there is none, and its answer will contain the change itself.
+    pub fn put(&mut self, scope: Scope, input: ContactInput<'_>) -> bool {
+        if self.status(scope) != Status::Ready
+            || !input.listed
+            || !(1..=MAX_USER_ID).contains(&input.peer.0)
+        {
+            return false;
+        }
+        self.remove(scope, input.peer);
+        if self.rows.len() >= self.capacity {
+            return false;
+        }
+        let row = ContactRow {
+            peer: input.peer,
+            display_name: clean_name(input.display_name),
+        };
+        let place = order(&row);
+        let at = self.rows.partition_point(|other| order(other) < place);
+        self.rows.insert(at, row);
+        true
+    }
+
+    /// Stop showing one contact whose removal has been confirmed.
+    pub fn remove(&mut self, scope: Scope, peer: PeerId) -> bool {
+        if self.status(scope) != Status::Ready {
+            return false;
+        }
+        let before = self.rows.len();
+        self.rows.retain(|row| row.peer != peer);
+        self.rows.len() != before
     }
 
     pub fn status(&self, scope: Scope) -> Status {
@@ -259,6 +281,25 @@ impl ContactProjection {
     }
 }
 
+/// Deterministic, locale-independent display ordering. No inference of
+/// online/last-seen status. Unknown names follow known names.
+fn order(row: &ContactRow) -> (bool, String, i64) {
+    let name = row.display_name.as_ref().map(|name| name.to_lowercase());
+    (name.is_none(), name.unwrap_or_default(), row.peer.0)
+}
+
+/// Characters which draw nothing, or only an empty space.
+fn blank(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(ch,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// None when nothing of the name could be seen.
 pub(crate) fn clean_name(input: &str) -> Option<String> {
     // Limit both inspection and retained characters. Do not truncate a UTF-8
     // scalar halfway, expose formatting controls, or invent an identity.
@@ -292,5 +333,6 @@ pub(crate) fn clean_name(input: &str) -> Option<String> {
         out.push(ch);
         count += 1;
     }
-    (!out.is_empty()).then_some(out)
+    // Emoji need the invisible joiners inside a name.
+    (!out.chars().all(blank)).then_some(out)
 }

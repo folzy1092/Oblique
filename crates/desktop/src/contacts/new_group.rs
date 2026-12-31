@@ -5,7 +5,7 @@ use super::{Choice, ROW, UNNAMED};
 use crate::model::{
     Model,
     contacts::{Contacts, State},
-    new_group::{Focus, NewGroup, Person, Step, explain},
+    new_group::{Focus, NewGroup, Person, Step, UNCERTAIN, explain},
 };
 use crate::theme::Palette;
 use eframe::egui::{
@@ -28,7 +28,7 @@ pub(super) fn button(ui: &mut Ui, m: &mut Model, p: Palette) {
     if m.new_group.take_focus(Focus::Open) {
         response.request_focus();
     }
-    if response.clicked() {
+    if pressed(&response) {
         m.new_group();
     }
 }
@@ -36,29 +36,76 @@ pub(super) fn button(ui: &mut Ui, m: &mut Model, p: Palette) {
 /// The open step in place of the contact list.
 pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     let top = ui.cursor().top();
+    let settled = settled(ui.ctx(), "new-group-step", (m.scope, m.new_group.turn()));
     ui.heading(HEADING);
     let choice = match m.new_group.step() {
         Step::Closed => None,
         Step::People => {
-            match people(ui, m.scope, &mut m.contacts, &mut m.new_group, p, top) {
+            match people(
+                ui,
+                m.scope,
+                &mut m.contacts,
+                &mut m.new_group,
+                p,
+                top,
+                settled,
+            ) {
                 Some(Press::Next) => m.new_group.ask_name(),
-                Some(Press::Back) => {
-                    m.group_back();
-                }
-                Some(Press::Cancel) => m.cancel_group(),
                 Some(Press::Reload) => m.request_contacts(),
+                Some(press) => go_back(m, press),
                 None => (),
             }
             None
         }
-        Step::Name => name(ui, m, p, top),
-        Step::Unknown => unknown(ui, m, p),
+        Step::Name => name(ui, m, p, top, settled),
+        Step::Unknown => unknown(ui, m, p, settled),
     };
     m.new_group.seen();
     choice
 }
 
+/// How long buttons that have just appeared ignore presses, in seconds.
+const SETTLE: f64 = 0.5;
+
+/// Whether a press can already be meant for what is `shown` at this `place`.
+/// Otherwise it is the rest of the press that has opened it. The place of the
+/// buttons does not matter, and neither does how long a press is held.
+pub(super) fn settled(ctx: &egui::Context, place: &str, shown: impl std::hash::Hash) -> bool {
+    #[derive(Clone, Copy)]
+    struct Shown {
+        what: u64,
+        since: f64,
+        /// The current press of the pointer began too early.
+        early: bool,
+    }
+    let what = egui::util::hash(shown);
+    let (now, begins, held) = ctx.input(|i| {
+        let pointer = &i.pointer;
+        let held = pointer.any_down() || pointer.any_released();
+        (i.time, pointer.any_pressed(), held)
+    });
+    ctx.data_mut(|data| {
+        let new = Shown {
+            what,
+            since: now,
+            early: held,
+        };
+        let state = data.get_temp_mut_or(egui::Id::unique(("settled", place)), new);
+        if state.what != what {
+            *state = new;
+        }
+        let early = now - state.since < SETTLE;
+        if begins {
+            state.early = early;
+        } else if !held {
+            state.early = false;
+        }
+        !early && !state.early
+    })
+}
+
 /// Holding a key down must neither repeat a request nor dismiss its result.
+/// The second click of a double one belongs to whatever was there before.
 pub(super) fn pressed(response: &Response) -> bool {
     let held = |event: &Event| {
         matches!(
@@ -71,7 +118,10 @@ pub(super) fn pressed(response: &Response) -> bool {
             }
         )
     };
-    response.clicked() && !response.ctx.input(|i| i.events.iter().any(held))
+    response.clicked()
+        && !response.double_clicked()
+        && !response.triple_clicked()
+        && !response.ctx.input(|i| i.events.iter().any(held))
 }
 
 pub(super) fn primary(ui: &mut Ui, p: Palette, enabled: bool, text: &str) -> Response {
@@ -93,10 +143,7 @@ fn height(ui: &Ui, top: f32) -> f32 {
 
 pub(super) fn notices(ui: &mut Ui, group: &NewGroup, p: Palette) {
     if group.unsure() {
-        ui.colored_label(
-            p.danger,
-            "Прошлая попытка не подтверждена. Группа могла быть создана. Сначала проверьте список чатов.",
-        );
+        ui.colored_label(p.danger, UNCERTAIN);
     }
     if group.gone() > 0 {
         ui.colored_label(
@@ -124,6 +171,7 @@ pub(super) fn people(
     group: &mut NewGroup,
     p: Palette,
     top: f32,
+    settled: bool,
 ) -> Option<Press> {
     let mut press = None;
     let count = group.chosen().len();
@@ -137,18 +185,13 @@ pub(super) fn people(
     }
     // Above the list: always in sight, and Tab reaches them before the people.
     ui.horizontal_wrapped(|ui| {
-        if primary(ui, p, count > 0, "Далее").clicked() {
+        if pressed(&primary(ui, p, count > 0, "Далее")) && settled {
             press = Some(Press::Next);
         }
-        if ui.button("Назад").clicked() {
-            press = Some(Press::Back);
-        }
-        if ui.button("Отмена").clicked() {
-            press = Some(Press::Cancel);
-        }
+        press = ways_back(ui, settled).or(press.take());
     });
     match contacts.state() {
-        State::Ready => choices(ui, scope, contacts, group, p, top),
+        State::Ready => choices(ui, scope, contacts, group, p, top, settled),
         State::Failed(error) => {
             ui.colored_label(p.danger, crate::errors::network(error));
             if ui.button("Повторить").clicked() {
@@ -163,6 +206,23 @@ pub(super) fn people(
         }
     }
     press
+}
+
+fn go_back(m: &mut Model, press: Press) {
+    match press {
+        Press::Cancel => m.cancel_group(),
+        _ => drop(m.group_back()),
+    }
+}
+
+fn ways_back(ui: &mut Ui, settled: bool) -> Option<Press> {
+    let back = pressed(&ui.button("Назад"));
+    let cancel = pressed(&ui.button("Отмена"));
+    match (settled, back, cancel) {
+        (true, true, _) => Some(Press::Back),
+        (true, _, true) => Some(Press::Cancel),
+        _ => None,
+    }
 }
 
 fn search(ui: &mut Ui, contacts: &mut Contacts, group: &mut NewGroup) {
@@ -198,6 +258,7 @@ fn choices(
     group: &mut NewGroup,
     p: Palette,
     top: f32,
+    settled: bool,
 ) {
     let count = contacts.matching();
     if count == 0 {
@@ -214,7 +275,8 @@ fn choices(
         .auto_shrink([false, true])
         .show_rows(ui, ROW, count, |ui, range| {
             for row in range.filter_map(|index| contacts.row(index)) {
-                let name = row.name().unwrap_or(UNNAMED);
+                let hide = p.streamer.elsewhere(row.peer, None);
+                let name = hide.name(row.name().unwrap_or(UNNAMED));
                 let chosen = group.is_chosen(row.peer);
                 let id = egui::Id::unique(("new-group-person", scope, row.peer));
                 let (r, response) = line(ui, id, row.peer, name, Sense::click(), p, 34.);
@@ -222,7 +284,7 @@ fn choices(
                     egui::WidgetInfo::selected(egui::Role::CheckBox, true, chosen, name)
                 });
                 tick(ui, r, chosen, p);
-                if response.clicked() {
+                if response.clicked() && settled {
                     clicked = Some((row.peer, row.name().unwrap_or_default().to_owned()));
                 }
             }
@@ -249,7 +311,8 @@ fn tick(ui: &Ui, row: Rect, chosen: bool, p: Palette) {
     }
 }
 
-/// One person, like a row of the contact list, with room for a mark.
+/// One person, like a row of the contact list, with room for a mark. The name
+/// comes already hidden in the streamer mode.
 fn line(
     ui: &mut Ui,
     id: egui::Id,
@@ -270,7 +333,14 @@ fn line(
     }
     let radius = 19.;
     let center = pos2(r.left() + radius + 7., r.center().y);
-    crate::chats::avatar(ui, center, radius, peer, name, p);
+    let hide = p.streamer.elsewhere(peer, None);
+    if hide.avatar {
+        crate::streamer::avatar(ui, center, radius, p);
+    } else {
+        // The letter would tell the first one of a hidden name.
+        let title = if hide.name { "" } else { name };
+        crate::chats::avatar(ui, center, radius, peer, title, p);
+    }
     let x = center.x + radius + 11.;
     ui.painter_at(Rect::from_min_max(
         pos2(x, r.top()),
@@ -286,7 +356,7 @@ fn line(
     (r, response)
 }
 
-fn name(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) -> Option<Choice> {
+fn name(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Option<Choice> {
     const TITLE: &str = "Название группы";
     let mut choice = None;
     let busy = m.new_group.busy();
@@ -315,7 +385,7 @@ fn name(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) -> Option<Choice> {
         if busy {
             ui.spinner();
             primary(ui, p, false, "Создаём группу…");
-            if ui.button("К списку чатов").clicked() {
+            if pressed(&ui.button("К списку чатов")) && settled {
                 choice = Some(Choice::Back);
             }
             return;
@@ -324,20 +394,21 @@ fn name(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) -> Option<Choice> {
         let create = primary(ui, p, ready, "Создать");
         if m.new_group.take_focus(Focus::Create) {
             create.request_focus();
+            // Long reasons can push it out of a small window.
+            create.scroll_to_me(None);
         }
-        if pressed(&create) {
+        if pressed(&create) && settled {
             m.create_group();
         }
-        if ui.button("Назад").clicked() {
-            m.group_back();
-        }
-        if ui.button("Отмена").clicked() {
-            m.cancel_group();
+        if let Some(press) = ways_back(ui, settled) {
+            go_back(m, press);
         }
     });
-    if busy {
-        ui.weak("Уход со страницы не отменит уже отправленный запрос.");
-    }
+    ui.weak(if busy {
+        "Уход со страницы не отменит уже отправленный запрос."
+    } else {
+        "Таймер автоудаления из настроек Telegram группе не передаётся."
+    });
     members(ui, m.scope, &m.new_group, p, top);
     choice
 }
@@ -357,7 +428,8 @@ pub(super) fn members(ui: &mut Ui, scope: Scope, group: &NewGroup, p: Palette, t
         .auto_shrink([false, true])
         .show_rows(ui, ROW, people.len(), |ui, range| {
             for person in &people[range] {
-                let name = shown(person);
+                let hide = p.streamer.elsewhere(person.peer, None);
+                let name = hide.name(shown(person));
                 let id = egui::Id::unique(("new-group-chosen", scope, person.peer));
                 let sense = Sense::focusable_noninteractive();
                 let room = if person.unreachable { 34. } else { 0. };
@@ -389,7 +461,7 @@ fn shown(person: &Person) -> &str {
     }
 }
 
-fn unknown(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
+fn unknown(ui: &mut Ui, m: &mut Model, p: Palette, settled: bool) -> Option<Choice> {
     ui.colored_label(
         p.danger,
         "Понятного ответа от Telegram нет. Группа могла быть создана.",
@@ -399,7 +471,7 @@ fn unknown(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     if m.new_group.take_focus(Focus::Chats) {
         chats.request_focus();
     }
-    pressed(&chats).then_some(Choice::Back)
+    (pressed(&chats) && settled).then_some(Choice::Back)
 }
 
 /// Over the opened group: who is missing there, and that nobody was invited.
@@ -418,17 +490,26 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
         return;
     };
     let id = egui::Id::unique(("new-group-report", m.scope, report.group));
+    let created = match m.dialog(report.group) {
+        Some(dialog) => {
+            let hide = p.streamer.elsewhere(report.group, dialog.group.as_deref());
+            let title = crate::model::short_line(&dialog.title, 60);
+            format!("Группа «{}» создана", hide.name(&title))
+        }
+        None => "Группа создана".into(),
+    };
     let people = report.people.iter().map(|(name, person)| {
         let premium = "Можно добавить с подпиской Telegram Premium.";
-        (name.as_str(), if person.premium { premium } else { "" })
+        let note = if person.premium { premium } else { "" };
+        (person.peer, name.as_str(), note)
     });
     let window = Window {
         heading: "Добавлены не все",
-        intro: "Группа создана, но этих людей Telegram в неё не добавил:",
+        intro: &format!("{created}, но этих людей Telegram в неё не добавил:"),
         people: people.collect(),
         end: "Чаще всего это запрещают настройки приватности. Приглашения этим людям не отправлены.",
     };
-    if window.show(ctx, id, p, true) {
+    if window.show(ctx, id, 0, p) {
         m.new_group.close_report();
         ctx.request_repaint();
     }
@@ -438,14 +519,22 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
 pub(super) struct Window<'a> {
     pub(super) heading: &'a str,
     pub(super) intro: &'a str,
-    pub(super) people: Vec<(&'a str, &'a str)>,
+    pub(super) people: Vec<(PeerId, &'a str, &'a str)>,
     pub(super) end: &'a str,
 }
 
 impl Window<'_> {
-    /// Over the chats, until it is closed on purpose. Presses made before it
-    /// was `ready` do not count.
-    pub(super) fn show(self, ctx: &egui::Context, id: egui::Id, p: Palette, ready: bool) -> bool {
+    /// Over the chats, until it is closed on purpose. Another `turn` means
+    /// another report in the same window.
+    pub(super) fn show(self, ctx: &egui::Context, id: egui::Id, turn: u64, p: Palette) -> bool {
+        let layer = egui::LayerId::new(egui::Order::Foreground, id);
+        let top = ctx.memory(|memory| memory.top_modal_layer());
+        if top.is_some_and(|top| top != layer) {
+            // One window at a time. The keyboard belongs to the one already open.
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            return false;
+        }
+        let settled = settled(ctx, "report", (id, turn));
         let frame = egui::Frame::new()
             .fill(p.surface)
             .corner_radius(p.round)
@@ -459,8 +548,9 @@ impl Window<'_> {
             ScrollArea::vertical()
                 .max_height((size.y - 330.).clamp(65., 350.))
                 .show(ui, |ui| {
-                    for (name, note) in self.people {
-                        ui.strong(if name.is_empty() { UNNAMED } else { name });
+                    for (peer, name, note) in self.people {
+                        let name = if name.is_empty() { UNNAMED } else { name };
+                        ui.strong(p.streamer.elsewhere(peer, None).name(name));
                         if !note.is_empty() {
                             ui.weak(note);
                         }
@@ -472,17 +562,10 @@ impl Window<'_> {
         // A stray click outside must not hide the only list of these people.
         let escape = |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, Key::Escape);
         let escaped = dialog.is_top_modal && ctx.input_mut(escape);
-        let closed = ready && (pressed(&dialog.inner) || escaped);
-        // Another window may have been open when this one appeared. The
-        // keyboard comes here as soon as this one is on top, and again after
-        // a stray click or an early Escape: egui drops the focus on both.
-        let greeted = id.with("greeted");
-        let first = !ctx.data(|d| d.get_temp(greeted).unwrap_or(false));
-        if closed {
-            ctx.data_mut(|d| d.remove::<bool>(greeted));
-        } else if dialog.is_top_modal && (first || ctx.memory(|m| m.focused().is_none())) {
+        let closed = settled && (pressed(&dialog.inner) || escaped);
+        // egui drops the focus on a stray click and on an early Escape.
+        if !closed && (top.is_none() || ctx.memory(|memory| memory.focused().is_none())) {
             dialog.inner.request_focus();
-            ctx.data_mut(|d| d.insert_temp(greeted, true));
         }
         closed
     }
