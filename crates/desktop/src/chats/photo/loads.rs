@@ -443,6 +443,23 @@ impl Loads {
         }
     }
 
+    /// The worker has named this picture again, for example in an edited
+    /// message. If the old row alone has shown it, everything which has been
+    /// loaded goes over to the new one. `picture` can still be thrown away.
+    pub fn named(&mut self, picture: &Arc<Picture>) {
+        if let Some(photo) = self.photos.get_mut(&key(picture))
+            && !photo.alive()
+        {
+            photo.picture = Arc::downgrade(picture);
+            // The person can be asked for by now.
+            if picture.is_face() {
+                photo.failed = photo
+                    .failed
+                    .filter(|(why, ..)| *why != PictureFailure::Gone);
+            }
+        }
+    }
+
     /// Hidden by the streamer mode. Not even a texture stays, unless another
     /// chat shows it.
     pub(in crate::chats) fn hide(&mut self, picture: &Picture) {
@@ -553,16 +570,24 @@ impl Loads {
         // If all pictures on the screen are too many, the upper ones stay
         // blurred.
         let frame = self.frame;
-        let ready = |p: &&Photo| p.frame == frame && !p.sharp() && p.plain && p.has_bytes();
-        self.crowded = false;
-        let next = self.photos.values().filter(ready).max_by_key(|p| p.place);
-        let Some((id, need)) = next.and_then(|p| {
+        let need = |p: &Photo| {
             let need = p.pixels.0 as usize * p.pixels.1 as usize * 4;
-            Some((
-                key(&*p.picture.upgrade()?),
-                need.saturating_sub(p.texture_bytes()),
-            ))
-        }) else {
+            need.saturating_sub(p.texture_bytes())
+        };
+        let (mut shown, mut ready) = (0, Vec::new());
+        for photo in self.photos.values().filter(|p| p.frame == frame) {
+            shown += photo.texture_bytes();
+            if !photo.sharp() && photo.plain && photo.has_bytes() {
+                ready.push(photo);
+            }
+        }
+        // One without room must not hold up the smaller ones.
+        let waiting = ready.len();
+        ready.retain(|p| shown + need(p) <= TEXTURES);
+        self.crowded = ready.len() < waiting;
+        let next = ready.into_iter().max_by_key(|p| p.place);
+        let Some((id, need)) = next.and_then(|p| Some((key(&*p.picture.upgrade()?), need(p))))
+        else {
             return;
         };
         let mut used = self
@@ -570,11 +595,9 @@ impl Loads {
             .values()
             .map(Photo::texture_bytes)
             .sum::<usize>();
-        while used + need > TEXTURES {
-            let Some(old) = self.oldest(|p| p.texture.is_some() && p.frame != frame) else {
-                self.crowded = true;
-                return;
-            };
+        while used + need > TEXTURES
+            && let Some(old) = self.oldest(|p| p.texture.is_some() && p.frame != frame)
+        {
             used -= old.texture_bytes();
             old.texture = None;
         }

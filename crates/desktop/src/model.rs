@@ -1740,7 +1740,9 @@ impl Model {
                 }
             }
             Event::Faces(news) => {
+                let named: Vec<_> = news.iter().filter_map(|(_, face)| face.clone()).collect();
                 self.faces.told(news);
+                named.iter().for_each(|face| self.loads.named(face));
             }
             Event::Sounds(news) => {
                 for (whose, sound) in news {
@@ -2130,7 +2132,9 @@ impl Model {
                     t.renew_answered(&m);
                     t.renew_shown(&m);
                     t.remove_matches(|r| r.id == m.id && *r != m);
+                    let named = m.extra.picture.clone();
                     t.live(m);
+                    named.iter().for_each(|picture| self.loads.named(picture));
                 }
             }
             Event::ReactionCounts { peer, id, counts } => {

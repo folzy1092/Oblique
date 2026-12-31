@@ -137,7 +137,10 @@ impl Model {
             t.confirm_before(id);
         }
         let empty = messages.is_empty();
+        let pictures = messages.iter().filter_map(|m| m.extra.picture.clone());
+        let named: Vec<_> = pictures.collect();
         t.page(peer, messages);
+        named.iter().for_each(|picture| self.loads.named(picture));
         let active = self.primary == Some(peer) || self.secondary == Some(peer);
         // A page may contain text while the saved row is still older. Stop
         // once the raw cursor passes it, including deleted or hidden rows.

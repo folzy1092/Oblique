@@ -646,3 +646,61 @@ fn a_decoder_takes_no_giant_and_keeps_proportions() {
     assert!(decode(&jpeg((1281, 10)), (10, 10)).is_none());
     assert!(decode(&jpeg((10, 1281)), (10, 10)).is_none());
 }
+
+/// The small pictures of a list are drawn before the messages.
+#[test]
+fn a_photograph_without_room_does_not_hold_up_the_small_pictures() {
+    let files = [file(b'y', (1280, 1280))];
+    let giant = |id| Picture::lab_with_files(id, (1280, 1280), &[], false, &files);
+    // 24 MiB hold three of them.
+    let giants: Vec<_> = (1..=4).map(giant).collect();
+    let face = |n| Picture::lab_face(PeerId(n), 1000 + n, &[]);
+    let faces: Vec<_> = (1..=12).map(face).collect();
+    let mut s = Screen::new();
+    let frame = |s: &mut Screen| {
+        let ctx = s.ctx.clone();
+        let (mut wanted, mut sharp) = (vec![], [0, 0]);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            s.loads.begin(ui.ctx());
+            let small = faces.iter().map(|one| (0, one, 44.));
+            let large = giants.iter().map(|one| (1, one, 1280.));
+            for (row, (kind, one, side)) in (1..).zip(small.chain(large)) {
+                let row = (PeerId(7), MessageId(row));
+                let drawn = s.loads.draw(ui.ctx(), row, one, Vec2::splat(side));
+                sharp[kind] += usize::from(drawn.0.is_some());
+            }
+            wanted = s.loads.wanted(ui.ctx());
+        });
+        out.textures_delta.clear();
+        (wanted, sharp)
+    };
+    frame(&mut s);
+    s.wait(200);
+    for want in frame(&mut s).0 {
+        s.answer(&want);
+    }
+    let start = Instant::now();
+    while frame(&mut s).1 != [12, 3] {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The upper one stays blurred and says why.
+    assert!(s.loads.crowded && s.held().1 <= TEXTURES);
+    assert_eq!(frame(&mut s).1, [12, 3]);
+}
+
+#[test]
+fn a_copy_which_is_thrown_away_takes_nothing_along() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    // The same photograph in a message which no chat keeps.
+    s.loads.named(&picture(1, false));
+    for _ in 0..3 {
+        s.draw(&[], 200.);
+    }
+    assert!(s.look(&[&a], 200.).is_empty());
+    assert_eq!(s.sizes, [Some([200, 150])]);
+}
