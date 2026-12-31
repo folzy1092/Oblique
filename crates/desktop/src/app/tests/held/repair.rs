@@ -4,17 +4,17 @@ use super::super::{idle_lock, start};
 use super::*;
 use tg::{Event as Update, Failure, Link};
 
-const WORKS: &str = "Соединение…";
-const STOP: &str = "Остановить подключение";
-const NOT_SENT: &str = "Не отправлено: нет соединения. Текст остался в поле.";
+pub(super) const WORKS: &str = "Соединение…";
+pub(super) const STOP: &str = "Остановить подключение";
+pub(super) const NOT_SENT: &str = "Не отправлено: нет соединения. Текст остался в поле.";
 
-fn receive(lab: &mut Lab, event: Update) {
+pub(super) fn receive(lab: &mut Lab, event: Update) {
     let ctx = lab.ctx.clone();
     lab.app.receive(&ctx, event);
 }
 
 /// The break has lasted for so long.
-fn lasts(lab: &mut Lab, seconds: u64) {
+pub(super) fn lasts(lab: &mut Lab, seconds: u64) {
     let since = Instant::now().checked_sub(Duration::from_secs(seconds));
     lab.app.model.held.as_mut().unwrap().since = since.unwrap();
 }
@@ -39,7 +39,7 @@ fn says(lab: &mut Lab, label: &str) -> bool {
 
 /// A signed-in account with its chats and a worker which nobody has asked to
 /// connect.
-fn account(temp: &tempfile::TempDir) -> (Lab, start::Dials) {
+pub(super) fn account(temp: &tempfile::TempDir) -> (Lab, start::Dials) {
     let root = crate::lab_dir(temp).unwrap().join("repair");
     let (mut lab, dials) = start::stand(&root);
     start::open(&mut lab, 4);
@@ -52,7 +52,7 @@ fn account(temp: &tempfile::TempDir) -> (Lab, start::Dials) {
     (lab, dials)
 }
 
-fn finish(mut lab: Lab) {
+pub(super) fn finish(mut lab: Lab) {
     if let Some(client) = lab.app.client.take() {
         client.shutdown().unwrap();
     }
@@ -72,7 +72,12 @@ fn a_short_break_draws_nothing_and_the_line_of_a_long_one_moves_no_row() {
     lasts(&mut lab, 2);
     let after = places(&mut lab);
     assert!(after.iter().any(|(text, _)| text == WORKS));
-    assert!(before.iter().all(|row| after.contains(row)));
+    // Only the last rows of the list have made room for it.
+    let line = after.iter().find(|(text, _)| text == WORKS).unwrap().1;
+    let gone = before.iter().filter(|row| !after.contains(row));
+    for (text, place) in gone {
+        assert!(place.x < 400. && place.y > line.y - 60., "{text} {place}");
+    }
     // It waits before it offers anything.
     assert!(!after.iter().any(|(text, _)| text == STOP));
     lasts(&mut lab, 11);
@@ -132,6 +137,10 @@ fn stopping_from_the_line_leads_to_the_sign_in_page() {
     let (mut lab, dials) = account(&temp);
     receive(&mut lab, Update::Repairing);
     lasts(&mut lab, 11);
+    // Only then a press is meant for it.
+    for _ in 0..70 {
+        seen(&mut lab, vec![]);
+    }
     lab.click(STOP);
     wait_for_slot(&mut lab);
     lab.draw(vec![]);

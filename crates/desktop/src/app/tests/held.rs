@@ -4,6 +4,7 @@ use super::*;
 use crate::streamer::{EVERYWHERE, MODE};
 use tg::{MessageId, PeerId};
 
+mod line;
 mod repair;
 
 const CHAT: PeerId = PeerId(2);

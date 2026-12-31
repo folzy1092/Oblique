@@ -2,6 +2,7 @@ mod above;
 mod bubbles;
 mod calls;
 mod chat_menu;
+pub(crate) mod connection;
 pub(crate) mod content;
 pub(crate) mod corner;
 mod details;
@@ -627,7 +628,7 @@ fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Pale
 }
 
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
-    m.line_at(ui.max_rect());
+    connection::line(ui, m, p);
     ui.add_space(4.);
     Frame::new()
         .fill(p.high)
@@ -2294,12 +2295,12 @@ fn pane(
             });
         });
     pending::show(ui, m, peer, unavailable, p);
+    if !secondary {
+        connection::line(ui, m, p);
+    }
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.surface).inner_margin(6))
         .show(ui, |ui| {
-            if !secondary {
-                m.line_at(ui.max_rect());
-            }
             // Pass a disabled effect to release any cached textures and stop
             // the frame clock while keeping the user's saved choice intact.
             let wallpaper = if s.theme.atmospheric_background() {
@@ -2365,9 +2366,7 @@ pub fn render(
         false
     });
     m.previews.begin();
-    if let Some(held) = &mut m.held {
-        held.place = None;
-    }
+    m.line.begin_frame();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
     m.loads.by_hand = s.photos_by_hand;

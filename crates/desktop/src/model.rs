@@ -410,6 +410,7 @@ pub struct Model {
     /// The chats are on the screen while the worker repairs the connection,
     /// since this moment. Only with `Auth::Offline`.
     pub(crate) held: Option<held::Held>,
+    pub(crate) line: crate::chats::connection::Line,
     /// Chats from the last connection which this one has not described yet.
     /// What is known about them may be out of date.
     pub(crate) untold: HashSet<PeerId>,
@@ -520,6 +521,7 @@ impl Model {
             removal_doubts: vec![],
             auth: Auth::Offline,
             held: None,
+            line: Default::default(),
             untold: HashSet::new(),
             unpaged: HashSet::new(),
             first_page: false,

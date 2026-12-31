@@ -2553,7 +2553,13 @@ impl eframe::App for App {
                     }
                 });
         }
-        if self.page == Page::Chats && self.model.shows_chats() {
+        let chats = self.page == Page::Chats && self.model.shows_chats();
+        if chats {
+            self.line_link();
+        } else {
+            self.model.line.begin_frame();
+        }
+        if chats {
             let action = chats::render(
                 ui,
                 &mut self.model,
@@ -2561,7 +2567,7 @@ impl eframe::App for App {
                 p,
                 &mut self.wallpaper,
             );
-            self.connection_line(&ctx, p);
+            self.line_pressed(&ctx);
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
             crate::chats::links::show(&ctx, &mut self.model, p);

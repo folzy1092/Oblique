@@ -19,9 +19,6 @@ pub(crate) struct Held {
     pub(crate) since: Instant,
     /// Somebody has pressed for sending in vain.
     refused: Option<Instant>,
-    /// Where the line about it is drawn: at the foot of the list, or of the
-    /// only chat in a narrow window.
-    pub(crate) place: Option<eframe::egui::Rect>,
 }
 
 impl Held {
@@ -29,7 +26,6 @@ impl Held {
         Self {
             since: Instant::now(),
             refused: None,
-            place: None,
         }
     }
 
@@ -120,13 +116,6 @@ impl Model {
         self.split_pick = false;
         // The last, because some of the above look for their own command here.
         self.commands = Vec::new();
-    }
-
-    /// The first of a frame wins, which is the list if there is one.
-    pub(crate) fn line_at(&mut self, place: eframe::egui::Rect) {
-        if let Some(held) = &mut self.held {
-            held.place.get_or_insert(place);
-        }
     }
 
     /// Somebody wants to send while there is no connection. The text stays.
