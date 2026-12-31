@@ -62,16 +62,18 @@ pub(super) struct Link {
 /// A sign which ends an address for everybody who sees it.
 fn apart(c: char) -> bool {
     match c {
-        // Slashes, bars and dots in other forms.
+        // Slashes, bars, dots, dashes and letters in other forms.
         '\u{1f650}'..='\u{1f67f}' | '\u{1f780}'..='\u{1f7d8}' => false,
+        '\u{1f100}'..='\u{1f1ff}' | '\u{268a}' | '\u{268b}' | '\u{26aa}'..='\u{26ac}' => false,
+        '\u{2758}'..='\u{275a}' | '\u{2796}' => false,
         '\u{1f000}'..='\u{1faff}' | '\u{2600}'..='\u{27bf}' | '\u{2b05}'..='\u{2b07}' => true,
         '\u{23e9}'..='\u{23f3}' => true,
-        _ => "⭐⭕\u{20e3}←↑→↓↖↗↘↙↩↪⤴⤵▶◀►◄‼⁉ℹ،؛؟।，、：；！？（）「」『』【】《》".contains(c),
+        _ => "⭐⭕\u{20e3}←↑→↓↖↗↘↙↩↪⤴⤵▶◀►◄‼⁉،؛؟।，、：；！？（）「」『』【】《》".contains(c),
     }
 }
 
 /// They stand before the lines of a list. After a letter they are like a dot.
-const BULLETS: &str = "•●■□▪▫◆◇◾◽▸▹※";
+const BULLETS: &str = "•●■□▪▫◆◇◾◽▸▹※⚪⚫⚬";
 
 /// Whether nothing beside a link looks like a part of its address. The author
 /// can put the mark on a part of a longer one, or a space between the parts
@@ -94,17 +96,28 @@ fn stands_alone(before: &str, words: &str, after: &str) -> bool {
             inside(c)
                 || opens(c)
                 || joins(c)
+                || matches!(
+                    c,
+                    '\u{1f100}'..='\u{1f1ff}' | '\u{200b}' | '\u{200e}' | '\u{202f}'
+                )
                 || BULLETS.contains(c)
-                || ".,;!…)]}>»”‘–—־=*+_~#&@%№₽$€".contains(c)
+                || ".,;!…)]}>»”‘–—־=*+_~#&@%№₽$€£¥|·‹›°×¡¿。ℹ➖⏸⏹⏺⬛⬜".contains(c)
         };
         // The words before it can be an address which goes on behind them.
         let later = |c: char| "?？#=&@%".contains(c);
         word.chars().all(known) && !(word.contains('.') && word.contains(later))
     } else {
-        let lone = |c: char| BULLETS.contains(c) || "'‘-–—=*>+_~#»”".contains(c);
-        let number = word.trim_end_matches(['.', ')']);
+        // The first ones can belong to the name of a mailbox.
+        let mail = words.contains('@');
+        let lone = |c: char| {
+            BULLETS.contains(c) || "'‘-–—>»”➖".contains(c) || !mail && "=*+_~#".contains(c)
+        };
+        let ends: &[char] = if mail { &[')'] } else { &['.', ')'] };
+        let number = word.trim_end_matches(ends);
         let numbered = number.len() + 1 == word.len() && number.parse::<u16>().is_ok();
         numbered
+            // As a sign. Without the second letter it is drawn like an i.
+            || word == "ℹ\u{fe0f}"
             || word.chars().all(|c| opens(c) || lone(c) || joins(c))
             || word.trim_end_matches(joins).ends_with(opens)
                 && word.chars().all(|c| inside(c) || opens(c) || joins(c))
