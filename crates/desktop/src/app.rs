@@ -416,7 +416,7 @@ impl App {
         } else {
             crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
         }
-        crate::model::profile::stand::load(&mut self.model, jiff::Timestamp::now().as_second());
+        crate::model::profile::stand::load(&mut self.model);
         if view.is_none() {
             self.model.ingest(
                 self.model.scope,
