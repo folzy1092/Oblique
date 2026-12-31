@@ -930,10 +930,10 @@ fn the_settings_say_what_windows_does_not_allow() {
     let stand = Stand::attach_empty(&mut lab);
     let texts = settings_texts(&mut lab);
     assert!(any(&texts, "Уведомлять") && !any(&texts, "Запускать вместе"));
-    assert!(!any(&texts, "параметрах Windows") && !any(&texts, "ярлыка"));
+    assert!(!any(&texts, "параметрах Windows") && !any(&texts, "ярлык"));
     for (obstacle, part) in [
         (Obstacle::Off, "параметрах Windows"),
-        (Obstacle::NoShortcut, "ярлыка"),
+        (Obstacle::NoShortcut, "ярлык"),
     ] {
         stand.0.borrow_mut().obstacle = Some(obstacle);
         assert!(any(&settings_texts(&mut lab), part));

@@ -183,6 +183,11 @@ mod windows {
             size: icon.width as usize,
             rgba: icon.rgba,
         };
+        if !startup.lab {
+            // Before the first notification. If this fails, Windows can refuse
+            // to show them, which the settings then say. The rest works.
+            let _ = shell::register_notifications();
+        }
         let ctx = window.egui_ctx.clone();
         let wake = move || ctx.request_repaint();
         let main = shell::window_number(window);

@@ -9,6 +9,7 @@ mod media_file_version;
 mod only_copy;
 mod permissions;
 mod publication;
+mod registration;
 mod space;
 pub use autostart::{Autostart, autostart, set_autostart};
 pub use desktop::{Desktop, Event, Item, Look, Picture, Toast, Toasts};
@@ -18,12 +19,13 @@ pub use only_copy::{OnlyCopy, Start, copy_name, only_copy};
 pub use permissions::check_private as lab_require_private;
 pub use permissions::{require_local_drive, require_private};
 pub use publication::publish_stage;
+pub use registration::register_notifications;
 pub use space::available_space;
 
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
 /// Keep it in sync with the Start menu shortcut, which gives notifications
-/// the name and the icon of the program.
+/// the name and the icon of the program. `registration` does without it.
 const IDENTITY: &str = "io.github.folzy1092.Oblique";
 
 /// The number of a window for `Desktop::start`.

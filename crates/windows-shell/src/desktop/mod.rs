@@ -93,7 +93,8 @@ pub enum Toasts {
     Ready,
     /// Switched off in the settings of Windows.
     Off,
-    /// Windows does not know the program: it has no shortcut in the menu.
+    /// Windows does not know the program, although it has registered itself.
+    /// A shortcut in the menu may help then.
     Unknown,
 }
 
