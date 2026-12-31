@@ -262,12 +262,7 @@ impl Model {
     /// All pins of one list in the order which another device has given them.
     pub(super) fn pinned_in_order(&mut self, archived: bool, pins: &[PeerId]) {
         let listed: HashSet<_> = pins.iter().copied().collect();
-        let rows = self.dialogs.iter();
-        let before = rows.filter(|row| row.pinned && row.archived == archived);
-        let before: Vec<_> = before.map(|row| row.peer).collect();
-        // The rows which are not pinned any more go by their dates, and those
-        // which are pinned now have another number.
-        self.hold_view(|peer| listed.contains(&peer) || before.contains(&peer));
+        self.hold_view(|peer| listed.contains(&peer));
         self.folders.order.pins_listed(pins.iter().copied());
         for dialog in &mut self.dialogs {
             let pinned = listed.contains(&dialog.peer);

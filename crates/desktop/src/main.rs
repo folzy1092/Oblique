@@ -11,6 +11,7 @@ mod avatar;
 mod chat_keys;
 mod chats;
 mod contacts;
+mod desktop_shell;
 mod errors;
 mod folder_view;
 mod heights;
@@ -19,6 +20,8 @@ pub mod message_shot;
 mod metrics;
 mod model;
 mod navigation;
+mod notices;
+mod notification_policy;
 mod paste_guard;
 mod picker;
 mod plugins;
@@ -89,7 +92,9 @@ impl Startup {
         )?;
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         #[cfg(feature = "lab")]
-        if args.len() == 1 && (args[0] == "--lab" || args[0] == "--lab-wizard") {
+        if args.len() == 1
+            && (args[0] == "--lab" || args[0] == "--lab-wizard" || args[0] == "--lab-notify")
+        {
             let temp = tempfile::tempdir().map_err(|_| "Cannot isolate the test directory")?;
             let root = lab_dir(&temp)
                 .map_err(|_| "Cannot open test directory")?
@@ -98,7 +103,7 @@ impl Startup {
             return Ok(Self {
                 root,
                 lab: true,
-                fixture: args[0] == "--lab",
+                fixture: args[0] != "--lab-wizard",
                 _temp: Some(temp),
             });
         }
@@ -167,6 +172,32 @@ fn stop_launch(message: &'static str, code: i32) -> ! {
     std::process::exit(code);
 }
 
+/// The lab has no desktop, so that a measurement changes nothing around it.
+fn has_desktop(startup: &Startup) -> bool {
+    #[cfg(feature = "lab")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--lab-notify")) {
+        return true;
+    }
+    !startup.lab
+}
+
+/// `None` if a running copy has come to the front instead.
+#[cfg(windows)]
+fn only_copy(startup: &Startup) -> Option<oblique_windows_shell::OnlyCopy> {
+    use oblique_windows_shell::Start;
+    // Longer than saving and leaving the network take.
+    let patience = std::time::Duration::from_secs(10);
+    let name = oblique_windows_shell::copy_name(&startup.root);
+    match oblique_windows_shell::only_copy(&name, patience) {
+        Start::First(copy) => Some(copy),
+        Start::Shown => None,
+        Start::Silent => stop_launch(
+            "Oblique уже запущен, но не отвечает. Подождите немного или завершите его в Диспетчере задач и откройте снова.",
+            3,
+        ),
+    }
+}
+
 fn main() -> eframe::Result {
     #[cfg(feature = "lab")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--lab-capture")) {
@@ -175,6 +206,17 @@ fn main() -> eframe::Result {
     let startup = match Startup::prepare() {
         Ok(startup) => startup,
         Err(e) => stop_launch(e, 2),
+    };
+    let desktop = has_desktop(&startup);
+    // Held until the profile is closed at the end of this function.
+    #[cfg(windows)]
+    let _copy = if desktop {
+        match only_copy(&startup) {
+            Some(copy) => Some(copy),
+            None => return Ok(()),
+        }
+    } else {
+        None
     };
     let title = if startup.lab {
         "Oblique · Синтетический стенд"
@@ -193,7 +235,14 @@ fn main() -> eframe::Result {
     eframe::run_native(
         title,
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(startup, &cc.egui_ctx)))),
+        Box::new(move |cc| {
+            let shell = desktop
+                .then(|| desktop_shell::start(cc, &startup))
+                .flatten();
+            Ok(Box::new(
+                app::App::new(startup, &cc.egui_ctx).with_shell(shell),
+            ))
+        }),
     )
     .unwrap_or_else(|_| {
         stop_launch(

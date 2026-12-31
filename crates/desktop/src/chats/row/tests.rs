@@ -143,6 +143,17 @@ impl Stand {
         Ok(way)
     }
 
+    fn t(&mut self) -> &mut crate::model::Timeline {
+        self.m.timelines.get_mut(&PEER).unwrap()
+    }
+
+    fn climb_by(&mut self, y: f32) {
+        self.turn(y);
+        for _ in 0..30 {
+            self.frame(vec![]);
+        }
+    }
+
     fn top(&self) -> i32 {
         *self.seen.first_key_value().unwrap().0
     }
@@ -206,6 +217,142 @@ fn rows_which_have_changed_out_of_sight_are_measured_again() {
     }
 }
 
+/// The changed row stands directly above the view, so that it comes in with
+/// the first step of the wheel.
+#[test]
+fn a_row_which_changes_just_above_the_view_does_not_push_it() {
+    for change in ["edit", "reaction", "unread", "scale"] {
+        let mut s = stand(1..=66);
+        let i = s.m.indices[&PEER];
+        let dialog = &mut s.m.dialogs[i];
+        (dialog.unread, dialog.read_inbox_max_id) = (17, MessageId(49));
+        let t = s.t();
+        t.passive = true;
+        t.begin_at(MessageId(51));
+        s.rest();
+        assert_eq!(s.top(), 51);
+        match change {
+            "edit" => {
+                let mut other = row(50);
+                other.text = format!("row 50.{}", "\nnext".repeat(20));
+                s.t().upsert(other);
+            }
+            "reaction" => {
+                for id in 40..51 {
+                    s.t().set_reaction_counts(MessageId(id), vec![("👍", 1)]);
+                }
+            }
+            "unread" => s.m.dialogs[i].unread = 0,
+            _ => s.ctx.set_pixels_per_point(1.25),
+        }
+        s.rest();
+        while s.top() > 45 {
+            let way = s.climb(50.).unwrap_or_else(|e| panic!("{change}: {e}"));
+            assert!((way - 50.).abs() < 0.9, "{change}: {way}");
+        }
+    }
+}
+
+#[test]
+fn a_message_which_gets_shorter_while_the_view_moves_leaves_its_neighbour_there() {
+    let mut s = stand(1..=66);
+    s.t().begin_at(MessageId(59));
+    s.rest();
+    // Forty lines, all but the last few above the view.
+    while !s.seen.get(&59).is_some_and(|y| *y < -400.) {
+        s.climb_by(-60.);
+    }
+    s.turn(-6.);
+    let mut short = row(59);
+    short.text = "row 59.".into();
+    s.t().upsert(short);
+    s.frame(vec![]);
+    s.rest();
+    assert!((59..=60).contains(&s.top()), "{}", s.top());
+}
+
+#[test]
+fn pulling_the_scroll_bar_down_never_moves_the_text_up() {
+    let mut s = stand(1..=1);
+    let rows = (1..=600).map(|id| {
+        let mut row = row(id);
+        row.text = format!("row {id}.{}", "\nnext".repeat(19));
+        row
+    });
+    s.t().page(PEER, rows.collect());
+    s.rest();
+    let bar = |y: f32| pos2(s.size.x - 7., y);
+    let (from, by) = (bar(145.), |y: f32| vec2(0., y));
+    let button = |pressed| Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    s.frame(vec![Event::PointerMoved(from)]);
+    s.frame(vec![button(true)]);
+    s.frame(vec![]);
+    let mut last = s.top();
+    assert!(last < 200, "the bar was not taken: {last}");
+    for y in 1..=12 {
+        s.frame(vec![Event::PointerMoved(from + by(y as f32))]);
+        s.frame(vec![]);
+        assert!(s.top() >= last, "{} after {last} in step {y}", s.top());
+        last = s.top();
+    }
+}
+
+/// The edge of the window is pulled, so each frame has another width.
+#[test]
+fn another_width_keeps_the_end() {
+    let mut s = stand(1..=100);
+    for width in (0..20).map(|i| 800. - 2. * i as f32) {
+        s.size.x = width;
+        s.frame(vec![]);
+        assert!(s.seen.contains_key(&100), "{width}: {:?}", s.seen);
+        assert!(s.t().at_bottom);
+        let first = s.seen.clone();
+        s.frame(vec![]);
+        assert_eq!(s.seen, first, "{width}");
+    }
+}
+
+#[test]
+fn a_new_message_is_seen_at_the_end_whatever_else_changes() {
+    for change in ["removed", "inserted", "older", "width"] {
+        let mut s = stand(200..=300);
+        match change {
+            "removed" => {
+                let (peer, ids) = (Some(PEER), vec![MessageId(220)]);
+                let event = oblique_telegram::Event::Deleted { peer, ids };
+                s.m.ingest(s.m.scope, event);
+            }
+            "inserted" => {
+                s.t().rows.retain(|m| m.id.0 != 220);
+                s.t().upsert(row(220));
+            }
+            "older" => s.t().page(PEER, (100..200).map(row).collect()),
+            _ => s.size.x = 790.,
+        }
+        s.t().upsert(row(301));
+        s.frame(vec![]);
+        assert!(s.seen.contains_key(&301), "{change}: {:?}", s.seen);
+        s.rest();
+        assert!(s.t().at_bottom, "{change}");
+    }
+}
+
+#[test]
+fn a_jump_leaves_the_end() {
+    let mut s = stand(1..=100);
+    assert!(s.t().at_bottom);
+    s.t().begin_at(MessageId(40));
+    s.frame(vec![]);
+    assert_eq!(s.top(), 40);
+    s.rest();
+    assert_eq!(s.top(), 40);
+}
+
 #[test]
 fn another_width_keeps_the_first_row() {
     let mut s = stand(1..=66);
@@ -231,6 +378,7 @@ fn a_row_which_has_gone_does_not_hold_the_view() {
     let (top, y) = (s.top(), s.seen[&s.top()]);
     let t = s.m.timelines.get_mut(&PEER).unwrap();
     (t.anchor, t.restore) = (Some((MessageId(900), 3.)), true);
+    t.at_bottom = false;
     s.frame(vec![]);
     assert_eq!(s.seen.get(&top), Some(&y));
     let t = &s.m.timelines[&PEER];

@@ -10,10 +10,10 @@ const STOP: &str = "Остановить подключение";
 const OWNER: i64 = 7001;
 
 /// The account, its proxy, and whether nobody had asked for the connection.
-type Dials = Arc<Mutex<Vec<(u64, Option<std::net::SocketAddr>, bool)>>>;
+pub(super) type Dials = Arc<Mutex<Vec<(u64, Option<std::net::SocketAddr>, bool)>>>;
 
 /// The second place has a stored session, the others have none.
-fn stand(root: &std::path::Path) -> (Lab, Dials) {
+pub(super) fn stand(root: &std::path::Path) -> (Lab, Dials) {
     let mut lab = slot_lab(root, true);
     lab.viewport.y = 2400.;
     let store = lab.app.local.as_ref().unwrap().store.clone();
@@ -51,7 +51,7 @@ fn settle(lab: &mut Lab) {
     }
 }
 
-fn open(lab: &mut Lab, slot: u64) {
+pub(super) fn open(lab: &mut Lab, slot: u64) {
     lab.app.switch(&lab.ctx, slot);
     wait_for_slot(lab);
     assert_eq!(lab.app.settings.active, slot);
@@ -205,14 +205,19 @@ fn an_attempt_is_visible_and_can_be_stopped() {
         &[(STOP, 1), (RETRY, 0), (CONNECT, 0)],
     );
     let at = Instant::now() + Duration::from_secs(600);
-    lab.app.start.link = Some(Link::Waiting { at, left: Some(3) });
+    let waiting = |left, demanded| Link::Waiting { at, left, demanded };
+    lab.app.start.link = Some(waiting(Some(3), false));
     let out = lab.draw(vec![]);
     assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
-        if t.galley.text().starts_with("Нет соединения. Следующая попытка через "))));
+        if t.galley.text() == "Нет соединения. Следующая попытка через 10 мин.")));
     let left = "Осталось попыток: 3. Потом Oblique ждёт вас.";
     lab.wait_for_labels("Подключиться сейчас", &[(STOP, 1), (RETRY, 0), (left, 1)]);
-    lab.app.start.link = Some(Link::Waiting { at, left: None });
+    lab.app.start.link = Some(waiting(None, false));
     lab.wait_for_labels("Подключиться сейчас", &[(STOP, 1), (left, 0)]);
+    // Nobody can shorten this one, and it does not mean a broken network.
+    lab.app.start.link = Some(waiting(None, true));
+    let demand = "Telegram просит подождать 10 мин. Потом Oblique подключится сам.";
+    lab.wait_for_labels(demand, &[(STOP, 1), ("Подключиться сейчас", 0), (RETRY, 0)]);
     lab.click(STOP);
     wait_for_slot(&mut lab);
     settle(&mut lab);
@@ -262,11 +267,110 @@ fn an_import_which_does_not_match_the_profile_waits_for_the_person() {
     });
     let step = serde_json::from_value(step).unwrap();
     lab.app.settings.import_undo.push(step);
-    open(&mut lab, 4);
+    lab.app.switch(&lab.ctx, 4);
+    wait_for_slot(&mut lab);
+    lab.wait_for_labels(CONNECT, &[(STOP, 0)]);
+    for _ in 0..40 {
+        lab.draw(vec![]);
+        thread::sleep(Duration::from_millis(3));
+    }
     assert!(lab.app.wizard.mismatch(&lab.app.settings));
     assert!(count(&dials) == 0 && lab.app.client.is_none());
-    lab.wait_for_labels(CONNECT, &[(STOP, 0)]);
+    // Once it is settled, nobody has to ask for the connection.
+    lab.app.settings.import_undo.clear();
+    assert!(!lab.app.wizard.mismatch(&lab.app.settings));
+    settle(&mut lab);
+    assert_eq!(*dials.lock().unwrap(), [(4, None, true)]);
     finish(lab);
+}
+
+#[test]
+fn the_way_to_the_import_closes_the_connection_and_brings_it_back() {
+    const IMPORT: &str = "Перенос настроек";
+    const CLOSE: &str = "Закрыть подключение и открыть перенос";
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, dials) = stand(&crate::lab_dir(&temp).unwrap().join("way"));
+    lab.app.go(Page::Settings);
+    lab.wait_for_labels(IMPORT, &[(CLOSE, 0)]);
+    lab.app.go(Page::Login);
+    open(&mut lab, 4);
+    lab.app.model.auth = Auth::Authorized;
+    lab.app.go(Page::Settings);
+    let hint = "Перенос настроек возможен только без подключения к Telegram. Когда вы закончите, Oblique подключится сам.";
+    lab.wait_for_labels(CLOSE, &[(hint, 1), (IMPORT, 0)]);
+    // A message which is just leaving must not lose its answer.
+    lab.app.model.dialogs.clear();
+    crate::model::fixture::load(&mut lab.app.model, 3, 3);
+    lab.app.model.primary = Some(tg::PeerId(1));
+    let ctx = lab.ctx.clone();
+    lab.app
+        .model
+        .update_composer(&ctx, tg::PeerId(1), "Текст".into());
+    lab.app.model.request_send(tg::PeerId(1));
+    assert!(!lab.app.model.send_requested.is_empty());
+    lab.app.model.commands.clear();
+    lab.app.defer(AfterSave::Import);
+    assert!(lab.app.pending.is_none() && lab.app.client.is_some());
+    lab.app.model.send_requested.clear();
+    lab.app.model.drafts.clear();
+    lab.app.model.draft_changed = false;
+
+    lab.app.model.closed_sharing.insert(tg::PeerId(1));
+    lab.click(CLOSE);
+    wait_for_slot(&mut lab);
+    assert!(lab.app.model.closed_sharing.is_empty());
+    assert!(lab.app.page == Page::Wizard && lab.app.client.is_none());
+    assert_eq!(lab.app.model.auth, Auth::Offline);
+    for _ in 0..40 {
+        lab.draw(vec![]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(count(&dials), 1);
+    lab.app.back();
+    settle(&mut lab);
+    assert_eq!(count(&dials), 2);
+
+    // Whoever went offline before stays offline after it.
+    lab.app.model.auth = Auth::Authorized;
+    lab.app.go(Page::Settings);
+    lab.click("Отключиться от сети");
+    lab.app.go(Page::Settings);
+    lab.click(CLOSE);
+    wait_for_slot(&mut lab);
+    assert_eq!(lab.app.page, Page::Wizard);
+    lab.app.back();
+    for _ in 0..40 {
+        lab.draw(vec![]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(count(&dials) == 2 && lab.app.client.is_none());
+    finish(lab);
+}
+
+#[test]
+fn a_repaired_connection_takes_its_failure_off_the_screen() {
+    use tg::{Failure, VaultError};
+    for failure in [
+        Failure::Offline,
+        Failure::Protocol,
+        Failure::Vault(VaultError::Unavailable),
+    ] {
+        let scope = tg::Scope {
+            account: tg::AccountId(1),
+            generation: 1,
+        };
+        let mut m = crate::model::Model::new(scope);
+        m.ingest(scope, tg::Event::Auth(Auth::Authorized));
+        m.ingest(scope, tg::Event::Auth(Auth::Offline));
+        m.ingest(scope, tg::Event::Failed(failure));
+        assert_eq!(m.notice, Some(crate::errors::network(failure)));
+        m.ingest(scope, tg::Event::Auth(Auth::Authorized));
+        assert!(m.notice.is_none() && !m.error, "{failure:?}");
+        // Without a new connection behind it, a failure stays.
+        m.ingest(scope, tg::Event::Failed(failure));
+        m.ingest(scope, tg::Event::Auth(Auth::Authorized));
+        assert!(m.notice.is_some(), "{failure:?}");
+    }
 }
 
 #[test]
@@ -300,4 +404,34 @@ fn an_unsaved_proxy_holds_the_connection_back() {
     settle(&mut lab);
     assert!(count(&dials) == 1 && lab.app.client.is_none());
     finish(lab);
+}
+
+/// What the way to the import takes without a word.
+#[test]
+fn the_way_to_the_import_tells_of_a_text_which_goes() {
+    const CLOSE: &str = "Закрыть подключение и открыть перенос";
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, _dials) = stand(&crate::lab_dir(&temp).unwrap().join("memory"));
+    open(&mut lab, 4);
+    crate::model::fixture::load(&mut lab.app.model, 3, 3);
+    lab.app.go(Page::Chats);
+    lab.app.model.primary = Some(tg::PeerId(1));
+    lab.draw(vec![]);
+    let composer = crate::chat_keys::composer_id(lab.app.model.scope, tg::PeerId(1));
+    lab.ctx.memory_mut(|mem| mem.request_focus(composer));
+    lab.draw(vec![]);
+    let words = "ключ AKIAABCDEFGHIJKLMNOP и ещё три абзаца";
+    lab.draw(vec![Event::Text(words.into())]);
+    lab.app.go(Page::Settings);
+    lab.app.model.commands.clear();
+    lab.draw(vec![]);
+    lab.app.model.notice = None;
+    lab.click(CLOSE);
+    wait_for_slot(&mut lab);
+    lab.draw(vec![]);
+    let notice = lab.app.model.notice.clone().unwrap_or_default();
+    let told = notice.contains("не сохранился") && notice.contains("паролем");
+    lab.app.model.draft_changed = false;
+    finish(lab);
+    assert!(told, "the text is gone and nothing says so");
 }

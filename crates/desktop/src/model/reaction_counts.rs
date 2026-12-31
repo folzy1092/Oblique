@@ -50,13 +50,18 @@ impl Timeline {
                         && !row.text.trim().is_empty()
                 })
         {
-            return self.reactions.remove(&id).is_some();
+            let gone = self.reactions.remove(&id).is_some();
+            if gone {
+                self.settled = None;
+            }
+            return gone;
         }
         if self.reaction_counts(id) == counts {
             return false;
         }
         counts.shrink_to_fit();
         self.reactions.insert(id, counts);
+        self.settled = None;
         true
     }
 }

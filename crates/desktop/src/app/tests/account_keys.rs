@@ -565,3 +565,39 @@ fn mac_cmd_seven_follows_saved_order_and_keeps_bound_slot_on_cold_preset_undo() 
     local.finish();
     assert_eq!(std::fs::read(&preset).unwrap(), bytes);
 }
+
+/// The keys for accounts right after a chat was opened with the mouse.
+#[test]
+fn account_keys_work_after_a_click_on_a_chat() {
+    let mut wrong = vec![];
+    for click in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&dir).unwrap().join("after");
+        let mut lab = slot_lab(&root, true);
+        lab.ctx.set_os(OperatingSystem::Windows);
+        lab.app.settings.account_keys = true;
+        let store = &lab.app.local.as_ref().unwrap().store;
+        assert!(store.lease(1).unwrap().bind_owner(101).unwrap());
+        chats(&mut lab);
+        lab.app.settings.quick = false;
+        if click {
+            lab.click("Кирилл");
+        } else {
+            lab.app.model.open(PeerId(4));
+        }
+        lab.app.model.commands.clear();
+        lab.draw(vec![]);
+        assert_eq!(lab.app.model.primary, Some(PeerId(4)));
+        lab.draw(chord(Key::Num7, CTRL));
+        if lab.app.pending != Some(AfterSave::Switch(3)) {
+            wrong.push(click);
+        }
+        wait_for_slot(&mut lab);
+        lab.app.model.draft_changed = false;
+        lab.app.local.take().unwrap().finish();
+    }
+    assert!(
+        wrong.is_empty(),
+        "Ctrl+7 did nothing, opened with a click: {wrong:?}"
+    );
+}

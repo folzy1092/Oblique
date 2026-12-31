@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime};
 
 use crate::dialog_mute::{DialogMute, MuteSetting};
 use crate::mute::{self, Stamp};
+use crate::sounds::Whose;
 use crate::wire::Wire;
 use crate::{Event, Failure, GroupInfo, GroupKind, PeerId};
 
@@ -98,16 +99,19 @@ impl Loaded {
         wire: &Wire,
         clock: &mute::Loaded,
     ) -> Result<Event, Failure> {
-        let ask = async |peer| {
+        let ask = async |peer, whose| {
             let request = f::account::GetNotifySettings { peer };
-            wire.invoke(&request).await.map(|reply| project(&reply))
+            wire.invoke(&request).await.map(|reply| {
+                wire.sounds.learn(whose, &reply);
+                project(&reply)
+            })
         };
         // Together they hold up the next command for one round trip, not three.
         let answers = async {
             tokio::try_join!(
-                ask(e::InputNotifyPeer::InputNotifyUsers),
-                ask(e::InputNotifyPeer::InputNotifyChats),
-                ask(e::InputNotifyPeer::InputNotifyBroadcasts),
+                ask(e::InputNotifyPeer::InputNotifyUsers, Whose::People),
+                ask(e::InputNotifyPeer::InputNotifyChats, Whose::Groups),
+                ask(e::InputNotifyPeer::InputNotifyBroadcasts, Whose::Channels),
             )
         };
         let (users, groups, channels) = tokio::time::timeout(PATIENCE, answers)

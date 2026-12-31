@@ -20,6 +20,9 @@
   `~/Library/Application Support/io.github.folzy1092.Oblique`. У сборки
   нет нотариального заверения Apple, поэтому Gatekeeper может её отклонить.
 
+В Windows закрытое окно разблокированного Oblique остаётся в трее. Там, где
+программу нужно закрыть или перезапустить, выберите «Выйти» в меню значка.
+
 ## Перенос и откат
 
 1. Распакуйте [first-run.mawpreset](../qa/first-run.mawpreset) из папки
@@ -57,7 +60,7 @@
    Нажмите «Назад».
    В «Настройках» ожидается **MD3E**. Убедитесь, что файл пресета не изменился.
 
-Для возврата закройте Oblique и откройте прежнее приложение.
+Для возврата завершите Oblique и откройте прежнее приложение.
 Не удаляйте профили. Сообщите только версию ОС, модель процессора, формат
 пакета, SHA сборки и первый шаг, где результат разошёлся с ожидаемым.
 Не прикладывайте значения ключей, фразы, коды, снимки экрана с данными
@@ -74,6 +77,8 @@ the portable ZIP and run `Oblique\oblique.exe`. Both use the same OS user's
 profile. On Apple Silicon, including M5, copy `Oblique.app` from the DMG or
 extracted ZIP to the test user's Applications folder and launch from Finder.
 Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
+On Windows an unlocked Oblique stays in the tray when its window is closed. To
+close or reopen it in the steps below, choose **Выйти** in the menu of the icon.
 
 1. Extract [qa/first-run.mawpreset](../qa/first-run.mawpreset) from the matching
    source archive to a local folder. Never select personal files or `tdata`.
@@ -105,7 +110,7 @@ Gatekeeper may reject this ad-hoc build. The platform paths are listed above.
    Verify **MD3E** in **Настройки**. The preset must
    remain unchanged.
 
-Keep both profiles intact. Close Oblique before returning to the original
+Keep both profiles intact. Quit Oblique before returning to the original
 client. Report only the OS version, chip, package format, build commit and
 the first unexpected result. This check cannot establish Telegram login,
 legacy session transfer or chat rendering.

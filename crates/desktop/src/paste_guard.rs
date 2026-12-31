@@ -11,6 +11,19 @@ use oblique_telegram::{Auth, MessageId, PeerId, Scope};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
 
+/// Told after unlocking. It names neither the text nor its chat.
+pub(crate) const LOST: &str = "Oblique заблокировался, и набранный текст с возможным паролем или ключом не сохранился. Такой текст хранится только в памяти.";
+
+/// The same loss on the way to the import.
+pub(crate) const CLOSED: &str = "Соединение закрыто, и набранный текст с возможным паролем или ключом не сохранился. Такой текст хранится только в памяти.";
+
+/// Everything else in the composers has been saved by now.
+pub(crate) fn lock(m: &mut Model) {
+    if m.guard.has_transient() {
+        m.say(LOST);
+    }
+}
+
 pub fn default_enabled() -> bool {
     true
 }
@@ -60,6 +73,24 @@ impl Prompt {
     }
 
     pub fn current(&self, m: &Model) -> bool {
+        self.unchanged(m) && !m.send_requested.contains_key(&self.peer)
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Nothing has changed except that its chat is no longer open.
+    pub(crate) fn left(&self, m: &Model) -> bool {
+        self.scope == m.scope
+            && m.auth == Auth::Authorized
+            && m.primary != Some(self.peer)
+            && m.secondary != Some(self.peer)
+            && self.text.as_str() == m.composer(self.peer)
+    }
+
+    /// The same text with the same choices, still open in this account.
+    pub(crate) fn unchanged(&self, m: &Model) -> bool {
         self.scope == m.scope
             && self.selected == m.send_options(self.peer)
             && self.reply == m.replies.get(&self.peer).copied()
@@ -70,7 +101,6 @@ impl Prompt {
             && m.dialog(self.peer).is_some()
             && !m.group_unavailable(self.peer)
             && (m.primary == Some(self.peer) || m.secondary == Some(self.peer))
-            && !m.send_requested.contains_key(&self.peer)
     }
 }
 
@@ -160,6 +190,16 @@ impl Model {
             submitted.preedit = Zeroizing::new(text);
             return;
         }
+        let typed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
+        let text = match self.next_sends.next_line(peer, &text).filter(|_| typed) {
+            Some(text) => {
+                if let Some(t) = self.timelines.get_mut(&peer) {
+                    t.restore_cursor = Some(text.chars().count());
+                }
+                text
+            }
+            None => text,
+        };
         // TextEdit can report a deletion or an empty IME event in the blank
         // field after Send. The hidden submission still owns its revision.
         // A nonempty replacement may intentionally repeat the submitted text.

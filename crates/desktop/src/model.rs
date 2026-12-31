@@ -25,16 +25,21 @@ mod history_reset;
 pub(crate) mod invite;
 pub(crate) mod new_channel;
 pub(crate) mod new_group;
+mod next_send;
+mod notices;
+pub(crate) use notices::Seen;
 mod paired_drafts;
 pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
+pub(crate) use reconnect::Reconnect as KeptChoices;
 mod retention;
 #[cfg(test)]
 mod scaling;
 #[cfg(test)]
 mod type_ahead;
 mod unread_recovery;
+mod whole_list;
 
 // Keep the existing Unicode scalar limits without allocating an intermediate
 // String or copying the rest of a long message.
@@ -123,8 +128,9 @@ pub struct Timeline {
     pub(crate) shared_revision: u64,
     pub heights: crate::heights::Heights,
     pub anchor: Option<(MessageId, f32)>,
-    /// The anchor for which the rows above the view have been measured.
-    pub(crate) settled: Option<(MessageId, f32)>,
+    /// The place for which the rows above the view have been measured, and
+    /// what besides their messages has decided about their size.
+    pub(crate) settled: Option<((MessageId, f32), crate::chats::Look)>,
     pub at_bottom: bool,
     pub restore: bool,
     // Keep the user's saved target distinct from resize and search anchors
@@ -252,6 +258,7 @@ impl Timeline {
                 // A fresh projection supersedes the whole row. Its optional
                 // aggregates can arrive separately or be omitted altogether.
                 self.reactions.remove(&m.id);
+                self.settled = None;
                 self.text_bytes -= content::row_bytes(&self.rows[index]);
                 let old = std::mem::replace(&mut self.rows[index], m);
                 let row = &mut self.rows[index].byline;
@@ -388,6 +395,9 @@ pub struct Model {
     pub(crate) links: crate::chats::links::Links,
     /// Private chats whose messages may only be read, by `Event::Sharing`.
     pub(crate) closed_sharing: HashSet<PeerId>,
+    /// Which notifications may sound, by `Event::Sounds`.
+    sounds: HashMap<oblique_telegram::Whose, bool>,
+    reader: whole_list::Reader,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
     pub dialogs: Vec<Dialog>,
@@ -395,6 +405,8 @@ pub struct Model {
     pub contacts: contacts::Contacts,
     /// The chats drawn in this frame.
     pub drawn: [Option<PeerId>; 2],
+    /// Nobody has touched the window for a while, so nothing is read there.
+    pub away: bool,
     pub profile: profile::Profiles,
     pub new_group: new_group::NewGroup,
     pub new_channel: new_channel::NewChannel,
@@ -430,6 +442,11 @@ pub struct Model {
     pub commands: Vec<Command>,
     send_options: HashMap<PeerId, SendOptions>,
     reconnect: reconnect::Reconnect,
+    pub(crate) next_sends: next_send::NextSends,
+    /// The pointer has just opened this chat, and its composer comes next.
+    pub(crate) take_focus: Option<PeerId>,
+    /// It has got the focus from there, and nobody has written in it yet.
+    pub(crate) lent_focus: Option<PeerId>,
     pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
@@ -472,12 +489,15 @@ impl Model {
             loads: Default::default(),
             links: Default::default(),
             closed_sharing: HashSet::new(),
+            sounds: HashMap::new(),
+            reader: Default::default(),
             typing: Default::default(),
             incoming_call: None,
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
             drawn: [None; 2],
+            away: false,
             profile: Default::default(),
             new_group: Default::default(),
             new_channel: Default::default(),
@@ -511,6 +531,9 @@ impl Model {
             commands: vec![],
             send_options: HashMap::new(),
             reconnect: Default::default(),
+            next_sends: Default::default(),
+            take_focus: None,
+            lent_focus: None,
             pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
@@ -972,6 +995,9 @@ impl Model {
             invite::PARTIAL,
             invite::ADDED,
             invite::UNREAD,
+            crate::actions::LOST,
+            crate::actions::UNKNOWN,
+            crate::paste_guard::LOST,
         ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
@@ -1088,13 +1114,15 @@ impl Model {
             || !self.drafts_ready
             || self.change.is_some()
             || self.guard.pending.is_some()
-            || self.send_requested.contains_key(&peer)
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.composer(peer).trim().is_empty()
         {
             return;
         }
-        if !self.pair_allows_send(peer) || !self.check_restored_send(peer) {
+        if self.send_later(peer, force_silent)
+            || !self.pair_allows_send(peer)
+            || !self.check_restored_send(peer)
+        {
             return;
         }
         if self.needs_warning(peer) {
@@ -1129,6 +1157,7 @@ impl Model {
             ..selected
         };
         let text = self.composer(peer).to_owned();
+        self.next_sends.forget(peer);
         self.next_request += 1;
         let request = self.next_request;
         let reply_to = self.replies.get(&peer).copied();
@@ -1353,6 +1382,7 @@ impl Model {
                 }
             }
             self.send_requested.remove(&peer);
+            self.next_sends.staged(peer, request);
             if options.schedule_date.is_none() {
                 self.sending(peer);
             }
@@ -1383,7 +1413,14 @@ impl Model {
     }
 
     fn late_page_failure(&mut self, error: oblique_telegram::Failure) {
-        if !self.has_action_warning() {
+        use oblique_telegram::Failure;
+        if self.has_action_warning() {
+            return;
+        }
+        // A page which cannot be read says nothing about the connection.
+        if matches!(error, Failure::Protocol | Failure::Vault(_)) {
+            self.fail_action(crate::errors::network(error));
+        } else {
             self.worker_failure(error);
         }
     }
@@ -1399,6 +1436,9 @@ impl Model {
                     | Failure::Server
                     | Failure::Timeout
                     | Failure::Stopped
+                    // The worker tries again after these two as well.
+                    | Failure::Protocol
+                    | Failure::Vault(oblique_telegram::VaultError::Unavailable)
             )
         {
             // A retry can fail after a local write error or an uncertain
@@ -1411,6 +1451,12 @@ impl Model {
         } else {
             self.fail_action(crate::errors::network(error));
         }
+    }
+
+    /// What a worker tells only when it changes. Another worker begins anew.
+    pub(crate) fn forget_facts(&mut self) {
+        self.closed_sharing.clear();
+        self.sounds.clear();
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1429,7 +1475,7 @@ impl Model {
             Event::Auth(auth) => {
                 if auth == Auth::Login {
                     // The worker forgets them too. They outlive a connection.
-                    self.closed_sharing.clear();
+                    self.forget_facts();
                 }
                 if auth != Auth::Authorized {
                     self.sync_delayed = false;
@@ -1457,11 +1503,15 @@ impl Model {
                     self.suspend_choices(auth);
                     self.suspend_view();
                 } else if self.auth != Auth::Authorized {
-                    if self.connection_failure.is_some()
-                        && (self.notice.is_none() || self.showing_connection_failure())
-                    {
-                        self.notice = None;
-                        self.error = false;
+                    if let Some(failure) = self.connection_failure {
+                        let failure = crate::errors::network(failure);
+                        let shown = self.notice.as_deref().unwrap_or_default();
+                        if shown.is_empty() || shown.contains(&failure) {
+                            // The news beside it is still true.
+                            self.drop_advice(&failure);
+                            let rest = self.notice.as_deref().unwrap_or_default();
+                            self.error = Self::doubtful(rest);
+                        }
                     }
                     self.connection_failure = None;
                     self.restore_choices();
@@ -1475,6 +1525,7 @@ impl Model {
                     }
                 } else {
                     self.pages = Default::default();
+                    self.reader = Default::default();
                     self.folders.clear(self.scope);
                     if auth != Auth::Offline {
                         // Perhaps another person signs in.
@@ -1567,7 +1618,8 @@ impl Model {
                 if *page == DialogPage::Loading {
                     *page = DialogPage::Retry;
                 }
-                let unasked = self.folders.plan.page_failed(archived, error);
+                let unasked = self.folders.plan.page_failed(archived, error)
+                    | self.reader.failed(archived, error);
                 if self.auth == Auth::Offline {
                     self.late_page_failure(error);
                 } else if !unasked {
@@ -1634,8 +1686,7 @@ impl Model {
             }
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
-            _ if self.auth != Auth::Authorized => (),
-            Event::Presence(changes) => return self.profile.told(changes),
+            // These are said once, so they must not be lost in any state.
             Event::Sharing(chats) => {
                 for (peer, closed) in chats {
                     if closed {
@@ -1645,6 +1696,18 @@ impl Model {
                     }
                 }
             }
+            Event::Sounds(news) => {
+                for (whose, sound) in news {
+                    match sound {
+                        Some(sound) => self.sounds.insert(whose, sound),
+                        None => self.sounds.remove(&whose),
+                    };
+                }
+            }
+            // Only for the notifications.
+            Event::Elsewhere(_) => (),
+            _ if self.auth != Auth::Authorized => (),
+            Event::Presence(changes) => return self.profile.told(changes),
             Event::Profile {
                 request,
                 peer,
@@ -1734,6 +1797,8 @@ impl Model {
                 }
                 self.append_dialogs(archived, dialogs, more);
                 self.folder_page_read(archived);
+                self.reader
+                    .read(archived, self.pages[usize::from(archived)]);
             }
             Event::Owner(peer) => {
                 self.notify_defaults.owner = Some(peer);
@@ -1766,16 +1831,17 @@ impl Model {
                 }
                 self.notify_retry = Default::default();
             }
-            // The marks stay as they are. Try again, but not for ever.
+            // The marks stay as they are. Without these settings no chat which
+            // follows them can call, so ask again, but ever less often.
             Event::NotifyDefaultsFailed(error) => {
+                let refused = self.notify_retry.1;
+                let pause = (60_u64 << refused.min(6)).min(3600);
                 let wait = match error {
-                    Failure::FloodWait(seconds) => u64::from(seconds) + 1,
-                    _ => 60,
+                    Failure::FloodWait(seconds) => pause.max(u64::from(seconds) + 1),
+                    _ => pause,
                 };
-                let refused = self.notify_retry.1 + 1;
-                let again = (refused < 3)
-                    .then(|| Instant::now().checked_add(Duration::from_secs(wait.max(60))));
-                self.notify_retry = (again.flatten(), refused.min(3));
+                let again = Instant::now().checked_add(Duration::from_secs(wait));
+                self.notify_retry = (again, refused.saturating_add(1));
             }
             Event::Groups(changes) => {
                 let single = changes.len() == 1;
@@ -2961,7 +3027,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_reading_of_the_settings_is_repeated_later_and_only_twice() {
+    fn a_refused_reading_of_the_settings_is_repeated_ever_less_often() {
         let mut m = Model::new(scope());
         m.ingest(scope(), Event::Auth(Auth::Authorized));
         m.ingest(scope(), page(false, 1..=4, false));
@@ -2974,7 +3040,9 @@ mod tests {
         let minute = Duration::from_secs(60);
         for (refusal, wait) in [
             (Failure::Server, minute),
+            (Failure::Server, minute * 2),
             (Failure::FloodWait(900), minute * 15),
+            (Failure::Server, minute * 8),
         ] {
             let before = Instant::now();
             m.ingest(scope(), Event::NotifyDefaultsFailed(refusal));
@@ -2985,9 +3053,11 @@ mod tests {
             assert_eq!(asked(&mut m), 1);
             assert_eq!(asked(&mut m), 0);
         }
-        m.ingest(scope(), Event::NotifyDefaultsFailed(Failure::Server));
-        assert!(m.notify_retry.0.is_none());
-        assert_eq!(asked(&mut m), 0);
+        for _ in 0..300 {
+            m.ingest(scope(), Event::NotifyDefaultsFailed(Failure::Server));
+        }
+        let at = m.notify_retry.0.unwrap();
+        assert!(at <= Instant::now() + minute * 60);
         assert!(m.notice.is_none() && !m.error, "nobody asked for it");
         // The next connection starts again, without the wait of this one.
         m.notify_retry = (Some(Instant::now() + minute), 2);

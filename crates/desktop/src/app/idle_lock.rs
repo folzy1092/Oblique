@@ -25,6 +25,8 @@ pub(super) struct IdleLock {
     /// The steady clock may stand still while the computer sleeps.
     wall: SystemTime,
     pointer: Option<Pos2>,
+    /// The last sign of a person at this window, or its last focus.
+    input: (Instant, SystemTime),
     /// The frame whose input was the last to be looked at.
     frame: Option<f64>,
     /// What each of the clocks has counted beyond the running time.
@@ -37,6 +39,7 @@ impl Default for IdleLock {
         Self {
             steady: Instant::now(),
             wall: SystemTime::now(),
+            input: (Instant::now(), SystemTime::now()),
             pointer: None,
             frame: None,
             #[cfg(test)]
@@ -49,15 +52,20 @@ impl IdleLock {
     fn touch(&mut self) {
         *self = Self {
             pointer: self.pointer,
+            input: self.input,
             frame: self.frame,
             ..Default::default()
         };
     }
 
     fn time(&self) -> Duration {
-        let steady = self.steady.elapsed();
+        self.beyond((self.steady, self.wall))
+    }
+
+    fn beyond(&self, (steady, wall): (Instant, SystemTime)) -> Duration {
+        let steady = steady.elapsed();
         // A clock which was set back says nothing.
-        let wall = self.wall.elapsed().unwrap_or_default();
+        let wall = wall.elapsed().unwrap_or_default();
         #[cfg(test)]
         let (steady, wall) = (steady + self.passed[0], wall + self.passed[1]);
         steady.max(wall)
@@ -93,7 +101,24 @@ impl IdleLock {
                 _ => false,
             };
         }
+        let focused = |event: &Event| matches!(event, Event::WindowFocused(true));
+        if used || input.events.iter().any(focused) {
+            self.input = (Instant::now(), SystemTime::now());
+        }
         used
+    }
+
+    /// Whether somebody has just been at this window. The reference takes the
+    /// same half a minute (`offlineIdleTimeout`).
+    pub(super) fn attended(&self) -> bool {
+        self.beyond(self.input) < Duration::from_secs(30)
+    }
+
+    /// Nobody has been here for a while.
+    #[cfg(all(test, feature = "lab"))]
+    pub(super) fn leave(&mut self) {
+        let minute = Duration::from_secs(60);
+        self.input = (Instant::now() - minute, SystemTime::now() - minute);
     }
 }
 

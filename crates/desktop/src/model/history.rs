@@ -12,9 +12,17 @@ impl Timeline {
         self.restore = anchor.is_some();
         self.restoring_saved = self.restore;
         self.visible_while_restoring = None;
+        self.at_bottom = false;
         if self.loading && self.seeking_anchor() {
             self.history_followups = 7;
         }
+    }
+
+    /// The next frame begins at this message, also if the view follows the end.
+    pub(crate) fn begin_at(&mut self, id: MessageId) {
+        self.anchor = Some((id, 0.));
+        self.restore = true;
+        self.at_bottom = false;
     }
 
     pub(crate) fn seeking_anchor(&self) -> bool {
