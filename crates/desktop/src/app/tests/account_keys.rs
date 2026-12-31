@@ -617,16 +617,24 @@ fn account_switch_revokes_the_pending_automatic_pin_read() {
     lab.app.model.open(PeerId(4));
     lab.app.model.commands.clear();
     lab.draw(vec![]);
-    let ticket = lab
-        .app
-        .model
-        .commands
-        .iter()
-        .find_map(|command| match command {
-            oblique_telegram::Command::ReadPins { ticket, .. } => Some(ticket.clone()),
-            _ => None,
-        })
-        .expect("automatic read is queued for the visible chat");
+    use crate::chats::pinned_bar::{self, Demand, Pane};
+    let streamer = lab.app.settings.theme.streamer;
+    let key = pinned_bar::current_key(&lab.app.model, streamer, Pane::Primary, true)
+        .expect("actual current pane");
+    pinned_bar::close_all(&mut lab.app.model);
+    lab.app.model.commands.clear();
+    let demands = lab.app.model.pinned_bars.auto_open(key, true);
+    let [Demand::Read { ticket, .. }] = demands.as_slice() else {
+        panic!("no actual automatic demand");
+    };
+    let ticket = ticket.clone();
+    for demand in demands {
+        pinned_bar::dispatch(&lab.ctx, &mut lab.app.model, streamer, demand, true);
+    }
+    assert!(matches!(
+        lab.app.model.commands.as_slice(),
+        [oblique_telegram::Command::ReadPins { .. }]
+    ));
     assert_eq!(ticket.strong_count(), 1);
     lab.draw(chord(Key::Num7, CTRL));
     assert_eq!(lab.app.pending, Some(AfterSave::Switch(3)));
