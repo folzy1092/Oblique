@@ -198,14 +198,14 @@ fn a_chat_beyond_the_limit_is_still_closed() {
         new(m, 1)
     };
     let many: Vec<_> = (1..=40_001).map(|id| line(id, true)).collect();
-    let Some(Event::Sharing(news)) = known.changes(many.iter()) else {
+    let Some(Event::Sharing(news)) = known.changes(many.iter(), false) else {
         panic!("nothing was told")
     };
     assert_eq!(news.len(), 40_001);
     assert!(news.iter().all(|(_, closed)| *closed));
     // It is not remembered, so nothing opens it by mistake.
-    assert!(known.changes([line(40_001, false)].iter()).is_none());
-    assert!(known.changes([line(40_000, false)].iter()).is_some());
+    assert!(known.changes([line(40_001, false)].iter(), false).is_none());
+    assert!(known.changes([line(40_000, false)].iter(), false).is_some());
 }
 
 #[test]
@@ -330,7 +330,7 @@ async fn a_chat_which_has_been_opened_meanwhile_is_told_by_the_next_worker() {
     known.earlier.lock().unwrap().insert(PEER);
     known.clear();
     let line = new(toggle(46, false), 11);
-    assert!(known.changes([line].iter()).is_none());
+    assert!(known.changes([line].iter(), false).is_none());
 }
 
 /// The messages of the chat say nothing, so the record is read when the chat is
@@ -382,4 +382,29 @@ async fn an_opened_chat_is_looked_up_once() {
         c.process(input).await.unwrap();
         assert!(c.unread_record().is_none());
     }
+}
+
+#[test]
+fn global_search_rights_require_current_typed_authority() {
+    let known = Loaded::default();
+    let facts = crate::sharing::Facts::default();
+    let mut open = closed();
+    open.noforwards_my_enabled = false;
+    open.noforwards_peer_enabled = false;
+    facts.full(&open);
+    known.answer(&facts);
+    assert!(known.search_allowed(PEER));
+    known.missed();
+    facts.rows(&[toggle(2, false).into()]);
+    known.answer(&facts);
+    assert!(!known.search_allowed(PEER));
+    let recovered = new(toggle(3, false), 12);
+    known.changes([&recovered].into_iter(), false);
+    assert!(!known.search_allowed(PEER));
+    let live = new(toggle(4, false), 13);
+    known.changes([&live].into_iter(), true);
+    assert!(known.search_allowed(PEER));
+    let revoke = new(toggle(5, true), 14);
+    known.changes([&revoke].into_iter(), true);
+    assert!(!known.search_allowed(PEER));
 }

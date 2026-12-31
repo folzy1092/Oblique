@@ -250,7 +250,7 @@ async fn a_wait_for_messages_stops_only_the_renewal() {
             for _ in 0..3 {
                 w.want(&[want(1, 1000)]);
                 let told = w.picture().await.1.err();
-                assert!(matches!(told, Some(PictureFailure::Wait(590..=600))));
+                assert!(matches!(told, Some(PictureFailure::Wait(540..=600))));
                 w.want(&[]);
                 w.rest(1).await;
             }

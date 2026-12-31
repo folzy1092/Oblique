@@ -439,6 +439,7 @@ pub struct Model {
     pub new_group: new_group::NewGroup,
     pub new_channel: new_channel::NewChannel,
     pub invite: invite::Invite,
+    pub(crate) global_search: crate::chats::global_search::Search,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -532,6 +533,7 @@ impl Model {
             new_group: Default::default(),
             new_channel: Default::default(),
             invite: Default::default(),
+            global_search: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -1522,6 +1524,7 @@ impl Model {
                     self.forget_account_facts();
                 }
                 if auth != Auth::Authorized {
+                    let _ = self.global_search.close();
                     self.sync_delayed = false;
                     self.muting.clear();
                     self.marking.clear();
@@ -1738,6 +1741,13 @@ impl Model {
                 for (peer, closed) in chats {
                     if closed {
                         self.closed_sharing.insert(peer);
+                        if let Some(cancel) = self.global_search.revoke_peer(scope, peer) {
+                            crate::chats::global_search::dispatch(
+                                self,
+                                crate::streamer::Streamer::default(),
+                                cancel,
+                            );
+                        }
                     } else {
                         self.closed_sharing.remove(&peer);
                     }
@@ -1961,8 +1971,10 @@ impl Model {
                 if self.folders.custom(self.scope) || refilter {
                     self.refilter_after_event();
                 }
+                crate::chats::global_search::revalidate_model(self);
             }
             Event::HistoryReset { peer } => {
+                crate::chats::global_search::cancel(self);
                 if let Some(peer) = peer {
                     self.want_chat(peer, None);
                 }
@@ -2016,6 +2028,28 @@ impl Model {
                 request,
                 error,
             } => self.find_failed(peer, request, error),
+            Event::GlobalSearch {
+                scope,
+                search,
+                request,
+                status,
+                hits,
+            } => {
+                crate::chats::global_search::worker_snapshot(
+                    self, scope, search, request, status, &hits,
+                );
+            }
+            Event::GlobalSearchFailed {
+                scope,
+                search,
+                request,
+                error,
+                retryable,
+            } => {
+                crate::chats::global_search::worker_failed(
+                    self, scope, search, request, error, retryable,
+                );
+            }
             Event::Answered {
                 request,
                 peer,
@@ -2099,6 +2133,7 @@ impl Model {
                     self.dialogs[i].pinned = false;
                     self.reorder();
                 }
+                crate::chats::global_search::revalidate_model(self);
             }
             Event::Forwarded { request, result } => {
                 crate::chats::forward::finished(self, request, result)
@@ -2156,6 +2191,13 @@ impl Model {
                 }
             }
             Event::Deleted { peer, ids } => {
+                if let Some(cancel) = self.global_search.deleted(scope, peer, &ids) {
+                    crate::chats::global_search::dispatch(
+                        self,
+                        crate::streamer::Streamer::default(),
+                        cancel,
+                    );
+                }
                 self.folders.plan.deleted(peer, &ids);
                 self.pairs.revoke(peer, Some(&ids));
                 let active: Vec<_> = self

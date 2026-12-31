@@ -21,6 +21,7 @@ mod entities;
 mod faces;
 pub mod folder_projection;
 mod forward;
+mod global_search;
 mod group_create;
 mod group_invite;
 mod groups;
@@ -345,6 +346,29 @@ pub enum Command {
         before: Option<MessageId>,
         query: String,
     },
+    /// Explicit global search. The view owns one strong lease; dropping it
+    /// revokes this entire search. Search and request IDs increase per scope.
+    StartGlobalSearch {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        query: String,
+        include_archive: bool,
+        ticket: std::sync::Weak<()>,
+    },
+    ContinueGlobalSearch {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        retry: bool,
+        ticket: std::sync::Weak<()>,
+    },
+    CancelGlobalSearch {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        ticket: std::sync::Weak<()>,
+    },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
     SearchContext {
         peer: PeerId,
@@ -483,6 +507,19 @@ pub enum ChatRemoval {
     Leave,
     /// Delete a private chat for this account only. The other person keeps it.
     Delete,
+}
+
+/// Presentation state of one explicit global-message search lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalSearchStatus {
+    Idle,
+    Loading,
+    More,
+    Complete,
+    Partial,
+    Failed,
+    Retryable,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,6 +722,23 @@ pub enum Event {
         peer: PeerId,
         request: u64,
         error: Failure,
+    },
+    /// IDs only. The view must separately revalidate a hit before showing
+    /// its content or navigating. Revocation updates use the same search and
+    /// latest request ID; they are not new requests.
+    GlobalSearch {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        status: GlobalSearchStatus,
+        hits: Vec<(PeerId, MessageId)>,
+    },
+    GlobalSearchFailed {
+        scope: Scope,
+        search: u64,
+        request: u64,
+        error: Failure,
+        retryable: bool,
     },
     /// The answer to one `Command::Answered`, with every message it asked for.
     /// None for one which is deleted or cannot be reached.
@@ -1197,6 +1251,9 @@ impl Telegram {
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::StartGlobalSearch { scope: sent, .. }
+                | Command::ContinueGlobalSearch { scope: sent, .. }
+                | Command::CancelGlobalSearch { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -1346,6 +1403,7 @@ pub enum FailureScope {
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
+    GlobalSearch(Scope, u64, u64),
     Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -1388,6 +1446,13 @@ impl FailureScope {
                 peer,
                 request,
                 error,
+            },
+            Self::GlobalSearch(scope, search, request) => Event::GlobalSearchFailed {
+                scope,
+                search,
+                request,
+                error,
+                retryable: false,
             },
             Self::Answered(peer, request) => Event::Answered {
                 request,
@@ -1470,6 +1535,7 @@ impl Event {
             | Self::HistoryFailed { error, .. }
             | Self::EditFailed { error, .. }
             | Self::SearchFailed { error, .. }
+            | Self::GlobalSearchFailed { error, .. }
             | Self::DialogsFailed { error, .. }
             | Self::ContactsFailed { error, .. }
             | Self::PeerDialogFailed { error, .. }
@@ -1566,6 +1632,24 @@ impl Command {
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
+            Self::StartGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            }
+            | Self::ContinueGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            }
+            | Self::CancelGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            } => FailureScope::GlobalSearch(scope, search, request),
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
@@ -1608,6 +1692,36 @@ impl Command {
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
+            }
+            Self::StartGlobalSearch {
+                scope,
+                search,
+                request,
+                query,
+                ..
+            } => {
+                global_search::Scope::new(scope.account.0, scope.generation).is_some()
+                    && *search > 0
+                    && *request > 0
+                    && query.len() <= 512
+                    && !query.trim().is_empty()
+                    && !query.chars().any(char::is_control)
+            }
+            Self::ContinueGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            }
+            | Self::CancelGlobalSearch {
+                scope,
+                search,
+                request,
+                ..
+            } => {
+                global_search::Scope::new(scope.account.0, scope.generation).is_some()
+                    && *search > 0
+                    && *request > 0
             }
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Answered { request, peer, ids } => {
@@ -1717,6 +1831,7 @@ impl Drop for Command {
             | Self::SubmitCode(value)
             | Self::SubmitPassword(value)
             | Self::Search { query: value, .. }
+            | Self::StartGlobalSearch { query: value, .. }
             | Self::CheckEdit {
                 expected: value, ..
             }

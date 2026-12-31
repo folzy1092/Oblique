@@ -1012,6 +1012,7 @@ mod encrypted;
 mod every_message;
 mod folders;
 mod forward;
+mod global_search;
 mod group_create;
 mod group_invite;
 mod history_cursor;
