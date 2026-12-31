@@ -230,7 +230,8 @@ fn choices(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) {
         .auto_shrink([false, true])
         .show_rows(ui, ROW, count, |ui, range| {
             for row in range.filter_map(|index| m.contacts.row(index)) {
-                let name = row.name().unwrap_or(UNNAMED);
+                let hide = p.streamer.elsewhere(row.peer, None);
+                let name = hide.name(row.name().unwrap_or(UNNAMED));
                 let chosen = m.new_group.is_chosen(row.peer);
                 let id = egui::Id::unique(("new-group-person", scope, row.peer));
                 let (r, response) = line(ui, id, row.peer, name, Sense::click(), p, 34.);
@@ -265,7 +266,8 @@ fn tick(ui: &Ui, row: Rect, chosen: bool, p: Palette) {
     }
 }
 
-/// One person, like a row of the contact list, with room for a mark.
+/// One person, like a row of the contact list, with room for a mark. The name
+/// comes already hidden in the streamer mode.
 fn line(
     ui: &mut Ui,
     id: egui::Id,
@@ -286,7 +288,14 @@ fn line(
     }
     let radius = 19.;
     let center = pos2(r.left() + radius + 7., r.center().y);
-    crate::chats::avatar(ui, center, radius, peer, name, p);
+    let hide = p.streamer.elsewhere(peer, None);
+    if hide.avatar {
+        crate::streamer::avatar(ui, center, radius, p);
+    } else {
+        // The letter would tell the first one of a hidden name.
+        let title = if hide.name { "" } else { name };
+        crate::chats::avatar(ui, center, radius, peer, title, p);
+    }
     let x = center.x + radius + 11.;
     ui.painter_at(Rect::from_min_max(
         pos2(x, r.top()),
@@ -373,7 +382,8 @@ fn members(ui: &mut Ui, m: &Model, p: Palette, top: f32) {
         .auto_shrink([false, true])
         .show_rows(ui, ROW, people.len(), |ui, range| {
             for person in &people[range] {
-                let name = shown(person);
+                let hide = p.streamer.elsewhere(person.peer, None);
+                let name = hide.name(shown(person));
                 let id = egui::Id::unique(("new-group-chosen", scope, person.peer));
                 let sense = Sense::focusable_noninteractive();
                 let room = if person.unreachable { 34. } else { 0. };
@@ -443,9 +453,12 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
     }
     let fresh = top.is_none();
     let settled = settled(ctx, "new-group-report", id);
-    let title = m.dialog(report.group).map(|dialog| &*dialog.title);
-    let created = match title {
-        Some(title) => format!("Группа «{}» создана", crate::model::short_line(title, 60)),
+    let created = match m.dialog(report.group) {
+        Some(dialog) => {
+            let hide = p.streamer.elsewhere(report.group, dialog.group.as_deref());
+            let title = crate::model::short_line(&dialog.title, 60);
+            format!("Группа «{}» создана", hide.name(&title))
+        }
         None => "Группа создана".into(),
     };
     let frame = egui::Frame::new()
@@ -465,7 +478,8 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
             .show(ui, |ui| {
                 for (name, person) in &report.people {
                     let name = if name.is_empty() { UNNAMED } else { name };
-                    ui.strong(name);
+                    let hide = p.streamer.elsewhere(person.peer, None);
+                    ui.strong(hide.name(name));
                     if person.premium {
                         ui.weak("Можно добавить с подпиской Telegram Premium.");
                     }

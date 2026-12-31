@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod list;
 mod portable;
-use crate::{chats::shot::Changes, profile::Settings, theme::Theme, wizard};
+use crate::{chats::shot::Changes, profile::Settings, streamer, theme::Theme, wizard};
 use oblique_migration::{Preferences, Profile};
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,25 @@ pub struct Checkpoint {
     // older than the options themselves.
     #[serde(default, skip_serializing_if = "Changes::is_empty")]
     restore_shot: Changes,
+    // The same for streamer mode. Undoing an unrelated import must never
+    // reveal chats that were hidden by hand after it.
+    #[serde(default, skip_serializing_if = "streamer::Changes::is_empty")]
+    restore_streamer: streamer::Changes,
+}
+
+/// The choices whose undo depends on what the import changed.
+type Kept = (Option<bool>, crate::chats::shot::Prefs, streamer::Streamer);
+
+fn kept(theme: &Theme) -> Kept {
+    (theme.night, theme.shot, theme.streamer)
+}
+
+impl Checkpoint {
+    fn record(&mut self, before: Kept, after: Kept) {
+        self.keep_night = before.0 == after.0;
+        self.restore_shot = before.1.changes(after.1);
+        self.restore_streamer = before.2.changes(after.2);
+    }
 }
 
 impl Settings {
@@ -46,6 +65,7 @@ impl Settings {
             paste_guard: self.paste_guard,
             keep_night: false,
             restore_shot: Changes::default(),
+            restore_streamer: Default::default(),
         }
     }
 
@@ -63,21 +83,19 @@ impl Settings {
             let id = profile.selection_digest()?;
             let mut prior = Settings::default();
             prior.restore_import(Some(&profile));
-            let Theme { night, shot, .. } = prior.theme;
-            if let Some((after, display, sparse, selected, taken)) = next {
+            let current = kept(&prior.theme);
+            if let Some((after, display, sparse, selected)) = next {
                 let mut step = prior.first_checkpoint(Some(id), after, display, sparse);
-                step.keep_night = night == selected;
-                step.restore_shot = shot.changes(taken);
+                step.record(current, selected);
                 undo.push(step);
             }
             let sparse = profile.inherits_display();
-            next = Some((id, profile.display(), sparse, night, shot));
+            next = Some((id, profile.display(), sparse, current));
         }
-        if let Some((after, display, _, selected, taken)) = next {
+        if let Some((after, display, _, selected)) = next {
             let initial = Settings::default();
             let mut step = initial.first_checkpoint(None, after, display, false);
-            step.keep_night = initial.theme.night == selected;
-            step.restore_shot = initial.theme.shot.changes(taken);
+            step.record(kept(&initial.theme), selected);
             undo.push(step);
         }
         undo.reverse();
@@ -146,8 +164,9 @@ impl Settings {
     }
 
     fn restore_checkpoint(&mut self, step: &Checkpoint) {
-        let Theme { night, shot, .. } = self.theme;
+        let (night, shot, streamer) = kept(&self.theme);
         self.theme = step.theme;
+        self.theme.streamer = streamer.with(step.restore_streamer, step.theme.streamer);
         if step.keep_night {
             self.theme.night = night;
         }
@@ -213,6 +232,7 @@ impl Settings {
                 // restored one paired until the first vault worker replays it.
                 let mut step = Settings::default().checkpoint(None, after);
                 step.restore_shot = Changes::ALL;
+                step.restore_streamer = streamer::Changes::ALL;
                 self.import_undo.push(step);
             }
         } else if let Some(after) = after {
@@ -232,14 +252,14 @@ impl Settings {
             }
             self.import_undo.push(step);
         }
-        let Theme { night, shot, .. } = self.theme;
+        let prior = kept(&self.theme);
         self.preview_change(current, sparse, unlocked);
         if !undo
             && after.is_some()
             && let Some(step) = self.import_undo.last_mut()
         {
-            step.keep_night = unlocked && night == self.theme.night;
-            step.restore_shot = shot.changes(self.theme.shot);
+            step.record(prior, kept(&self.theme));
+            step.keep_night &= unlocked;
         }
         true
     }
@@ -357,6 +377,7 @@ impl Settings {
         if has("exd_shot_theme") {
             t.shot.theme = next.shot.theme;
         }
+        t.streamer = streamer::Streamer::read(set, Some(t.streamer));
         self.quick = flag("maw_quick_bar_enabled", self.quick);
         self.paste_guard = flag("exd_paste_guard", self.paste_guard);
         let old = self.wallpaper;

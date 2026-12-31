@@ -848,3 +848,67 @@ fn every_step_fits_small_windows_and_large_scales() {
         check(&mut lab, &["Добавлены не все", NAMELESS, "Понятно"]);
     }
 }
+
+#[test]
+fn streamer_mode_hides_the_people_in_every_step_and_in_the_report() {
+    use crate::streamer::{EVERYWHERE, MODE};
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = stand(&temp, vec2(1340., 950.));
+    named(&mut lab, &[FAR, NAMELESS]);
+    lab.app.settings.theme.streamer = Default::default();
+    lab.app.settings.theme.streamer.set(MODE | EVERYWHERE, true);
+    lab.ctx.enable_accesskit();
+    let hidden = |lab: &mut Lab| {
+        lab.draw(vec![]);
+        let out = lab.draw(vec![]);
+        let update = out.platform_output.accesskit_update.unwrap();
+        let spoken = update.nodes.iter().flat_map(|(_, node)| {
+            let texts = [node.label(), node.value(), node.description()];
+            texts.map(|text| text.unwrap_or_default().to_owned())
+        });
+        let drawn = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        });
+        let all: Vec<_> = spoken.chain(drawn).collect();
+        assert!(all.iter().any(|text| text.contains("•••")));
+        // The letter of a picture would be the whole text.
+        !all.iter()
+            .any(|text| text.contains("Анна") || text.contains(NAMELESS) || text == "А")
+    };
+    assert!(hidden(&mut lab), "names of the chosen people");
+    click(&mut lab, "Назад");
+    assert!(hidden(&mut lab), "names in the list");
+    click(&mut lab, "Далее");
+    click(&mut lab, "Создать");
+    assert!(shows(&mut lab, "Добавлены не все"));
+    assert!(hidden(&mut lab), "names in the report");
+    assert!(!shows(&mut lab, TITLE));
+}
+
+#[test]
+fn a_removed_contact_leaves_the_choice_at_once() {
+    use tg::{contact_edit::Outcome, people_search::Answer};
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = stand(&temp, vec2(1340., 950.));
+    named(&mut lab, &[FAR, "Елена"]);
+    let before = chosen(&lab);
+    assert_eq!(before.len(), 2);
+    let m = &mut lab.app.model;
+    let gone = PeerId(before[0]);
+    let opener = egui::Id::unique("opener");
+    m.begin_removing(gone, opener, opener);
+    m.confirm_contact();
+    let Some(Command::Person { request, .. }) = m.commands.pop() else {
+        panic!("no removal")
+    };
+    let contact = tg::Contact {
+        peer: gone,
+        name: FAR.into(),
+    };
+    let result = Ok(Answer::Changed(Outcome::Done(contact)));
+    m.ingest(m.scope, Telegram::Person { request, result });
+    lab.draw(vec![]);
+    assert_eq!(chosen(&lab), before[1..]);
+    assert!(shows(&mut lab, "Больше нет в контактах и в выборе: 1."));
+}

@@ -2,6 +2,7 @@
 //! A single explicit, attributed forward. Never queue a retry.
 use super::{active_window, shot};
 use crate::model::{Model, dialog_search};
+use crate::streamer::Streamer;
 use eframe::egui;
 use oblique_telegram::{Dialog, Failure, Message, MessageId, PeerId, Scope};
 use std::sync::Arc;
@@ -123,7 +124,7 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<(), Failure>)
     }
 }
 
-pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
+pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, streamer: Streamer) {
     revoke(m);
     let Some(f) = m.forward.as_ref() else { return };
     if !ctx.input(active_window)
@@ -134,6 +135,14 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
         return;
     }
     let mut f = m.forward.take().unwrap();
+    let group = m.dialog(f.source.peer).and_then(|d| d.group.as_deref());
+    let source = streamer.elsewhere(f.source.peer, group);
+    // A hidden recipient cannot be checked, so it can be neither picked nor
+    // confirmed. The number of a chat would give it away as well.
+    let hidden = |peer| streamer.elsewhere(peer, None).name;
+    if f.pending.is_none() && f.recipient.as_ref().is_some_and(|r| hidden(r.peer)) {
+        f.recipient = None;
+    }
     let mut close = false;
     let mut confirm = false;
     let dialog = egui::Modal::new(egui::Id::unique((
@@ -147,18 +156,21 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
         let height = (ctx.content_rect().height() - 295.).clamp(65., 350.);
         if let Some(r) = &f.recipient {
             ui.heading("Переслать сообщение?");
+            let hide = streamer.elsewhere(r.peer, None);
             ui.add(
-                egui::Label::new(egui::RichText::new(r.title.as_str()).strong())
+                egui::Label::new(egui::RichText::new(hide.name(&r.title)).strong())
                     .truncate()
                     .selectable(false),
             );
-            ui.monospace(format!("ID {}", r.peer.0));
+            if !hide.name {
+                ui.monospace(format!("ID {}", r.peer.0));
+            }
             ui.weak("Telegram может показать имя автора и ссылку на его профиль.");
             egui::ScrollArea::vertical()
                 .max_height(height)
                 .show(ui, |ui| {
                     ui.add(
-                        egui::Label::new(f.source.text.as_str())
+                        egui::Label::new(source.text(&f.source.text))
                             .wrap()
                             .selectable(false),
                     );
@@ -197,6 +209,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
                         .iter()
                         .filter(|d| {
                             eligible(d, f.source.peer)
+                                && !hidden(d.peer)
                                 && (query.is_empty() || dialog_search::contains(&d.title, &query))
                         })
                         .take(51)
@@ -220,7 +233,11 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
                             });
                         }
                     }
-                    if empty {
+                    if m.dialogs.iter().any(|d| eligible(d, f.source.peer) && hidden(d.peer)) {
+                        ui.label(
+                            "Имена скрыты режимом стримера. Выключите его, чтобы выбрать получателя.",
+                        );
+                    } else if empty {
                         ui.weak("Подходящих чатов нет.");
                     }
                 });

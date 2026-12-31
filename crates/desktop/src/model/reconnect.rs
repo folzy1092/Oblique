@@ -171,8 +171,7 @@ impl Model {
                 }
             }
         };
-        self.error = true;
-        self.notice = Some(warning.into());
+        self.warn(warning);
         false
     }
 }

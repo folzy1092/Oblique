@@ -172,10 +172,18 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<PollView, Fai
     }
 }
 
-pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool) {
+pub(super) fn show(
+    ctx: &egui::Context,
+    m: &mut Model,
+    split: bool,
+    streamer: crate::streamer::Streamer,
+) {
     revoke(m);
     let Some(panel) = m.poll.as_ref() else { return };
-    if !ctx.input(active_window)
+    // The mode may have been turned on while the poll was open or loading.
+    let group = m.dialog(panel.peer).and_then(|d| d.group.as_deref());
+    if streamer.elsewhere(panel.peer, group).text
+        || !ctx.input(active_window)
         || (!split && m.secondary == Some(panel.peer))
         || ctx.input(|i| i.key_pressed(egui::Key::Escape))
     {

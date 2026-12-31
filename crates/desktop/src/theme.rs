@@ -124,6 +124,8 @@ pub struct Theme {
     pub rounded_selection: bool,
     #[serde(skip_serializing_if = "crate::chats::shot::Prefs::is_default")]
     pub shot: crate::chats::shot::Prefs,
+    #[serde(skip_serializing_if = "crate::streamer::Streamer::is_default")]
+    pub streamer: crate::streamer::Streamer,
 }
 impl Default for Theme {
     fn default() -> Self {
@@ -161,6 +163,7 @@ impl Default for Theme {
             navigation: Default::default(),
             rounded_selection: true,
             shot: Default::default(),
+            streamer: Default::default(),
         }
     }
 }
@@ -188,6 +191,7 @@ pub struct Palette {
     /// Author names above incoming groups, by the server's color index.
     pub names: [Color; 7],
     author_accent: Option<Color>,
+    pub streamer: crate::streamer::Streamer,
     pub expressive: bool,
     pub shape: u8,
     pub avatar_corners: u8,
@@ -665,6 +669,7 @@ impl Theme {
             outgoing: Bubble::new(outgoing, surface, text, muted),
             names: names(surface.blend(incoming), text, author_accent),
             author_accent,
+            streamer: self.streamer,
             shape: self.shape.min(8),
             avatar_corners: self.avatar_corners.min(crate::avatar::MAX_CORNERS),
             // maw_glass.cpp never turns the plain shape, whatever its corners.
