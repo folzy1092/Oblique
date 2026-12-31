@@ -216,12 +216,39 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 «Закреплённые». Выберите фильтр и введите часть названия чата или
 видимого текста последнего сообщения. Поиск ограничен загруженными
 чатами в текущей папке. Чтобы расширить выборку, нажмите «Ещё диалоги»
-в конце списка, если кнопка доступна.
+в конце списка, если кнопка доступна. Чат, до которого список ещё не дошёл,
+появится в нём сам, когда туда придёт новое сообщение или чат закрепят.
 
 Точка вместо числа означает, что чат вручную отметили непрочитанным,
 а новых сообщений нет. Такой чат попадает в фильтр «Непрочитанные».
 Если есть новые сообщения, вместо точки отображается их количество.
 В автономном стенде пример с точкой есть у диалога «Кирилл».
+
+## Папки
+
+Папки Telegram появляются вкладками над списком чатов, в том же порядке, что и
+в Telegram, а без Premium вкладка «Все чаты» всегда первая. Загружать их
+отдельно не нужно. Если папок нет, вкладок тоже нет.
+Когда папку изменили на другом устройстве, вкладки обновятся сами. Закреплённые
+в папке чаты стоят первыми, поиск и фильтр над списком действуют внутри
+открытой папки. Полоса вкладок прокручивается колесом мыши. С клавиатуры
+вкладку выбирают клавишей Tab и открывают клавишей Enter.
+
+Чаты, которые добавлены в папку по одному, Oblique читает сразу. Остальные
+берутся из загруженного списка, поэтому при открытой папке Oblique догружает его
+страницами, а архив только тогда, когда он нужен папке. После сбоя он делает
+паузу, кнопка под списком продолжает без неё. Папка собирается не больше чем
+из 10 000 чатов. Об этом и о чатах, о которых пока не хватает сведений, сказано
+под вкладками, и о таких чатах Oblique спросит снова. Если Telegram не ответил
+о части чатов, которые в папке названы, под вкладками будет сказано и это.
+
+Открытый чат остаётся в папке непрочитанных, пока его не закрыли. После отказа
+Telegram Oblique сам читает папки ещё не больше двух раз. Если они уже известны,
+рядом с вкладками затем появляется кнопка «Повторить», а если нет, она видна
+сразу.
+
+Создавать и менять папки, переходить между ними сочетаниями клавиш и видеть
+на вкладке число непрочитанных пока нельзя.
 
 ## Контакты
 
@@ -520,6 +547,21 @@ and rollback. Use `--lab` for the chat fixture and F1–F4 to change styles.
 Distribution builds reject lab flags. Standard builds run with
 `cargo run --locked -p oblique`.
 
+Telegram folders are tabs above the chat list, in the order Telegram keeps them,
+but without Premium the tab with all chats is always the first. They load by
+themselves and follow changes made on another device. Chats pinned in a folder
+come first, and the search and the filter above the list work inside the open
+folder. The ordinary wheel turns the strip, Tab reaches a tab and Enter opens
+it. Chats added to a folder one by one are read at once. For the others an open
+folder loads more pages of the chat list, and those of the archive only if the
+folder needs them. It is made of 10,000 chats at most. A line below the tabs
+says so, and also when some chats cannot be sorted yet or Telegram has not
+answered about some which the folder names. An open chat stays in a folder of
+unread chats until it is closed. After a refusal Oblique reads the folders at
+most two more times, then a button beside the tabs does. Folders cannot be
+created or edited here yet, and there are no unread counters on the tabs and no
+shortcuts between them.
+
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as
 well. Choosing a contact opens its chat. If the
@@ -566,7 +608,8 @@ out or change the account, which has to wait for a running request.
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded
 dialogs. Use **Ещё диалоги** at the end of the list when available to
-load another page.
+load another page. A chat which the list has not reached yet appears in it by
+itself when a new message arrives there or the chat is pinned.
 
 The composer can silence a notification and suppress a link preview
 independently. Ctrl+Shift+Enter sends silently once. Ctrl+Shift+P toggles

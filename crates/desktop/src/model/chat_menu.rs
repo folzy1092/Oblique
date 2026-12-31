@@ -96,7 +96,10 @@ impl Model {
             let dialog = &mut self.dialogs[index];
             let was_unread = has_unread(dialog);
             dialog.unread_mark = marked;
-            if self.dialog_filter == DialogFilter::Unread && was_unread != has_unread(dialog) {
+            let changed = was_unread != has_unread(dialog);
+            if self.folders.custom(self.scope)
+                || (self.dialog_filter == DialogFilter::Unread && changed)
+            {
                 self.refresh_filter_row(index);
             }
         }
@@ -136,6 +139,7 @@ impl Model {
         if self.dialog_anchor.as_ref().is_some_and(|a| a.peer == peer) {
             self.dialog_anchor = None;
         }
+        self.folders.forget(peer);
         self.refilter();
         if self.secondary == Some(peer) {
             self.secondary = None;

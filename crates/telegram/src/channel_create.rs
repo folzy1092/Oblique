@@ -15,6 +15,7 @@ use grammers_client::tl::{Identifiable, enums as e, functions as f, types as t};
 use grammers_session::updates::MessageBoxes;
 use zeroize::Zeroize;
 
+use crate::folder_projection::DialogMetadata;
 use crate::group_create::{MAX_UPDATES, after_sending, cleaned, row};
 use crate::wire::{RpcFailure, Wire};
 use crate::{Dialog, Failure, GroupInfo, GroupKind, GroupRole, group_title};
@@ -116,6 +117,7 @@ pub(crate) async fn send(
     title: String,
     about: String,
     ticket: &Weak<()>,
+    facts: &mut Vec<DialogMetadata>,
 ) -> Result<ChannelCreation, Failure> {
     let request = Request(f::channels::CreateChannel {
         broadcast: true,
@@ -139,7 +141,7 @@ pub(crate) async fn send(
     };
     // From here on the channel exists or may exist. An odd answer neither proves
     // the opposite nor says anything about the connection.
-    accept(wire, boxes, &request.0.title, answer)
+    accept(wire, boxes, &request.0.title, answer, facts)
         .map(|dialog| ChannelCreation::Created(Box::new(dialog)))
         .ok_or(Failure::Unconfirmed)
 }
@@ -150,6 +152,7 @@ fn accept(
     boxes: &mut MessageBoxes,
     title: &str,
     answer: e::Updates,
+    facts: &mut Vec<DialogMetadata>,
 ) -> Option<Dialog> {
     let (updates, mut chats) = match answer {
         e::Updates::Updates(batch) => (batch.updates, batch.chats),
@@ -180,7 +183,7 @@ fn accept(
         return None;
     }
     // A message in any other chat finds no name for its row.
-    row(wire, chats, message, Some(pts), boxes)
+    row(wire, chats, message, Some(pts), boxes, facts)
 }
 
 fn created(update: e::Update) -> Option<(t::MessageService, i32)> {

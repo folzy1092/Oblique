@@ -1013,6 +1013,7 @@ mod contacts;
 mod documents;
 mod empty_channel;
 mod encrypted;
+mod folders;
 mod forward;
 mod group_create;
 mod group_invite;

@@ -299,12 +299,13 @@ pub(crate) async fn qr(
 }
 
 /// Re-query the account after login and on resume. A stale account slot may
-/// never be used to authorize a different user or inherit its outbox.
+/// never be used to authorize a different user or inherit its outbox. Also
+/// tells whether the account has Premium.
 pub(crate) async fn verify(
     wire: &Wire,
     proof: Proof,
     login: &LoginControl,
-) -> Result<i64, Failure> {
+) -> Result<(i64, bool), Failure> {
     let local = wire.session.owner()?;
     if matches!(proof, Proof::Restore) && local.is_none() {
         return Err(Failure::Identity);
@@ -347,7 +348,7 @@ pub(crate) async fn verify(
             }))
             .await?;
     }
-    Ok(user.id)
+    Ok((user.id, user.premium))
 }
 
 #[cfg(test)]

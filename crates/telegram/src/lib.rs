@@ -15,6 +15,7 @@ pub mod contact_projection;
 mod contacts;
 pub mod dialog_mute;
 mod documents;
+pub mod folder_projection;
 mod forward;
 mod group_create;
 mod group_invite;
@@ -216,6 +217,9 @@ pub struct Network {
     pub socks5: Option<SocketAddr>,
 }
 
+/// The most chats of one `messages.getPeerDialogs`, as in MawGram.
+pub const FOLDER_CHATS: usize = 100;
+
 /// This interface is for trusted native UI actions. Do not deserialize untrusted
 /// links, plugin input, or chat contents as commands.
 pub enum Command {
@@ -233,6 +237,22 @@ pub enum Command {
     /// Request one page in this folder. Each authorization starts new cursors.
     Dialogs {
         archived: bool,
+    },
+    /// The next page for an open folder. It is larger, nobody waits for it, and
+    /// its trouble does not take the account offline.
+    FolderPage {
+        archived: bool,
+    },
+    /// Read-only custom folders for the active authenticated scope.
+    Folders {
+        ticket: folder_projection::Ticket,
+    },
+    /// Read some chats by themselves: those which have news and no row, which
+    /// the open folder names, or whose facts are in doubt. At most
+    /// `FOLDER_CHATS`.
+    FolderChats {
+        ticket: folder_projection::Ticket,
+        peers: Vec<PeerId>,
     },
     /// Read what chats without their own mute setting inherit.
     NotifyDefaults,
@@ -459,6 +479,20 @@ pub enum Event {
         dialogs: Vec<Dialog>,
         more: bool,
     },
+    Folders {
+        ticket: folder_projection::Ticket,
+        result: Result<folder_projection::FolderSet, Failure>,
+        metadata: Vec<folder_projection::DialogMetadata>,
+    },
+    /// Telegram's own answer. Chats which it leaves out are missing.
+    FolderChats {
+        ticket: folder_projection::Ticket,
+        result: Result<(Vec<Dialog>, Vec<folder_projection::DialogMetadata>), Failure>,
+    },
+    FolderMetadata(Vec<folder_projection::DialogMetadata>),
+    FoldersInvalidated,
+    /// Something is new in these chats, and no list has brought them yet.
+    Unlisted(Vec<PeerId>),
     /// Membership and permissions for dialogs already loaded by this generation.
     Groups(Vec<(PeerId, Arc<GroupInfo>)>),
     DialogsFailed {
@@ -554,6 +588,11 @@ pub enum Event {
     DialogPinned {
         peer: PeerId,
         pinned: bool,
+    },
+    /// All pins of one list, the first one on top.
+    PinnedOrder {
+        archived: bool,
+        peers: Vec<PeerId>,
     },
     Archived {
         peer: PeerId,
@@ -1026,6 +1065,11 @@ impl Telegram {
             return Err(Failure::Stale);
         }
         command.validate()?;
+        if matches!(&command, Command::Folders { ticket } | Command::FolderChats { ticket, .. }
+            if ticket.scope() != scope)
+        {
+            return Err(Failure::Stale);
+        }
         if self.commands.is_closed() {
             return Err(Failure::Stopped);
         }
@@ -1138,6 +1182,8 @@ pub enum FailureScope {
     Download(u64),
     Poll(u64),
     Dialogs(bool),
+    Folders(folder_projection::Ticket),
+    FolderChats(folder_projection::Ticket),
     NotifyDefaults,
     Mute(u64, PeerId),
     UnreadMark(u64, PeerId),
@@ -1195,6 +1241,15 @@ impl FailureScope {
                 error,
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
+            Self::Folders(ticket) => Event::Folders {
+                ticket,
+                result: Err(error),
+                metadata: vec![],
+            },
+            Self::FolderChats(ticket) => Event::FolderChats {
+                ticket,
+                result: Err(error),
+            },
             Self::NotifyDefaults => Event::NotifyDefaultsFailed(error),
             Self::Mute(request, peer) => Event::Muted {
                 request,
@@ -1252,7 +1307,11 @@ impl FailureScope {
 impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
-            Self::Dialogs { archived } => FailureScope::Dialogs(archived),
+            Self::Dialogs { archived } | Self::FolderPage { archived } => {
+                FailureScope::Dialogs(archived)
+            }
+            Self::Folders { ticket } => FailureScope::Folders(ticket),
+            Self::FolderChats { ticket, .. } => FailureScope::FolderChats(ticket),
             Self::NotifyDefaults => FailureScope::NotifyDefaults,
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
@@ -1330,6 +1389,10 @@ impl Command {
             }
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Mute { change, .. } => change.valid(),
+            Self::Folders { ticket } => ticket.request_id() > 0,
+            Self::FolderChats { ticket, peers } => {
+                ticket.request_id() > 0 && (1..=FOLDER_CHATS).contains(&peers.len())
+            }
             Self::RemoveChat {
                 request,
                 peer,

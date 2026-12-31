@@ -17,6 +17,7 @@ use grammers_session::updates::MessageBoxes;
 use zeroize::Zeroize;
 
 use crate::contacts::References;
+use crate::folder_projection::DialogMetadata;
 use crate::wire::Wire;
 use crate::{Dialog, Failure, GroupInfo, GroupKind, GroupRole, PeerId, chats};
 
@@ -133,6 +134,7 @@ pub(crate) async fn send(
     people: &[PeerId],
     title: String,
     ticket: &Weak<()>,
+    facts: &mut Vec<DialogMetadata>,
 ) -> Result<GroupCreation, Failure> {
     let mut request = Request(f::messages::CreateChat {
         users: Vec::with_capacity(people.len()),
@@ -161,7 +163,7 @@ pub(crate) async fn send(
     };
     // From here on the group exists or may exist. An odd answer neither proves
     // the opposite nor says anything about the connection.
-    accept(wire, owner, people, &request.0.title, answer)
+    accept(wire, owner, people, &request.0.title, answer, facts)
         .map(|group| GroupCreation::Created(Box::new(group)))
         .ok_or(Failure::Unconfirmed)
 }
@@ -194,6 +196,7 @@ fn accept(
     people: &[PeerId],
     title: &str,
     answer: e::messages::InvitedUsers,
+    facts: &mut Vec<DialogMetadata>,
 ) -> Option<NewGroup> {
     let e::messages::InvitedUsers::Users(answer) = answer;
     let (updates, mut chats) = match answer.updates {
@@ -235,19 +238,21 @@ fn accept(
     // The socket copy brings the people. A row of a group has no use for them.
     // An ordinary group has no update box of its own, so none is passed on.
     Some(NewGroup {
-        dialog: row(wire, chats, message, None, &mut MessageBoxes::new())?,
+        dialog: row(wire, chats, message, None, &mut MessageBoxes::new(), facts)?,
         missing: missing(people, answer.missing_invitees),
     })
 }
 
 /// The chat list row of a chat which this account has just created, with the
-/// message about it. `pts` is the position of this message in a channel.
+/// message about it. `pts` is the position of this message in a channel. The
+/// folders and the order of the list go by the `facts`, as for any other row.
 pub(crate) fn row(
     wire: &Wire,
     chats: Vec<e::Chat>,
     message: t::MessageService,
     pts: Option<i32>,
     boxes: &mut MessageBoxes,
+    facts: &mut Vec<DialogMetadata>,
 ) -> Option<Dialog> {
     let row = chats::peer_id(&message.peer_id).ok()?;
     let page = t::messages::Dialogs {
@@ -276,8 +281,10 @@ pub(crate) fn row(
         chats,
         users: Vec::new(),
     };
-    let rows = chats::project_dialogs(wire, false, true, page, boxes);
-    rows.ok()?.0.pop().filter(|dialog| dialog.peer == row)
+    let mut rows = chats::project_dialogs(wire, Some(false), true, page, boxes).ok()?;
+    let dialog = rows.dialogs.pop().filter(|dialog| dialog.peer == row)?;
+    facts.append(&mut rows.metadata);
+    Some(dialog)
 }
 
 fn created(message: e::Message) -> Option<t::MessageService> {

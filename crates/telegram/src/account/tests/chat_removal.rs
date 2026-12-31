@@ -265,6 +265,9 @@ async fn a_channel_is_left_and_nothing_known_about_it_survives() {
         let mut c = listed(&a, script, &mut events).await;
         c.command(remove(CHANNEL, &ticket)).await.unwrap();
         assert!(removed(&mut events, CHANNEL));
+        let facts = c.folder_metadata.snapshot();
+        assert!(facts.iter().any(|row| row.peer == GROUP));
+        assert!(!facts.iter().any(|row| row.peer == CHANNEL));
         // Only a chat which is still watched can have a new state.
         assert!(c.groups.settle(CHANNEL, GroupInfo::Left).is_none());
         assert!(c.groups.settle(GROUP, GroupInfo::Left).is_some());

@@ -127,6 +127,13 @@ impl Recent {
         }
     }
 
+    /// The count of a row has a head: what comes after that is not in it.
+    pub(super) fn headed(&mut self, peer: PeerId) {
+        if let Some(slot) = self.rows.get_mut(&(peer.0, 0)) {
+            *slot = Delivery::Expired;
+        }
+    }
+
     pub(super) fn reset(&mut self, peer: Option<PeerId>) {
         if let Some(peer) = peer {
             for (_, row) in self.rows.range_mut((peer.0, i32::MIN)..=(peer.0, i32::MAX)) {

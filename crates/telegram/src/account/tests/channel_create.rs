@@ -723,3 +723,24 @@ async fn debug_output_names_nothing() {
         ["Created", "Declined(TooMany)", "Refused(Denied)", "Unknown"]
     );
 }
+
+/// The order of the chat list and an open folder go by this.
+#[tokio::test]
+async fn the_date_and_the_kind_of_the_new_channel_come_before_its_row() {
+    let (a, mut rx) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![answer().reply()])).await;
+    c.folders_requested = true;
+    let ticket = Arc::new(());
+    c.command(create(&ticket)).await.unwrap();
+    let Ok(Event::FolderMetadata(facts)) = rx.try_recv() else {
+        panic!("expected the facts first");
+    };
+    let row = created(&mut rx);
+    let [facts] = facts[..] else {
+        panic!("one channel");
+    };
+    assert_eq!((facts.peer, row.peer), (PEER, PEER));
+    assert_eq!(facts.activity, Some((row.top_message.0, 20)));
+    assert_eq!(facts.has_unread_mention, Some(false));
+    assert!(c.folder_metadata.snapshot() == [facts]);
+}

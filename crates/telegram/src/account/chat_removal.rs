@@ -85,6 +85,7 @@ impl Connected<'_> {
             self.groups.forget(peer);
             self.mutes.forget(peer);
             self.unread_marks.forget(peer);
+            self.folder_metadata.forget(peer);
             self.targets.reset_history(Some(peer));
             self.reactions
                 .retain(|p| p != peer, &mut Default::default());

@@ -16,7 +16,7 @@ ROUTES = {
         auth.logOut updates.getDifference updates.getChannelDifference
         updateNewMessage updateNewChannelMessage updateEditMessage updateEditChannelMessage
         updateDeleteMessages updateDeleteChannelMessages updateMessageID
-        updateDialogPinned updateFolderPeers
+        updateDialogPinned updatePinnedDialogs updateFolderPeers
     """,
     "calls.rs": """
         updatePhoneCall phoneCallRequested phoneCallWaiting phoneCallAccepted
@@ -42,6 +42,9 @@ ROUTES = {
     "people_search.rs": "contacts.resolveUsername",
     "contact_edit.rs": "contacts.addContact contacts.deleteContacts",
     "peer_dialog.rs": "messages.getPeerDialogs",
+    "folder_projection.rs": """
+        messages.getDialogFilters updateDialogFilter updateDialogFilterOrder updateDialogFilters
+    """,
     "group_create.rs": "messages.createChat",
     "channel_create.rs": "channels.createChannel",
     "group_invite.rs": "messages.addChatUser channels.inviteToChannel",
