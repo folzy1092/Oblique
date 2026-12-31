@@ -5,8 +5,9 @@ use super::{deletion, removal};
 use crate::{
     model::{Model, short_line},
     streamer::Hide,
+    theme::Palette,
 };
-use eframe::egui::{self, Context, Key, PointerButton, Response, Ui};
+use eframe::egui::{self, Context, Id, Key, ModalResponse, PointerButton, Response, Ui};
 use oblique_telegram::{Scope, contact_projection::blank};
 use std::{sync::Arc, time::Duration};
 
@@ -58,6 +59,24 @@ impl Sent {
         self.ticket = None;
         self.hidden = true;
     }
+}
+
+pub(super) fn dialog(
+    ctx: &Context,
+    id: Id,
+    p: Palette,
+    add: impl FnOnce(&mut Ui),
+) -> ModalResponse<()> {
+    // The system can have another theme than Oblique.
+    let frame = egui::Frame::new()
+        .fill(p.surface)
+        .corner_radius(p.round)
+        .inner_margin(14);
+    egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+        p.apply(ui);
+        ui.set_width((ctx.content_rect().width() - 64.).clamp(210., 396.));
+        add(ui);
+    })
 }
 
 /// The account and the chat which the question is about.
@@ -140,4 +159,49 @@ pub(crate) fn revoke(m: &mut Model) {
 pub(crate) fn recalled(m: &mut Model) {
     removal::recalled(m);
     deletion::recalled(m);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Pos2, RawInput, Rect, Shape, Theme, vec2};
+
+    /// The system can be dark while Oblique is light.
+    #[test]
+    fn a_question_has_the_colours_of_oblique() {
+        for (night, system) in [(true, Theme::Light), (false, Theme::Dark)] {
+            let ctx = Context::default();
+            ctx.set_theme(system);
+            let theme = crate::theme::Theme {
+                night: Some(night),
+                ..Default::default()
+            };
+            let p = theme.palette(false);
+            let mut fills = vec![];
+            let mut inks = vec![];
+            // It appears gradually.
+            for time in 0..3 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 480.))),
+                    time: Some(time.into()),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    dialog(ui.ctx(), Id::unique("question"), p, |ui| {
+                        ui.label("Удалить?");
+                    });
+                });
+                out.textures_delta.clear();
+                (fills, inks) = Default::default();
+                for shape in out.shapes {
+                    match shape.shape {
+                        Shape::Rect(r) if r.fill.a() == 255 => fills.push(r.fill),
+                        Shape::Text(t) => inks.push(t.fallback_color),
+                        _ => (),
+                    }
+                }
+            }
+            assert_eq!((fills, inks), (vec![p.surface], vec![p.text]));
+        }
+    }
 }

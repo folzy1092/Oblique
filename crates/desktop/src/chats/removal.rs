@@ -3,9 +3,9 @@
 //! 005e8da8, boxes/moderate_messages_box.cpp. One answer belongs to one chat of
 //! one connection and is used once. Nothing is ever repeated by itself.
 use super::active_window;
-use super::question::{Pause, Sent, name, pressed, waiting};
+use super::question::{Pause, Sent, dialog, name, pressed, waiting};
 use crate::{model::Model, streamer::Hide, theme::Palette};
-use eframe::egui::{self, Button, Context, Id, Key, RichText};
+use eframe::egui::{Button, Context, Id, Key, RichText};
 use oblique_telegram::{
     Auth, ChatRemoval, Command, Dialog, Failure, GroupInfo, GroupKind, GroupRole, PeerId, Scope,
 };
@@ -383,8 +383,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     }
     let (mut cancelled, mut accepted) = (false, false);
     let id = Id::unique(("chat-removal", r.scope, r.peer));
-    let dialog = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 64.).clamp(210., 396.));
+    let dialog = dialog(ctx, id, p, |ui| {
         ui.heading(match r.state {
             State::Asking(_) => r.kind.question(),
             State::Sent(_) => r.kind.working(),
