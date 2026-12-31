@@ -2,7 +2,7 @@
 //! Limits of single messages: the date on which a row has to be gone, stricter
 //! copies of a loaded row, and what counts as unread. MawGram 005e8da8,
 //! Data::Session::checkTTLs and History::inboxRead.
-use super::{Dialog, Event, Message, MessageId, Model, PeerId, Timeline};
+use super::{Dialog, Message, MessageId, Model, PeerId, Timeline};
 use oblique_telegram::{GroupInfo, Head};
 use std::time::{Duration, SystemTime};
 
@@ -167,8 +167,8 @@ impl Model {
             self.stale_passes = 2;
         }
         for (peer, ids) in gone {
-            let peer = Some(peer);
-            self.ingest(self.scope, Event::Deleted { peer, ids });
+            // Not as an event: without a connection those are dropped.
+            self.remove_messages(Some(peer), ids);
         }
         let waiting = self.folders.plan.expire(date);
         let next = self.timelines.values().map(|t| t.next_expiry);

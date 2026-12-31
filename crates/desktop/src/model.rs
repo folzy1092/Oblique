@@ -2086,28 +2086,7 @@ impl Model {
                     }
                 }
             }
-            Event::Deleted { peer, ids } => {
-                self.folders.plan.deleted(peer, &ids);
-                self.pairs.revoke(peer, Some(&ids));
-                let active: Vec<_> = self
-                    .replies
-                    .keys()
-                    .copied()
-                    .filter(|p| {
-                        peer.is_none_or(|target| target == *p)
-                            && self.resume.view.second(*p).is_some()
-                    })
-                    .collect();
-                self.deleted(peer, ids);
-                for p in active {
-                    if !self.replies.contains_key(&p) {
-                        self.reconnect.require_reply(p);
-                    }
-                }
-                if self.folders.custom(self.scope) {
-                    self.folders.dirty = true;
-                }
-            }
+            Event::Deleted { peer, ids } => return self.remove_messages(peer, ids),
             Event::Pending {
                 options,
                 request,
@@ -2202,6 +2181,11 @@ impl Model {
                 }
             }
         }
+        self.revoke_stale();
+    }
+
+    /// Nothing may go on about a message or a chat which has just changed.
+    fn revoke_stale(&mut self) {
         self.restore_view();
         self.trim_timelines();
         crate::actions::revoke(self);
