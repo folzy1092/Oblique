@@ -689,7 +689,8 @@ fn a_lock_hands_the_result_over_to_the_unlocked_profile() {
         lab.app.activate(lab.app.settings.active);
         wait_for_slot(&mut lab);
         assert_eq!(notice(&lab), told);
-        assert!(lab.app.model.error);
+        // A group which exists is no reason to worry.
+        assert_eq!(lab.app.model.error, told == UNCERTAIN);
         // It is told once.
         assert!(lab.app.advice.is_empty());
         lab.app.local.take().unwrap().finish();
