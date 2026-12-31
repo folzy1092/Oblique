@@ -906,7 +906,10 @@ mod tests {
         let peer = PeerId(1);
         let streamer = Streamer::default();
         m.drawn = [Some(peer), None];
-        m.offline_fixture = false;
+        #[cfg(feature = "lab")]
+        {
+            m.offline_fixture = false;
+        }
         let mut row = m.timelines[&peer].rows.back().unwrap().clone();
         let id = row.id;
         let stale_text = "synthetic stale pin text";
