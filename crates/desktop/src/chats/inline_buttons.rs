@@ -780,8 +780,8 @@ mod tests {
                 .platform_output
                 .commands
                 .drain(..)
-                .filter_map(|command| match command {
-                    OutputCommand::CopyText(text) => Some(text),
+                .map(|command| match command {
+                    OutputCommand::CopyText(text) => text,
                     _ => panic!("unexpected output operation"),
                 })
                 .collect();
