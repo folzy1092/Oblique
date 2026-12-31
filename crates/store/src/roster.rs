@@ -81,12 +81,8 @@ mod tests {
 
     #[test]
     fn snapshots_never_open_session_payloads_or_change_slot_order() {
-        let tmp = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        let base = tmp.path().canonicalize().unwrap();
-        #[cfg(not(unix))]
-        let base = tmp.path().to_path_buf();
-        let root = base.join("synthetic");
+        let tmp = crate::tests::fixture();
+        let root = tmp.path().join("synthetic");
         let pass = b"test-only-roster-phrase";
         let slots = [7, 3, 6, 5, 4, 2, 1];
         let store = Store::create(&root, pass, b"fixture").unwrap();
