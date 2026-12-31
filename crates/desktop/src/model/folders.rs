@@ -206,6 +206,14 @@ impl Plan {
         }
     }
 
+    /// The chat is not in the list yet. Its line will be made of this message.
+    pub(super) fn unsigned(&mut self, channel: PeerId, author: &Author) {
+        let want = self.wanted.get_mut(&channel);
+        if let Some(last) = want.and_then(|want| want.last.as_mut()) {
+            unsigned::hide_author(last, author);
+        }
+    }
+
     /// Neither a message which waits for the answer nor a row from the time of
     /// the question may outlive its timer. Returns the date of the next one.
     pub(super) fn expire(&mut self, date: i32) -> Option<i32> {

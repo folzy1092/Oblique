@@ -72,6 +72,7 @@ mod server_clock;
 mod session;
 mod sharing;
 mod shot;
+mod signed;
 mod sounds;
 pub use sounds::Whose;
 mod transfer_plan;
@@ -879,6 +880,9 @@ pub enum Event {
     /// How far others have read the own messages. It never goes back, whatever
     /// the order in which these arrive.
     Seen(Vec<(PeerId, MessageId)>),
+    /// These channels have stopped showing who writes. The posts which are
+    /// loaded with their authors lose them, and the channel stands there.
+    Unsigned(Vec<(PeerId, Author)>),
     /// Authoritative inbox update, including reads on another device.
     Inbox {
         peer: PeerId,

@@ -191,6 +191,13 @@ impl Desk {
                 self.notices.deleted(*peer, ids);
                 return None;
             }
+            tg::Event::Unsigned(news) => {
+                for (channel, author) in news {
+                    let name = policy::author_name(author);
+                    self.notices.unsigned(*channel, name.as_deref());
+                }
+                return None;
+            }
             tg::Event::ChatRemoved {
                 peer,
                 result: Ok(_),

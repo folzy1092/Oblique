@@ -9,7 +9,8 @@ use crate::{
 };
 use eframe::egui::{Color32, Context, Event, Pos2, RawInput, Shape, TextureId, Vec2, vec2};
 use oblique_telegram::{
-    AccountId, Author, Byline, Event as News, LoadedPicture, MessageId, Picture, Scope, TextKind,
+    AccountId, Author, Byline, Event as News, Headers, LoadedPicture, MessageId, Picture, Scope,
+    TextKind,
 };
 use std::{collections::BTreeMap, time::Duration};
 
@@ -372,4 +373,44 @@ fn a_narrow_window_keeps_the_bubble_on_the_screen() {
             assert!(bubble.right() <= width, "{width}: {bubble:?}");
         }
     }
+}
+
+/// The channel has stopped showing who writes, while the posts are open.
+#[test]
+fn the_photograph_goes_when_the_channel_hides_the_author() {
+    let mut stand = Stand::new(&[(ANNA, 1), (ANNA, 2)]);
+    // Anna has forwarded the words of somebody else.
+    let copy = &mut stand.m.timelines.get_mut(&GROUP).unwrap().rows[1];
+    let above = Headers {
+        forward: Some(Author {
+            name: "Борис".into(),
+            color: 3,
+        }),
+        ..Headers::default()
+    };
+    copy.extra.above = Some(above.into());
+    stand.tell(&[ANNA]);
+    assert_eq!(stand.look(), [ANNA]);
+    assert!(stand.texts.iter().any(|(text, _)| text.contains("Анна")));
+    stand.beside(2);
+    let want = stand.m.loads.wanted(&stand.ctx).remove(0);
+    let channel = Author {
+        name: "Канал".into(),
+        color: 4,
+    };
+    let hidden = News::Unsigned(vec![(GROUP, channel)]);
+    stand.m.ingest(stand.m.scope, hidden);
+    assert_eq!(stand.look(), Vec::<i64>::new());
+    assert!(stand.faces.is_empty());
+    assert!(!stand.texts.iter().any(|(text, _)| text.contains("Анна")));
+    assert!(stand.texts.iter().any(|(text, _)| text.contains("Борис")));
+    // The photograph was on its way.
+    let late = News::Picture {
+        photo: want.picture.id(),
+        file: want.file,
+        result: Ok(LoadedPicture::lab(vec![])),
+    };
+    stand.m.ingest(stand.m.scope, late);
+    assert_eq!(stand.look(), Vec::<i64>::new());
+    assert!(stand.faces.is_empty());
 }

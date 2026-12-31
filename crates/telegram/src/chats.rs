@@ -259,6 +259,7 @@ pub(crate) async fn cache(
 ) -> Result<(), Failure> {
     wire.session.cache_peers(peer_infos(users, chats)?).await?;
     wire.faces.learn(users, chats);
+    wire.signed.learn(chats);
     Ok(())
 }
 
@@ -520,6 +521,7 @@ pub(crate) fn project_dialogs(
     let peers = peer_infos(&users, &chats)?;
     wire.session.validate_peers(&peers)?;
     wire.faces.learn(&users, &chats);
+    wire.signed.learn(&chats);
     wire.keep_statuses(&users);
     let owner = wire.session.owner()?.unwrap_or_default();
     let mut people = Names::default();
@@ -989,6 +991,11 @@ pub(crate) async fn send(
     let id = acknowledgement(&response, item.random_id)?;
     // The server has accepted the message. Nothing below may turn that into
     // a failure, which would leave the intent waiting for another attempt.
+    if let e::Updates::Updates(t::Updates { chats, .. })
+    | e::Updates::Combined(t::UpdatesCombined { chats, .. }) = &response
+    {
+        wire.signed.learn(chats);
+    }
     let owner = wire.session.owner().ok().flatten();
     let sent = owner.and_then(|owner| names.sent(&response, item.peer, id, owner));
     let sent = sent.map(|(date, byline)| Sent {

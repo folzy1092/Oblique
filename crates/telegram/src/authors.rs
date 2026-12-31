@@ -108,11 +108,7 @@ impl Names {
         profiles: bool,
     ) {
         if self.known.len() < LIMIT || self.known.contains_key(&id) {
-            let color = match color {
-                Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
-                _ => None,
-            };
-            let color = color.unwrap_or_else(|| default_color(id));
+            let color = name_color(id, color);
             let name = clean(name);
             let first = if name.starts_with(first) { first } else { "" };
             let first = bytes(if first.is_empty() { &name } else { first });
@@ -474,6 +470,29 @@ fn channel(id: i64) -> Result<PeerId, crate::Failure> {
 }
 
 /// Data::DecideColorIndex works on the ID without the chat type.
+fn name_color(id: PeerId, color: Option<&e::PeerColor>) -> u8 {
+    let color = match color {
+        Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
+        _ => None,
+    };
+    color.unwrap_or_else(|| default_color(id))
+}
+
+/// A channel as the author of its own posts.
+pub(crate) fn channel_author(chat: &e::Chat) -> Option<(PeerId, Author)> {
+    let (title, color) = match chat {
+        e::Chat::Channel(c) => (&c.title, c.color.as_ref()),
+        e::Chat::ChannelForbidden(c) => (&c.title, None),
+        _ => return None,
+    };
+    let id = chat_id(chat)?;
+    let author = Author {
+        name: clean(title).into(),
+        color: name_color(id, color),
+    };
+    Some((id, author))
+}
+
 fn default_color(id: PeerId) -> u8 {
     let bare = match id.0 {
         id if id >= 0 => id,

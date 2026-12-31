@@ -49,6 +49,7 @@ pub(crate) struct Account {
     pub(crate) sharing: crate::sharing::Loaded,
     faces: crate::faces::Loaded,
     sounds: crate::sounds::Loaded,
+    signed: crate::signed::Loaded,
     pub(crate) wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -172,6 +173,7 @@ impl Account {
             sharing: Default::default(),
             faces: Default::default(),
             sounds: Default::default(),
+            signed: Default::default(),
             wake: None,
         }
     }
@@ -407,6 +409,8 @@ impl Account {
                         Err(Failure::State)
                     }
                 }
+                // Whatever a request holds is boxed. Unoptimised code copies the
+                // future of this loop from frame to frame.
                 Ok(input) => match live.as_mut() {
                     Some(c) if c.auth != Auth::Authorized => {
                         in_flight = matches!(
@@ -418,9 +422,9 @@ impl Account {
                                     | Command::SubmitPassword(_)
                             )
                         ) || c.auth == Auth::Qr;
-                        self.login.interruptible(c.process(input)).await
+                        self.login.interruptible(Box::pin(c.process(input))).await
                     }
-                    Some(c) => lane.beside(c.process(input)).await,
+                    Some(c) => lane.beside(Box::pin(c.process(input))).await,
                     None => {
                         // This was rejected locally, without a connection
                         // attempt. Keep the existing retry deadline.
@@ -763,6 +767,7 @@ impl<'a> Connected<'a> {
             self.account.sharing.clear();
             self.account.faces.clear();
             self.account.sounds.clear();
+            self.account.signed.clear();
         }
         if state != Auth::Code {
             self.challenge = None;
@@ -1843,11 +1848,14 @@ impl<'a> Connected<'a> {
         let sounds = self.account.sounds.answer(&self.wire.sounds);
         let faces = self.account.faces.answer(&self.wire.faces);
         let seen = self.wire.seen.answer();
+        let unsigned = self.account.signed.answer(&self.wire.signed);
         if self.global_search.is_some() {
             let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
             self.global_search_recheck(owner).await?;
         }
-        for event in sharing.into_iter().chain(sounds).chain(faces).chain(seen) {
+        // Before the photographs of the same answer, as in `batch`.
+        let news = sharing.into_iter().chain(sounds).chain(unsigned);
+        for event in news.chain(faces).chain(seen) {
             self.global_search_peer_event(&event).await?;
             self.account.emit(event).await?;
         }
@@ -1916,7 +1924,9 @@ impl<'a> Connected<'a> {
         self.typing.inspect(users, observed.map(|(date, _)| date));
         chats::cache(&self.wire, users, chats).await?;
         self.targets.names.learn(users, chats);
-        if let Some(event) = self.account.faces.answer(&self.wire.faces) {
+        let faces = self.account.faces.answer(&self.wire.faces);
+        let unsigned = self.account.signed.answer(&self.wire.signed);
+        for event in unsigned.into_iter().chain(faces) {
             self.account.emit(event).await?;
         }
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
