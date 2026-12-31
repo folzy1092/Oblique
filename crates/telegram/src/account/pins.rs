@@ -91,6 +91,7 @@ impl Connected<'_> {
         let old = self.pins[index].take();
         self.pins_serial[index] = Some((scope, request));
         if !self.pins_peer_allowed(owner, peer, false) {
+            self.pins_reset(Some(peer)).await?;
             self.account.emit(Event::Pins {
                 scope, pane, request, peer, ids: None, complete: false, needs_refresh: true,
             }).await?;
@@ -108,6 +109,11 @@ impl Connected<'_> {
         // Full direct rights reads contribute sharing evidence. Its normal
         // account event path consumes it before the pinned IDs can be emitted.
         self.sharing().await?;
+        // A refusal of current peer/row rights is also a revocation for the
+        // other pane, even if its own previously validated snapshot survived.
+        if matches!(&result, Err(Failure::Denied | Failure::UnknownPeer | Failure::Changed | Failure::Unsupported | Failure::Protocol)) {
+            self.pins_reset(Some(peer)).await?;
+        }
 
         // Reserve space first, then yield and revalidate without another await
         // before publication. A congested UI cannot cause a late positive
