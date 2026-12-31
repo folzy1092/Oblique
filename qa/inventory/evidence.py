@@ -115,6 +115,8 @@ def progress(features, project):
            "one private chat opened from contacts or a name search, no folders or batches, scripted replies, no live acceptance")
     record("RPC.api.messages.createChat", "crates/telegram/src/group_create.rs",
            "one ordinary group of contacts, no timer or photo, scripted replies, no live acceptance")
+    record("RPC.api.messages.addChatUser RPC.api.channels.inviteToChannel", "crates/telegram/src/group_invite.rs",
+           "contacts added to a group after a confirmation, no invitation links, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
            "one attributed plain text forward after rechecking both direct chats, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",

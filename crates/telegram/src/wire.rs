@@ -27,6 +27,8 @@ pub(crate) enum RpcFailure {
     Migrate(i32),
     Password,
     SlowMode(u32),
+    /// Why people were not added. Only for the two requests which add them.
+    Invite(crate::InviteRefusal),
     NotModified,
     Other(Failure),
 }
@@ -36,6 +38,7 @@ impl From<RpcFailure> for Failure {
         match value {
             RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
             RpcFailure::SlowMode(seconds) => Self::FloodWait(seconds),
+            RpcFailure::Invite(_) => Self::Denied,
             RpcFailure::NotModified => Self::Denied,
             RpcFailure::Other(err) => err,
         }
@@ -388,7 +391,12 @@ impl Wire {
                     timeout(RPC_TIMEOUT, handle.raw_invoke_in_dc(dc, request))
                         .await
                         .map_err(|_| RpcFailure::Other(Failure::Timeout))?
-                        .map_err(|err| redact(err, proxy, Some(R::CONSTRUCTOR_ID)))
+                        .map_err(|err| {
+                            crate::group_invite::refusal(R::CONSTRUCTOR_ID, &err).map_or_else(
+                                || redact(err, proxy, Some(R::CONSTRUCTOR_ID)),
+                                RpcFailure::Invite,
+                            )
+                        })
                 })
             }
             #[cfg(test)]

@@ -18,6 +18,7 @@ pub(crate) mod dialog_search;
 mod draft_versions;
 mod history;
 mod history_reset;
+pub(crate) mod invite;
 pub(crate) mod new_group;
 mod paired_drafts;
 pub(crate) mod profile;
@@ -363,6 +364,7 @@ pub struct Model {
     pub drawn: [Option<PeerId>; 2],
     pub profile: profile::Profiles,
     pub new_group: new_group::NewGroup,
+    pub invite: invite::Invite,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -429,6 +431,7 @@ impl Model {
             drawn: [None; 2],
             profile: Default::default(),
             new_group: Default::default(),
+            invite: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -811,10 +814,11 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
-    const DOUBTS: [&str; 6] = [
+    const DOUBTS: [&str; 7] = [
         crate::chats::forward::UNCERTAIN,
         new_group::UNCERTAIN,
         new_group::NOT_CREATED,
+        invite::UNCERTAIN,
         contacts::people::UNCERTAIN,
         crate::attachment::DROPPED,
         crate::attachment::UNKNOWN,
@@ -824,7 +828,14 @@ impl Model {
     }
     fn with_advice(&self, mut message: String) -> String {
         let shown = self.notice.as_deref().unwrap_or_default();
-        let settled = [new_group::CREATED, new_group::PARTLY, new_group::NO_ROOM];
+        let settled = [
+            new_group::CREATED,
+            new_group::PARTLY,
+            new_group::NO_ROOM,
+            invite::PARTIAL,
+            invite::ADDED,
+            invite::UNREAD,
+        ];
         for advice in Self::DOUBTS.into_iter().chain(settled) {
             if shown.contains(advice) && !message.contains(advice) {
                 message.push(' ');
@@ -1281,6 +1292,7 @@ impl Model {
                     self.suspend_contacts();
                     self.profile.suspend();
                     self.suspend_group(auth);
+                    self.suspend_invite(auth);
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1351,8 +1363,10 @@ impl Model {
             Event::Contacts { request, contacts } => {
                 self.contacts_loaded(request, &contacts);
                 self.refresh_group();
+                self.refresh_invite();
             }
             Event::GroupCreation { request, outcome } => self.group_creation(request, outcome),
+            Event::GroupInvitation { request, outcome } => self.group_invitation(request, outcome),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1898,6 +1912,16 @@ pub mod fixture {
             },
             missing,
         }))
+    }
+    /// Everyone joins but the nameless contact, whose settings forbid it.
+    #[cfg(feature = "lab")]
+    pub fn invitation(people: &[PeerId]) -> oblique_telegram::GroupInvitation {
+        use oblique_telegram::{GroupInvitation, InviteRefusal, Invited};
+        let told = |&peer: &PeerId| match peer.0 {
+            900_002 => (peer, Invited::Missed(InviteRefusal::Privacy)),
+            _ => (peer, Invited::Added),
+        };
+        GroupInvitation::Answered(people.iter().map(told).collect())
     }
     pub fn load_at(model: &mut Model, dialogs: usize, messages: usize, peer: PeerId) {
         load_rows(model, dialogs, messages, peer, false);

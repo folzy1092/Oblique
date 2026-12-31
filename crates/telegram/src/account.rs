@@ -674,6 +674,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Mute(..)
                     | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::GroupCreation(..)
+                    | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
@@ -1034,6 +1035,32 @@ impl<'a> Connected<'a> {
                     self.unread_marks.watch(row, stamp);
                 }
                 Event::GroupCreation { request, outcome }
+            }
+            Command::InviteToGroup {
+                request,
+                scope,
+                group,
+                ref people,
+                history,
+                ref ticket,
+            } => {
+                if scope.account != self.account.id {
+                    return Err(Failure::Stale);
+                }
+                let known = self.groups.get(group);
+                let order = crate::group_invite::Order {
+                    group,
+                    people,
+                    history,
+                    ticket,
+                };
+                let (outcome, joined) =
+                    crate::group_invite::send(&self.wire, &self.contacts, known, order).await?;
+                if let Some(event) = self.groups.joined(group, joined) {
+                    let stamp = self.mutes.stamp(SystemTime::now(), Instant::now());
+                    self.group_update(event, stamp).await?;
+                }
+                Event::GroupInvitation { request, outcome }
             }
             Command::Forward {
                 request,

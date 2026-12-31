@@ -471,7 +471,7 @@ layer	kind	symbol	id	consumer
 233	rpc	channels.getParticipant	a0ab6cc6	binding only
 233	rpc	channels.getParticipants	77ced9d0	binding only
 233	rpc	channels.getSendAs	e785a43f	binding only
-233	rpc	channels.inviteToChannel	c9e33d54	binding only
+233	rpc	channels.inviteToChannel	c9e33d54	group_invite.rs
 233	rpc	channels.joinChannel	7f6a1e22	binding only
 233	rpc	channels.leaveChannel	f836aa95	binding only
 233	rpc	channels.readHistory	cc104937	chats.rs
@@ -1240,7 +1240,7 @@ layer	kind	symbol	id	consumer
 233	type	messageViews	455b853d	binding only
 233	rpc	messages.acceptEncryption	3dbc0415	binding only
 233	rpc	messages.acceptUrlAuth	18dd4e92	binding only
-233	rpc	messages.addChatUser	cbc6d107	binding only
+233	rpc	messages.addChatUser	cbc6d107	group_invite.rs
 233	rpc	messages.addPollAnswer	19bc4b6d	binding only
 233	type	messages.affectedFoundMessages	ef8d3e6c	binding only
 233	type	messages.affectedHistory	b45c69d1	binding only

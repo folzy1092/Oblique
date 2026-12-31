@@ -1,7 +1,8 @@
 //! One details view, docked when space allows and modal in a narrow window or
 //! split chat. Its own commands only read: the details of this chat, see
 //! profile.rs, and the contact list once per connection for a person. The only
-//! other action opens the window which adds or removes a contact.
+//! other actions open the window which adds or removes a contact, or the page
+//! for adding people to a group.
 mod profile;
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
@@ -157,6 +158,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
     let mut jump = None;
     let mut again = false;
     let mut contact = None;
+    let mut invite = false;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
@@ -220,6 +222,10 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 }
             });
             ui.add_space(16.);
+            if let Some(label) = m.invite_label(peer) {
+                invite = p.action(ui, label, false).clicked();
+                ui.add_space(8.);
+            }
             again = profile::show(ui, m, p, peer, hide);
             if group.is_none() && peer.0 > 0 {
                 contact = crate::contacts::window::chat_button(ui, m, p, peer);
@@ -254,6 +260,10 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
     }
     if let Some(wish) = contact {
         crate::contacts::window::fulfil(m, peer, wish);
+    }
+    if invite {
+        m.invite.ask(peer);
+        return modal;
     }
     if let Some(id) = jump {
         shared::jump(ui.ctx(), m, peer, id);

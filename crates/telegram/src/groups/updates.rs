@@ -114,6 +114,32 @@ impl Loaded {
         changed.then(|| Event::Groups(vec![(peer, current.clone())]))
     }
 
+    pub(crate) fn get(&self, peer: PeerId) -> Option<&GroupInfo> {
+        self.0.get(&peer).map(Arc::as_ref)
+    }
+
+    /// People of this account's own request have joined. Without a new total
+    /// from Telegram, those it has named are added to the last one.
+    pub(crate) fn joined(
+        &mut self,
+        peer: PeerId,
+        joined: crate::group_invite::Joined,
+    ) -> Option<Event> {
+        let current = self.0.get_mut(&peer)?;
+        let GroupInfo::Active(details) = current.as_ref() else {
+            return None;
+        };
+        let counted = |known: u32| known.checked_add(joined.people);
+        let members = joined.total.or_else(|| details.members.and_then(counted));
+        if members == details.members {
+            return None;
+        }
+        if let GroupInfo::Active(details) = Arc::make_mut(current) {
+            details.members = members;
+        }
+        Some(Event::Groups(vec![(peer, current.clone())]))
+    }
+
     pub(crate) fn unavailable(&self, peer: PeerId) -> bool {
         matches!(
             self.0.get(&peer).map(Arc::as_ref),
@@ -162,10 +188,16 @@ impl Loaded {
         }
         let mut changes = Vec::new();
         for (peer, record) in pending {
-            let next = record.unwrap_or(GroupInfo::Partial);
+            let mut next = record.unwrap_or(GroupInfo::Partial);
             let Some(previous) = self.0.get_mut(&peer) else {
                 continue;
             };
+            // Telegram often leaves the number out. MawGram keeps the last one.
+            if let (GroupInfo::Active(next), GroupInfo::Active(known)) =
+                (&mut next, previous.as_ref())
+            {
+                next.members = next.members.or(known.members);
+            }
             if **previous == next
                 || (matches!(next, GroupInfo::Partial)
                     && !matches!(previous.as_ref(), GroupInfo::Active(_)))

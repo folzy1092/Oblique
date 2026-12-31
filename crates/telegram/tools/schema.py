@@ -37,6 +37,7 @@ ROUTES = {
     "contact_edit.rs": "contacts.addContact contacts.deleteContacts",
     "peer_dialog.rs": "messages.getPeerDialogs",
     "group_create.rs": "messages.createChat",
+    "group_invite.rs": "messages.addChatUser channels.inviteToChannel",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
         messages.toggleDialogPin folders.editPeerFolders
