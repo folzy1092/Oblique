@@ -184,10 +184,12 @@ impl Connected<'_> {
         let result = actor::page(
             &mut active.state,
             &self.wire,
-            scope,
-            owner,
-            &active.lease,
-            retry,
+            actor::PageRequest {
+                scope,
+                owner,
+                ticket: &active.lease,
+                retry,
+            },
             &self.restrictions,
             |peer, _| self.global_search_peer_allowed(owner, peer),
         )
