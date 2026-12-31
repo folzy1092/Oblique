@@ -66,6 +66,19 @@ impl ActiveGlobalSearch {
 }
 
 impl Connected<'_> {
+    pub(super) fn search_sync_uncertain(&self) -> bool {
+        self.recovery.search_uncertain()
+            || self.boxes.get_difference().is_some()
+            || self.boxes.get_channel_difference().is_some()
+    }
+
+    pub(super) async fn global_search_sync_barrier(&mut self) -> Result<(), Failure> {
+        if self.search_sync_uncertain() {
+            self.account.sharing.invalidate_search_freshness();
+            self.global_search_reset().await?;
+        }
+        Ok(())
+    }
     fn global_search_peer_allowed(&self, owner: i64, peer: PeerId) -> bool {
         if peer.0 == owner {
             owner > 0
@@ -98,6 +111,10 @@ impl Connected<'_> {
         include_archive: bool,
         ticket: &Weak<()>,
     ) -> Result<(), Failure> {
+        self.global_search_sync_barrier().await?;
+        if self.search_sync_uncertain() {
+            return Err(Failure::Busy);
+        }
         if scope.account != self.account.id
             || ticket.strong_count() == 0
             || self
@@ -137,6 +154,10 @@ impl Connected<'_> {
         retry: bool,
         ticket: &Weak<()>,
     ) -> Result<(), Failure> {
+        self.global_search_sync_barrier().await?;
+        if self.search_sync_uncertain() {
+            return Err(Failure::Busy);
+        }
         let Some(mut active) = self.global_search.take() else {
             return Err(Failure::Stale);
         };

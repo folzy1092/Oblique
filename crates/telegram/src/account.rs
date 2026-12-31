@@ -592,6 +592,7 @@ fn passing(error: Failure) -> bool {
 impl<'a> Connected<'a> {
     fn new(account: &'a Account, mut wire: Wire, outbox: Outbox) -> Self {
         wire.limits = outbox.limits().clone();
+        account.sharing.invalidate_search_freshness();
         Self {
             account,
             wire,
@@ -765,6 +766,7 @@ impl<'a> Connected<'a> {
     }
 
     async fn authorize(&mut self, proof: Proof) -> Result<(), Failure> {
+        self.account.sharing.invalidate_search_freshness();
         self.verifying_login = !matches!(proof, Proof::Restore);
         self.account.login.check()?;
         let (owner, premium) = auth::verify(&self.wire, proof, &self.account.login).await?;
@@ -930,7 +932,9 @@ impl<'a> Connected<'a> {
         }
         chats::check_socket_update(&update, &mut self.restrictions)?;
         channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
-        if let Some(batch) = self.recovery.process(&mut self.boxes, *update)? {
+        let batch = self.recovery.process(&mut self.boxes, *update)?;
+        self.global_search_sync_barrier().await?;
+        if let Some(batch) = batch {
             self.batch(batch, observed, stamp, None, Default::default())
                 .await?;
         }
@@ -1813,6 +1817,7 @@ impl<'a> Connected<'a> {
 
     async fn sharing(&mut self) -> Result<(), Failure> {
         let sharing = self.account.sharing.answer(&self.wire.sharing);
+        self.global_search_sync_barrier().await?;
         let sounds = self.account.sounds.answer(&self.wire.sounds);
         if self.global_search.is_some() {
             let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
@@ -1917,7 +1922,10 @@ impl<'a> Connected<'a> {
         let lines = batch.0.iter().map(|(update, _)| update);
         if let Some(event) = self.account.sharing.changes(
             lines.clone(),
-            observed.is_some() && recovered.is_none() && self.wire.waiting() == 0,
+            observed.is_some()
+                && recovered.is_none()
+                && self.wire.waiting() == 0
+                && !self.search_sync_uncertain(),
         ) {
             self.global_search_peer_event(&event).await?;
             self.account.emit(event).await?;
@@ -2234,6 +2242,7 @@ impl<'a> Connected<'a> {
 
     async fn recover(&mut self) -> Result<(), Failure> {
         self.recovery.defer_early(&mut self.boxes, Instant::now());
+        self.global_search_sync_barrier().await?;
         let mut recovered = None;
         let incoming;
         let mut batch = if let Some(request) = self.boxes.get_difference()

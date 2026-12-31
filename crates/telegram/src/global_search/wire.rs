@@ -136,7 +136,7 @@ impl WireSearch {
                 offset_rate,
                 offset_peer,
                 offset_id,
-                limit: PAGE_SIZE as i32,
+                limit: req.limit as i32,
             },
         )))
     }

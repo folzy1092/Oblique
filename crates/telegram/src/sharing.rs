@@ -140,6 +140,15 @@ impl Loaded {
                 .contains(&peer)
     }
 
+    /// A reconnect or unresolved update gap loses search authority without
+    /// changing the ordinary sharing projection or its chronological ordering.
+    pub(crate) fn invalidate_search_freshness(&self) {
+        self.known
+            .borrow_mut()
+            .values_mut()
+            .for_each(|(_, _, current)| *current = false);
+    }
+
     /// Lines can be missing now. The next ones of any age may say what is true.
     pub(crate) fn missed(&self) {
         self.known

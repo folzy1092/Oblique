@@ -249,3 +249,35 @@ async fn global_search_private_sharing_revoke_removes_known_open_hit() {
     snapshot(&mut events, 1, 1, Status::Partial, &[]);
     assert!(matches!(events.try_recv().unwrap(), Event::Sharing(_)));
 }
+
+#[tokio::test]
+async fn global_search_reconnect_and_gap_require_fresh_peer_authority() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let c = authorized_fixture(&a, scripted(vec![])).await;
+    let open: e::Update = t::UpdateNewMessage {
+        message: sharing_line(false, 1),
+        pts: 1,
+        pts_count: 1,
+    }
+    .into();
+    c.account.sharing.changes([&open].into_iter(), true);
+    assert!(c.account.sharing.search_allowed(PeerId(6)));
+    drop(c);
+    let response = reply(vec![row(6, 20).into()], None);
+    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(response))])).await;
+    assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    let lease = Arc::new(());
+    c.execute(start(1, 1, &lease)).await.unwrap();
+    snapshot(&mut events, 1, 1, Status::Partial, &[]);
+    c.account.sharing.changes([&open].into_iter(), true);
+    assert!(c.account.sharing.search_allowed(PeerId(6)));
+    c.recovery.missing_seq = true;
+    c.global_search_sync_barrier().await.unwrap();
+    snapshot(&mut events, 1, 1, Status::Cancelled, &[]);
+    assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    assert_eq!(c.execute(start(2, 1, &lease)).await, Err(Failure::Busy));
+    c.recovery.missing_seq = false;
+    assert!(!c.account.sharing.search_allowed(PeerId(6)));
+    c.account.sharing.changes([&open].into_iter(), true);
+    assert!(c.account.sharing.search_allowed(PeerId(6)));
+}
