@@ -81,6 +81,7 @@ fn ordinary(row: &Message) -> bool {
         && row.extra.expires.is_none()
         && !row.extra.scheduled
         && !row.extra.marks.has_spoiler()
+        && row.extra.marks.fit(&row.text)
         && !row.text.is_empty()
         && row.text.len() <= MAX_ROW_BYTES
 }
@@ -94,23 +95,37 @@ pub(super) struct Geometry {
     pub clip: Rect,
 }
 
-pub(super) struct Witness<'a> {
-    key: RowKey,
-    row: &'a Message,
-    galley: &'a Arc<Galley>,
-    geometry: Geometry,
+/// Fresh paint facts, never cached apart from the weak Galley identity.
+pub(super) struct Painted<'a> {
+    pub galley: &'a Arc<Galley>,
+    pub gate: FrameGate,
+    pub geometry: Geometry,
+    pub pass: u64,
 }
-impl<'a> Witness<'a> {
+
+/// Created before the history renderer takes its mutable timeline borrow.
+/// Valid only in that exact render pass, with the same timeline epoch and
+/// revision. The caller must take `known_owner` from the account's
+/// authoritative Owner event; missing/unknown owner allows local selection
+/// but never offers a quote action. A group can select locally, not send a
+/// quote in this first direct-chat worker scope.
+pub(super) struct PaneAuthority {
+    scope: Scope,
+    peer: PeerId,
+    pane: Pane,
+    history_epoch: u64,
+    revision: u64,
+    pass: u64,
+    quote_allowed: bool,
+}
+impl PaneAuthority {
     pub(super) fn current(
-        model: &'a crate::model::Model,
+        model: &crate::model::Model,
         pane: Pane,
-        message: MessageId,
-        galley: &'a Arc<Galley>,
-        gate: FrameGate,
-        geometry: Geometry,
+        known_owner: Option<PeerId>,
+        pass: u64,
     ) -> Option<Self> {
-        if !gate.allowed()
-            || !model.online()
+        if !model.online()
             || model.sync_delayed
             || model.split_pick
             || model.change.is_some()
@@ -128,40 +143,92 @@ impl<'a> Witness<'a> {
             Pane::Primary => model.primary?,
             Pane::Secondary => model.secondary?,
         };
+        let dialog = model.dialog(peer)?;
         if !super::may_copy(model, peer)
-            || model.waits_for(peer, message).is_some()
-            || !model
-                .dialog(peer)
-                .is_some_and(|d| allowed_chat(peer, d.group.as_deref()))
+            || model.waits(peer).is_some()
+            || !allowed_chat(peer, dialog.group.as_deref())
         {
             return None;
         }
         let timeline = model.timelines.get(&peer)?;
-        let index = timeline
-            .rows
-            .binary_search_by_key(&message.0, |row| row.id.0)
-            .ok()?;
-        let row = timeline.rows.get(index)?;
-        let key = RowKey {
+        Some(Self {
             scope: model.scope,
             peer,
             pane,
             history_epoch: timeline.history_epoch,
             // Zero is used for fresh timelines, not a worker revision.
             revision: timeline.shared_revision.checked_add(1)?,
+            pass,
+            quote_allowed: peer.0 > 0
+                && dialog.group.is_none()
+                && known_owner.is_some_and(|owner| owner.0 > 0 && owner != peer),
+        })
+    }
+
+    pub(super) fn witness<'a>(
+        &self,
+        timeline: &'a crate::model::Timeline,
+        message: MessageId,
+        painted: Painted<'a>,
+    ) -> Option<Witness<'a>> {
+        if self.pass != painted.pass
+            || self.history_epoch != timeline.history_epoch
+            || timeline.shared_revision.checked_add(1) != Some(self.revision)
+            || timeline.waits_for(None, message).is_some()
+        {
+            return None;
+        }
+        let index = timeline
+            .rows
+            .binary_search_by_key(&message.0, |row| row.id.0)
+            .ok()?;
+        let row = timeline.rows.get(index)?;
+        let key = RowKey {
+            scope: self.scope,
+            peer: self.peer,
+            pane: self.pane,
+            history_epoch: self.history_epoch,
+            revision: self.revision,
             message,
         };
-        Self::admit(key, row, galley, gate, geometry)
+        Witness::admit(key, row, painted, self.quote_allowed)
+    }
+}
+
+pub(super) struct Witness<'a> {
+    key: RowKey,
+    row: &'a Message,
+    galley: &'a Arc<Galley>,
+    geometry: Geometry,
+    quote_allowed: bool,
+}
+impl<'a> Witness<'a> {
+    pub(super) fn current(
+        model: &'a crate::model::Model,
+        pane: Pane,
+        message: MessageId,
+        known_owner: Option<PeerId>,
+        painted: Painted<'a>,
+    ) -> Option<Self> {
+        let authority = PaneAuthority::current(model, pane, known_owner, painted.pass)?;
+        authority.witness(model.timelines.get(&authority.peer)?, message, painted)
     }
 
     fn admit(
         key: RowKey,
         row: &'a Message,
-        galley: &'a Arc<Galley>,
-        gate: FrameGate,
-        geometry: Geometry,
+        painted: Painted<'a>,
+        quote_allowed: bool,
     ) -> Option<Self> {
+        let Painted {
+            galley,
+            gate,
+            geometry,
+            ..
+        } = painted;
         (gate.allowed()
+            && key.scope.account.0 > 0
+            && key.scope.generation > 0
             && key.revision != 0
             && row.peer == key.peer
             && row.id == key.message
@@ -170,7 +237,7 @@ impl<'a> Witness<'a> {
             && galley.text() == row.text
             && geometry.origin.x.is_finite() && geometry.origin.y.is_finite()
             && galley.rect.translate(geometry.origin.to_vec2()).intersect(geometry.clip).is_positive())
-            .then_some(Self { key, row, galley, geometry })
+            .then_some(Self { key, row, galley, geometry, quote_allowed: quote_allowed && key.peer.0 > 0 })
     }
 
     /// The pointer must be inside the actual clipped text body. A caller
@@ -273,10 +340,13 @@ struct Drag {
     anchor: usize,
     end: usize,
     released: bool,
+    quote_allowed: bool,
 }
 impl Drag {
     fn current(&self, witness: &Witness<'_>) -> bool {
-        self.key == witness.key && self.galley.ptr_eq(&Arc::downgrade(witness.galley))
+        self.key == witness.key
+            && self.quote_allowed == witness.quote_allowed
+            && self.galley.ptr_eq(&Arc::downgrade(witness.galley))
     }
     fn bytes(&self) -> Range<usize> {
         self.anchor.min(self.end)..self.anchor.max(self.end)
@@ -390,6 +460,7 @@ impl Selection {
             anchor: at,
             end: at,
             released: false,
+            quote_allowed: witness.quote_allowed,
         });
         true
     }
@@ -468,7 +539,7 @@ impl Selection {
     pub(super) fn take_quote<'a>(&mut self, witness: &Witness<'a>) -> Option<Quote<'a>> {
         self.reconcile(Some(witness));
         let drag = self.drag.take()?;
-        if !drag.released {
+        if !drag.released || !drag.quote_allowed || !witness.quote_allowed {
             return None;
         }
         let bytes = drag.bytes();

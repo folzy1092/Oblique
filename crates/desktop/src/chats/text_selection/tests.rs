@@ -64,8 +64,16 @@ fn galley(ctx: &Context, value: &str, width: f32) -> Arc<Galley> {
     out.textures_delta.clear();
     result.unwrap()
 }
+fn painted(g: &Arc<Galley>) -> Painted<'_> {
+    Painted {
+        galley: g,
+        gate: gate(),
+        geometry: geometry(g),
+        pass: 1,
+    }
+}
 fn witness<'a>(k: RowKey, row: &'a Message, g: &'a Arc<Galley>) -> Witness<'a> {
-    Witness::admit(k, row, g, gate(), geometry(g)).unwrap()
+    Witness::admit(k, row, painted(g), true).unwrap()
 }
 fn point(g: &Galley, index: usize) -> Pos2 {
     g.pos_from_cursor(CCursor::new(index)).center() + geometry(g).origin.to_vec2()
@@ -159,10 +167,21 @@ fn current_row_gate_denies_hidden_protected_unknown_and_bad_text() {
             8 => gate.streamer = true,
             _ => unreachable!(),
         }
-        assert!(Witness::admit(key(), &row, &g, gate, geometry(&g)).is_none());
+        assert!(
+            Witness::admit(
+                key(),
+                &row,
+                Painted {
+                    gate,
+                    ..painted(&g)
+                },
+                true
+            )
+            .is_none()
+        );
     }
     let prefixed = galley(&ctx, "synthetic\nordinary", 500.);
-    assert!(Witness::admit(key(), &base, &prefixed, gate(), geometry(&prefixed)).is_none());
+    assert!(Witness::admit(key(), &base, painted(&prefixed), true).is_none());
     assert!(!allowed_chat(PeerId(-1), None));
     assert!(allowed_chat(PeerId(1), None));
     #[cfg(feature = "lab")]
@@ -172,7 +191,12 @@ fn current_row_gate_denies_hidden_protected_unknown_and_bad_text() {
             0..3,
             oblique_telegram::Style::Spoiler,
         )]);
-        assert!(Witness::admit(key(), &row, &g, gate(), geometry(&g)).is_none());
+        assert!(Witness::admit(key(), &row, painted(&g), true).is_none());
+        row.extra.marks = oblique_telegram::Marks::lab(vec![oblique_telegram::Mark::lab(
+            0..100,
+            oblique_telegram::Style::Bold,
+        )]);
+        assert!(Witness::admit(key(), &row, painted(&g), true).is_none());
     }
 }
 
@@ -213,7 +237,16 @@ fn stale_scope_pane_row_revision_allocation_or_clip_revokes() {
     assert!(state.release(&w));
     let mut clipped = geometry(&g);
     clipped.clip.set_left(clipped.clip.right() - 3.);
-    let w_clip = Witness::admit(key(), &row, &g, gate(), clipped).unwrap();
+    let w_clip = Witness::admit(
+        key(),
+        &row,
+        Painted {
+            geometry: clipped,
+            ..painted(&g)
+        },
+        true,
+    )
+    .unwrap();
     assert!(state.take_quote(&w_clip).is_none());
     assert!(state.begin_scalar(&w, 0));
     state.reconcile(None);
@@ -234,20 +267,32 @@ fn model_current_pane_and_repairing_revoke_without_network() {
     );
     let mut state = Selection::default();
     {
-        let w = Witness::current(&model, Pane::Primary, target, &g, gate(), geometry(&g)).unwrap();
+        let w =
+            Witness::current(&model, Pane::Primary, target, Some(PeerId(99)), painted(&g)).unwrap();
         assert!(state.begin_scalar(&w, 0));
         assert!(state.extend_scalar(&w, 2));
         assert!(state.release(&w));
     }
-    assert!(Witness::current(&model, Pane::Secondary, target, &g, gate(), geometry(&g)).is_none());
+    assert!(
+        Witness::current(
+            &model,
+            Pane::Secondary,
+            target,
+            Some(PeerId(99)),
+            painted(&g)
+        )
+        .is_none()
+    );
     model.ingest(model.scope, oblique_telegram::Event::Repairing);
     assert!(!model.online());
     state.reconcile(
-        Witness::current(&model, Pane::Primary, target, &g, gate(), geometry(&g)).as_ref(),
+        Witness::current(&model, Pane::Primary, target, Some(PeerId(99)), painted(&g)).as_ref(),
     );
     model.ingest(model.scope, oblique_telegram::Event::Auth(Auth::Authorized));
     assert!(model.waits_for(peer, target).is_some());
-    assert!(Witness::current(&model, Pane::Primary, target, &g, gate(), geometry(&g)).is_none());
+    assert!(
+        Witness::current(&model, Pane::Primary, target, Some(PeerId(99)), painted(&g)).is_none()
+    );
     assert!(state.drag.is_none());
 }
 
@@ -308,4 +353,63 @@ fn sticky_revocation_on_each_event_and_group_rights() {
         selection.before_event(&Event::Auth(Auth::Authorized));
         assert!(selection.take_quote(&w).is_none());
     }
+}
+
+#[test]
+fn pane_authority_is_pass_and_revision_scoped_and_quote_needs_known_other_person() {
+    let ctx = Context::default();
+    let mut model = crate::model::Model::new(key().scope);
+    crate::model::fixture::load(&mut model, 3, 5);
+    let peer = model.primary.unwrap();
+    let target = model.timelines[&peer].rows.back().unwrap().id;
+    let g = galley(
+        &ctx,
+        &model.timelines[&peer].rows.back().unwrap().text,
+        500.,
+    );
+    let mut selection = Selection::default();
+
+    for owner in [None, Some(peer), Some(PeerId(0))] {
+        let w = Witness::current(&model, Pane::Primary, target, owner, painted(&g)).unwrap();
+        assert!(selection.begin_scalar(&w, 0));
+        assert!(selection.extend_scalar(&w, 2));
+        assert!(selection.release(&w));
+        assert!(selection.highlight(&w).is_some());
+        assert!(selection.take_quote(&w).is_none()); // selection only, not a quote
+    }
+
+    let authority = PaneAuthority::current(&model, Pane::Primary, Some(PeerId(99)), 1).unwrap();
+    let timeline = model.timelines.get_mut(&peer).unwrap();
+    let w = authority.witness(timeline, target, painted(&g)).unwrap();
+    assert!(selection.begin_scalar(&w, 0));
+    assert!(selection.extend_scalar(&w, 2));
+    assert!(selection.release(&w));
+    assert!(selection.take_quote(&w).is_some());
+    assert!(
+        authority
+            .witness(
+                timeline,
+                target,
+                Painted {
+                    pass: 2,
+                    ..painted(&g)
+                }
+            )
+            .is_none()
+    );
+    timeline.shared_revision += 1;
+    assert!(authority.witness(timeline, target, painted(&g)).is_none());
+
+    let mut group_row = row("ordinary group");
+    let mut group_key = key();
+    group_key.peer = PeerId(-1);
+    group_row.peer = group_key.peer;
+    let group_galley = galley(&ctx, &group_row.text, 500.);
+    // Even an inconsistent caller cannot permit a negative/group peer to send.
+    let group = Witness::admit(group_key, &group_row, painted(&group_galley), true).unwrap();
+    assert!(selection.begin_scalar(&group, 0));
+    assert!(selection.extend_scalar(&group, 8));
+    assert!(selection.release(&group));
+    assert!(selection.highlight(&group).is_some());
+    assert!(selection.take_quote(&group).is_none());
 }
