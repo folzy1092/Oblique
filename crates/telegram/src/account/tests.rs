@@ -1013,6 +1013,7 @@ mod forward;
 mod history_cursor;
 mod mutations;
 mod mute;
+mod mute_change;
 mod notify_defaults;
 mod paging;
 mod peer_cache;

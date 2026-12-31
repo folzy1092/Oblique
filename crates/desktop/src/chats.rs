@@ -12,6 +12,7 @@ pub(crate) mod forward;
 mod inactive;
 pub(crate) mod indicators;
 mod markers;
+mod mute_menu;
 mod pending;
 pub(crate) mod poll;
 mod reaction_counts;
@@ -518,8 +519,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let stride = height + ui.spacing().item_spacing.y;
     let visible = ui.available_height().max(height);
     let mut picked = None;
+    let mut mute = None;
     let n = m.filtered.len();
-    let mut mutes = dialog_mute::Badges::new();
+    let mut mutes = dialog_mute::Badges::new(&m.clock);
     let rows = n + usize::from(m.page() != DialogPage::End);
     let salt = ("dialogs", m.scope, m.archived, m.dialog_filter());
     let mut dialogs_scroll_area = ScrollArea::vertical();
@@ -583,6 +585,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     if response.clicked() {
                         picked = Some((d.peer, response.clicked_by(egui::PointerButton::Primary)));
                     }
+                    let now = mutes.now();
+                    let notifies = m.mute_state(d, now);
+                    let muting = m.muting.contains_key(&d.peer);
                     response.context_menu(|ui| {
                         if ui
                             .button(if d.pinned {
@@ -611,6 +616,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                                 archived: !d.archived,
                             });
                             ui.close();
+                        }
+                        if let Some(change) = mute_menu::show(ui, notifies, muting, now) {
+                            mute = Some((d.peer, change));
                         }
                         let alongside = ui.button("Открыть рядом");
                         if alongside.clicked() {
@@ -729,6 +737,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     mutes.schedule(ui.ctx());
     // Capture the next frame's position, including input processed after painting.
     m.capture_dialog_anchor(scroll.state.clamped_offset().y, stride);
+    if let Some((peer, change)) = mute {
+        m.change_mute(peer, change);
+    }
     if let Some((peer, pointer)) = picked {
         if pointer {
             m.open(peer);
