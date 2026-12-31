@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Native, read-only pinned message bar for a visible chat pane. The existing
+//! typed worker supplies bounded admitted pin IDs. Desktop never fetches a
+//! preview automatically, never opens hidden data, and never mutates pins.
+use crate::{model::Model, streamer::Streamer, theme::Palette};
+use eframe::egui::{self, RichText, Ui};
+use oblique_telegram::{Auth, Command, GroupInfo, GroupKind, Kind, MessageId, PeerId};
+
+pub(crate) mod state;
+pub(crate) use state::{Bars, Demand, Failed, Key, Pane, Phase, Reply};
+
+/// Parent supplies physical pane visibility (not merely a stored split
+/// selection). Re-evaluate on route, resize and before worker snapshots.
+pub(crate) fn current_key(
+    model: &Model,
+    streamer: Streamer,
+    pane: Pane,
+    visible: bool,
+) -> Option<Key> {
+    if !visible
+        || model.auth != Auth::Authorized
+        || streamer.on()
+        || model.split_pick
+        || model.change.is_some()
+        || model.details.is_some()
+        || model.save_document.is_some()
+        || model.forward.is_some()
+        || model.shot.is_some()
+        || model.poll.is_some()
+        || model.removal.is_some()
+        || model.guard.pending.is_some()
+        || model.message_link.is_some()
+    {
+        return None;
+    }
+    let peer = match pane {
+        Pane::Primary => model.primary,
+        Pane::Secondary => model.secondary,
+    }?;
+    if model.group_unavailable(peer)
+        || model.removing(peer)
+        || model.closed_sharing.contains(&peer)
+        || !super::may_copy(model, peer)
+    {
+        return None;
+    }
+    let dialog = model.dialog(peer)?;
+    let hide = streamer.elsewhere(peer, dialog.group.as_deref());
+    if hide.name || hide.text {
+        return None;
+    }
+    // Forums/communities have independent topic pins. This adapter does not
+    // conflate them with the ordinary chat-wide pin projection.
+    if let Some(group) = dialog.group.as_deref()
+        && !matches!(group, GroupInfo::Active(g) if !g.protected && g.role.is_some() && !g.community
+            && matches!(g.kind, GroupKind::Group | GroupKind::Supergroup | GroupKind::Broadcast | GroupKind::Gigagroup))
+    {
+        return None;
+    }
+    let timeline = model.timelines.get(&peer)?;
+    Some(Key {
+        scope: model.scope,
+        pane,
+        peer,
+        history_epoch: timeline.history_epoch,
+    })
+}
+
+pub(crate) fn current_keys(
+    model: &Model,
+    streamer: Streamer,
+    visible: [bool; 2],
+) -> [Option<Key>; 2] {
+    [
+        current_key(model, streamer, Pane::Primary, visible[0]),
+        current_key(model, streamer, Pane::Secondary, visible[1]),
+    ]
+}
+
+/// No speculative content retrieval or cached previews. If the admitted
+/// worker pin is not in the currently authorized loaded history, display a
+/// neutral placeholder with no navigation button. The caller must recheck
+/// the same key and local row before passive selection.
+fn preview(model: &Model, streamer: Streamer, key: Key, message: MessageId) -> Option<String> {
+    if current_key(model, streamer, key.pane, true) != Some(key) {
+        return None;
+    }
+    let timeline = model.timelines.get(&key.peer)?;
+    let index = timeline
+        .rows
+        .binary_search_by_key(&message.0, |row| row.id.0)
+        .ok()?;
+    let row = timeline.rows.get(index)?;
+    if row.peer != key.peer
+        || row.id != message
+        || row.extra.protected
+        || row.extra.expires.is_some()
+        || row.extra.scheduled
+        || row.extra.marks.has_spoiler()
+        || matches!(row.extra.kind, Kind::Once { .. } | Kind::Service(_))
+    {
+        return None;
+    }
+    let text = row.uncovered();
+    let mut result = String::new();
+    for word in text.split_whitespace() {
+        if result.len() >= 512 {
+            break;
+        }
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        for ch in word.chars().filter(|ch| {
+            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }) {
+            if result.len() + ch.len_utf8() > 512 {
+                break;
+            }
+            result.push(ch);
+        }
+    }
+    if result.trim().is_empty() {
+        result = "Закреплённое сообщение".into();
+    }
+    Some(result)
+}
+
+/// Revalidation hook for the parent when consuming Navigate. Never call
+/// Open/Find solely from a stale row or a stored result count.
+pub(crate) fn can_navigate(
+    model: &Model,
+    streamer: Streamer,
+    key: Key,
+    message: MessageId,
+    visible: bool,
+) -> bool {
+    current_key(model, streamer, key.pane, visible) == Some(key)
+        && preview(model, streamer, key, message).is_some()
+}
+
+/// Queue exact weak-lease commands. Close already dropped the strong lease;
+/// no action in this path can request history, send a read or mutate pins.
+fn queue(model: &mut Model, demand: Demand) {
+    let command = match demand {
+        Demand::Read {
+            key,
+            request,
+            ticket,
+        } => Command::ReadPins {
+            scope: key.scope,
+            pane: key.pane.wire(),
+            request,
+            peer: key.peer,
+            ticket,
+        },
+        Demand::Close {
+            key,
+            request,
+            ticket,
+        } => Command::ClosePins {
+            scope: key.scope,
+            pane: key.pane.wire(),
+            request,
+            peer: key.peer,
+            ticket,
+        },
+        Demand::Navigate { .. } => return,
+    };
+    model.commands.push(command);
+}
+
+fn queue_all(model: &mut Model, demands: Vec<Demand>) {
+    for demand in demands {
+        queue(model, demand);
+    }
+}
+
+pub(crate) fn close_all(model: &mut Model) {
+    let demands = model.pinned_bars.close_all();
+    queue_all(model, demands);
+}
+
+pub(crate) fn deleted(model: &mut Model, peer: Option<PeerId>, ids: &[MessageId]) {
+    let demands = model.pinned_bars.deleted(model.scope, peer, ids);
+    queue_all(model, demands);
+}
+
+pub(crate) fn invalidate(model: &mut Model, peer: Option<PeerId>) {
+    let demands = model.pinned_bars.invalidate(model.scope, peer);
+    queue_all(model, demands);
+}
+
+/// Use actual physical pane visibility after layout; before poll compare
+/// prior painted pane identities and revoke secondary on any viewport resize.
+pub(crate) fn reconcile_model(model: &mut Model, streamer: Streamer, visible: [bool; 2]) {
+    let keys = current_keys(model, streamer, visible);
+    let commands = model.pinned_bars.reconcile(keys);
+    queue_all(model, commands);
+}
+
+pub(crate) fn viewport_width(ctx: &egui::Context) -> f32 {
+    ctx.input(|i| i.viewport().inner_rect.map(|r| r.width()))
+        .unwrap_or_else(|| ctx.content_rect().width())
+}
+
+pub(crate) fn reconcile_before_poll(model: &mut Model, streamer: Streamer, width: f32) {
+    if let Some(close) = model.pinned_bars.reconcile_width(width) {
+        queue(model, close);
+    }
+    let visible = [
+        model.drawn[0].is_some() && model.drawn[0] == model.primary,
+        model.drawn[1].is_some() && model.drawn[1] == model.secondary,
+    ];
+    reconcile_model(model, streamer, visible);
+}
+
+/// Model only accepts pane snapshots from the authenticated worker. The App
+/// revoked leases for streamer/lock/hidden states before polling. Recheck
+/// the actual prior drawn pane and current route/rights/epoch here.
+fn event_key(model: &Model, pane: u8, peer: PeerId) -> Option<Key> {
+    let pane = Pane::from_wire(pane)?;
+    let visible = model.drawn[usize::from(pane.wire())] == Some(peer);
+    current_key(model, Streamer::default(), pane, visible).filter(|key| key.peer == peer)
+}
+
+pub(crate) fn receive(model: &mut Model, reply: Reply) {
+    let key = event_key(model, reply.pane, reply.peer);
+    if let Some(close) = model.pinned_bars.reply(key, reply) {
+        queue(model, close);
+    }
+}
+
+pub(crate) fn failed(model: &mut Model, event: Failed) {
+    let key = event_key(model, event.pane, event.peer);
+    if let Some(close) = model.pinned_bars.failed(key, event) {
+        queue(model, close);
+    }
+}
+
+/// Actual UI selection: only a current known local row. Use existing
+/// history jump (passive, no context RPC and no read). The selected pin and
+/// request are checked again against the current pane, not a prior paint.
+pub(crate) fn dispatch(
+    ctx: &egui::Context,
+    model: &mut Model,
+    streamer: Streamer,
+    demand: Demand,
+    visible: bool,
+) {
+    match demand {
+        Demand::Navigate {
+            key,
+            request,
+            message,
+        } => {
+            if !super::global_search::privacy_lost(ctx)
+                && can_navigate(model, streamer, key, message, visible)
+                && matches!(model.pinned_bars.navigate(key,true,|id| id==message),Some(Demand::Navigate{request:r,message:m,..}) if r==request && m==message)
+                && let Some(t) = model.timelines.get_mut(&key.peer)
+            {
+                super::show_row(ctx, t, key.scope, key.peer, message);
+            }
+        }
+        other => queue(model, other),
+    }
+}
+
+/// Offline lab only: synthetic confirmed IDs from the current fixture rows.
+/// Production always uses the typed worker; no fallback to local pin inference.
+#[cfg(feature = "lab")]
+pub(crate) fn fixture_ids(model: &Model, pane: u8, peer: PeerId) -> Option<Vec<MessageId>> {
+    let key = event_key(model, pane, peer)?;
+    let t = model.timelines.get(&peer)?;
+    Some(
+        t.rows
+            .iter()
+            .rev()
+            .filter(|row| preview(model, Streamer::default(), key, row.id).is_some())
+            .take(3)
+            .map(|row| row.id)
+            .collect(),
+    )
+}
+
+/// Call in the actual visible pane after its heading, before history layout.
+/// The closed state has one explicit entry. Paint, updates, reconnects and
+/// switching selection never issue ReadPins. A caller submits returned
+/// demand only under its exact scope/pane. Root also reconciles both panes
+/// before poll and closes all on sticky window/lock/streamer boundaries.
+pub(crate) fn panel(
+    ui: &mut Ui,
+    model: &Model,
+    p: Palette,
+    bars: &mut Bars,
+    pane: Pane,
+    visible: bool,
+) -> Vec<Demand> {
+    let visible = visible && !super::global_search::privacy_lost(ui.ctx());
+    let Some(key) = current_key(model, p.streamer, pane, visible) else {
+        return bars.close(pane).into_iter().collect();
+    };
+    let mut demands = Vec::new();
+    if bars.is_open(pane) && bars.shown(key, true).is_none() {
+        demands.extend(bars.close(pane));
+        // A route change closes the previous bar. No implicit open here.
+        return demands;
+    }
+    if !bars.is_open(pane) {
+        let button = egui::Button::new("Закреплённые сообщения")
+            .fill(p.panel)
+            .corner_radius(p.round);
+        if ui.add(button).clicked() {
+            demands.extend(bars.open(key, true));
+            bars.note_width(key, viewport_width(ui.ctx()));
+        }
+        return demands;
+    }
+
+    let Some(shown) = bars.shown(key, true) else {
+        return demands;
+    };
+    let (phase, complete, selected, count, error) = (
+        shown.phase,
+        shown.complete,
+        shown.selected,
+        shown.ids.map_or(0, |ids| ids.len()),
+        shown.error,
+    );
+    let id = shown.ids.and_then(|ids| ids.get(selected)).copied();
+    let current_preview = id.and_then(|id| preview(model, p.streamer, key, id));
+
+    let mut close = false;
+    let mut refresh = false;
+    let mut previous = false;
+    let mut next = false;
+    let mut navigate = false;
+    p.panel_frame(7).corner_radius(10).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Закреплённые").strong().color(p.text));
+            close = ui.small_button("Закрыть").clicked();
+            if phase == Phase::Loading {
+                ui.spinner();
+            }
+        });
+        match phase {
+            Phase::Loading => {
+                ui.weak("Загрузка закреплённых…");
+            }
+            Phase::Unknown => {
+                ui.weak("Список неизвестен");
+            }
+            Phase::NeedsRefresh => {
+                ui.weak("Закрепления изменились. Обновите список");
+            }
+            Phase::Failed => {
+                ui.colored_label(p.danger, "Не удалось получить закреплённые");
+                if let Some(error) = error {
+                    ui.weak(crate::errors::network(error));
+                }
+            }
+            Phase::Ready if count == 0 && complete => {
+                ui.weak("Закреплённых сообщений нет");
+            }
+            Phase::Ready if count == 0 => {
+                ui.weak("Неполный список: доступные закрепления не найдены");
+            }
+            Phase::Ready => {
+                ui.horizontal_wrapped(|ui| {
+                    if count > 1 {
+                        previous = ui
+                            .add_enabled(selected > 0, egui::Button::new("Назад").small())
+                            .clicked();
+                        next = ui
+                            .add_enabled(selected + 1 < count, egui::Button::new("Далее").small())
+                            .clicked();
+                        ui.weak(if complete {
+                            format!("{} из {}", selected + 1, count)
+                        } else {
+                            format!("{} из {} доступных", selected + 1, count)
+                        });
+                    }
+                    if !complete {
+                        ui.weak("Неполный список");
+                    }
+                });
+                if let Some(text) = &current_preview {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).color(p.text))
+                            .truncate()
+                            .selectable(false),
+                    );
+                    navigate = ui.small_button("Перейти").clicked();
+                } else {
+                    ui.weak("Закреплённое сообщение не загружено или недоступно");
+                }
+            }
+        }
+        if phase != Phase::Loading {
+            refresh = ui.small_button("Обновить").clicked();
+        }
+    });
+    // One explicit operation wins. A close/refresh cannot fall through to a
+    // stale navigation after changing the visible panel in the same frame.
+    if close {
+        demands.extend(bars.close(pane));
+        ui.ctx().request_repaint();
+    } else if refresh {
+        demands.extend(bars.refresh(key, true));
+        bars.note_width(key, viewport_width(ui.ctx()));
+    } else if previous {
+        let _ = bars.select(key, true, selected.saturating_sub(1));
+        ui.ctx().request_repaint();
+    } else if next {
+        let _ = bars.select(key, true, selected + 1);
+        ui.ctx().request_repaint();
+    } else if navigate {
+        demands.extend(bars.navigate(key, true, |id| {
+            can_navigate(model, p.streamer, key, id, visible)
+        }));
+    }
+    demands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Theme;
+    use oblique_telegram::{AccountId, PeerId, Scope};
+
+    fn model() -> Model {
+        let mut m = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        crate::model::fixture::load(&mut m, 3, 10);
+        m
+    }
+
+    fn draw(
+        ctx: &egui::Context,
+        model: &Model,
+        p: Palette,
+        bars: &mut Bars,
+    ) -> (Vec<Demand>, Vec<String>) {
+        let mut demands = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(360., 480.),
+                )),
+                ..Default::default()
+            },
+            |ui| demands.extend(panel(ui, model, p, bars, Pane::Primary, true)),
+        );
+        let labels = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        (demands, labels)
+    }
+
+    #[test]
+    fn current_pane_row_scope_and_privacy_required() {
+        let mut m = model();
+        let streamer = Streamer::default();
+        let key = current_key(&m, streamer, Pane::Primary, true).unwrap();
+        assert!(can_navigate(&m, streamer, key, MessageId(1), true));
+        assert!(!can_navigate(&m, streamer, key, MessageId(100), true));
+        assert!(!can_navigate(&m, streamer, key, MessageId(1), false));
+        m.timelines
+            .get_mut(&PeerId(1))
+            .unwrap()
+            .rows
+            .front_mut()
+            .unwrap()
+            .extra
+            .protected = true;
+        assert!(!can_navigate(&m, streamer, key, MessageId(1), true));
+        m.timelines
+            .get_mut(&PeerId(1))
+            .unwrap()
+            .rows
+            .front_mut()
+            .unwrap()
+            .extra
+            .protected = false;
+        m.timelines.get_mut(&PeerId(1)).unwrap().history_epoch += 1;
+        assert!(!can_navigate(&m, streamer, key, MessageId(1), true));
+        let mut streamer = streamer;
+        streamer.set(crate::streamer::MODE, true);
+        assert!(current_key(&m, streamer, Pane::Primary, true).is_none());
+    }
+
+    #[test]
+    fn actual_model_commands_leases_and_scope_invalidation() {
+        let mut m = model();
+        m.drawn = [Some(PeerId(1)), None];
+        let key = current_key(&m, Streamer::default(), Pane::Primary, true).unwrap();
+        let demands = m.pinned_bars.open(key, true);
+        let ctx = egui::Context::default();
+        for demand in demands {
+            dispatch(&ctx, &mut m, Streamer::default(), demand, true);
+        }
+        let Some(command) = m.commands.pop() else {
+            panic!("no command")
+        };
+        let Command::ReadPins {
+            scope,
+            pane,
+            request,
+            peer,
+            ref ticket,
+        } = command
+        else {
+            panic!("not pins")
+        };
+        assert_eq!(ticket.strong_count(), 1);
+        m.ingest(
+            scope,
+            oblique_telegram::Event::Pins {
+                scope,
+                pane,
+                request,
+                peer,
+                ids: Some(vec![MessageId(1)]),
+                complete: true,
+                needs_refresh: false,
+            },
+        );
+        assert_eq!(
+            m.pinned_bars.shown(key, true).unwrap().ids.unwrap(),
+            &[MessageId(1)]
+        );
+        m.ingest(
+            scope,
+            oblique_telegram::Event::Pins {
+                scope,
+                pane,
+                request,
+                peer,
+                ids: None,
+                complete: false,
+                needs_refresh: true,
+            },
+        );
+        assert!(m.pinned_bars.shown(key, true).unwrap().ids.is_none());
+        assert_eq!(ticket.strong_count(), 0);
+        assert!(matches!(m.commands.pop(),Some(Command::ClosePins{request:r,..}) if r>request));
+    }
+
+    #[test]
+    fn actual_panel_renders_only_known_preview_and_neutral_placeholder() {
+        let mut m = model();
+        m.timelines
+            .get_mut(&PeerId(1))
+            .unwrap()
+            .rows
+            .front_mut()
+            .unwrap()
+            .text = "synthetic pinned preview".into();
+        let p = Theme::default().palette(false);
+        let key = current_key(&m, p.streamer, Pane::Primary, true).unwrap();
+        let ctx = egui::Context::default();
+        let mut bars = Bars::default();
+        let (demands, _) = draw(&ctx, &m, p, &mut bars);
+        assert!(demands.is_empty(), "closed panel must not auto-read");
+        let commands = bars.open(key, true);
+        let [Demand::Read { request, .. }] = commands.as_slice() else {
+            panic!("no request")
+        };
+        assert!(
+            bars.reply(
+                Some(key),
+                Reply {
+                    scope: key.scope,
+                    pane: key.pane.wire(),
+                    request: *request,
+                    peer: key.peer,
+                    ids: Some(vec![MessageId(1), MessageId(100)]),
+                    complete: false,
+                    needs_refresh: false
+                }
+            )
+            .is_none()
+        );
+        let (demands, labels) = draw(&ctx, &m, p, &mut bars);
+        assert!(demands.is_empty());
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("synthetic pinned preview"))
+        );
+        assert!(bars.select(key, true, 1));
+        let (demands, labels) = draw(&ctx, &m, p, &mut bars);
+        assert!(demands.is_empty());
+        assert!(labels.iter().any(|label| label.contains("не загружено")));
+        assert!(
+            labels
+                .iter()
+                .all(|label| !label.contains("synthetic pinned preview") && label != "Перейти")
+        );
+    }
+}

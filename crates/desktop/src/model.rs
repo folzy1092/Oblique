@@ -437,6 +437,7 @@ pub struct Model {
     pub new_channel: new_channel::NewChannel,
     pub invite: invite::Invite,
     pub(crate) global_search: crate::chats::global_search::Search,
+    pub(crate) pinned_bars: crate::chats::pinned_bar::Bars,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -529,6 +530,7 @@ impl Model {
             new_channel: Default::default(),
             invite: Default::default(),
             global_search: Default::default(),
+            pinned_bars: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -1505,6 +1507,9 @@ impl Model {
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
+            if self.pinned_bars.contains(scope, row.peer, row.id) {
+                crate::chats::pinned_bar::invalidate(self, Some(row.peer));
+            }
         }
         match event {
             Event::PollViewed { request, result } => {
@@ -1518,6 +1523,7 @@ impl Model {
                 }
                 if auth != Auth::Authorized {
                     let _ = self.global_search.close();
+                    let _ = self.pinned_bars.close_all();
                     self.sync_delayed = false;
                     self.muting.clear();
                     self.marking.clear();
@@ -1734,6 +1740,7 @@ impl Model {
                 for (peer, closed) in chats {
                     if closed {
                         self.closed_sharing.insert(peer);
+                        crate::chats::pinned_bar::invalidate(self, Some(peer));
                         if let Some(cancel) = self.global_search.revoke_peer(scope, peer) {
                             crate::chats::global_search::dispatch(
                                 self,
@@ -1897,6 +1904,10 @@ impl Model {
                 let single = changes.len() == 1;
                 let mut refilter = false;
                 for (peer, info) in changes {
+                    if !matches!(&*info, oblique_telegram::GroupInfo::Active(g) if !g.protected && g.role.is_some() && !g.community && matches!(g.kind,oblique_telegram::GroupKind::Group|oblique_telegram::GroupKind::Supergroup|oblique_telegram::GroupKind::Broadcast|oblique_telegram::GroupKind::Gigagroup))
+                    {
+                        crate::chats::pinned_bar::invalidate(self, Some(peer));
+                    }
                     let Some(&index) = self.indices.get(&peer) else {
                         continue;
                     };
@@ -1959,6 +1970,7 @@ impl Model {
             }
             Event::HistoryReset { peer } => {
                 crate::chats::global_search::cancel(self);
+                crate::chats::pinned_bar::invalidate(self, peer);
                 if let Some(peer) = peer {
                     self.want_chat(peer, None);
                 }
@@ -2034,6 +2046,42 @@ impl Model {
                     self, scope, search, request, error, retryable,
                 );
             }
+            Event::Pins {
+                scope,
+                pane,
+                request,
+                peer,
+                ids,
+                complete,
+                needs_refresh,
+            } => crate::chats::pinned_bar::receive(
+                self,
+                crate::chats::pinned_bar::Reply {
+                    scope,
+                    pane,
+                    request,
+                    peer,
+                    ids,
+                    complete,
+                    needs_refresh,
+                },
+            ),
+            Event::PinsFailed {
+                scope,
+                pane,
+                request,
+                peer,
+                error,
+            } => crate::chats::pinned_bar::failed(
+                self,
+                crate::chats::pinned_bar::Failed {
+                    scope,
+                    pane,
+                    request,
+                    peer,
+                    error,
+                },
+            ),
             Event::Answered {
                 request,
                 peer,
@@ -2175,6 +2223,7 @@ impl Model {
                 }
             }
             Event::Deleted { peer, ids } => {
+                crate::chats::pinned_bar::deleted(self, peer, &ids);
                 if let Some(cancel) = self.global_search.deleted(scope, peer, &ids) {
                     crate::chats::global_search::dispatch(
                         self,

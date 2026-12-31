@@ -23,6 +23,7 @@ mod mute_menu;
 pub(crate) mod older;
 mod pending;
 pub(crate) mod photo;
+pub(crate) mod pinned_bar;
 pub(crate) mod poll;
 mod presence;
 mod reaction_counts;
@@ -2142,6 +2143,22 @@ fn pane(
                     m.find(peer, crate::model::Find::First);
                 }
             }
+            let pane = if secondary {
+                pinned_bar::Pane::Secondary
+            } else {
+                pinned_bar::Pane::Primary
+            };
+            let visible = if secondary {
+                m.secondary == Some(peer)
+            } else {
+                m.primary == Some(peer)
+            };
+            let mut bars = std::mem::take(&mut m.pinned_bars);
+            let demands = pinned_bar::panel(ui, m, p, &mut bars, pane, visible);
+            m.pinned_bars = bars;
+            for demand in demands {
+                pinned_bar::dispatch(ui.ctx(), m, p.streamer, demand, visible);
+            }
         });
     let padding = indicators::composer_padding(p);
     let frame = Frame::new().fill(p.surface).inner_margin(9);
@@ -2493,6 +2510,7 @@ pub fn render(
                 route = rail(ui, m, p, s);
             });
         if compact {
+            pinned_bar::close_all(m);
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.low).inner_margin(8))
                 .show(ui, |ui| list(ui, m, s, p, keys.reveal));
@@ -2507,6 +2525,7 @@ pub fn render(
             .show(ui, |ui| list(ui, m, s, p, keys.reveal));
     }
     let Some(peer) = m.primary else {
+        pinned_bar::close_all(m);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.surface))
             .show(ui, |ui| {
@@ -2517,6 +2536,8 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
+    let pinned_visible = [active, active && split && m.secondary.is_some()];
+    pinned_bar::reconcile_model(m, p.streamer, pinned_visible);
     if active && m.auth == oblique_telegram::Auth::Authorized {
         let direct = |peer: &PeerId| m.dialog(*peer).is_some_and(|d| d.group.is_none());
         let visible = m.primary.filter(direct);
