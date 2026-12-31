@@ -11,6 +11,7 @@ use oblique_telegram::PeerId;
 pub mod invite;
 #[cfg(feature = "lab")]
 pub mod lab;
+mod new_channel;
 pub mod new_group;
 mod search;
 #[cfg(test)]
@@ -43,12 +44,19 @@ pub fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     if m.new_group.step() != Step::Closed {
         return new_group::show(ui, m, p);
     }
+    if m.new_channel.step() != crate::model::new_channel::Step::Closed {
+        return new_channel::show(ui, m, p);
+    }
     // The requested chat has arrived and nothing else was chosen since.
     let ready = m.contacts.take_ready().or_else(|| m.new_group.take_ready());
+    let ready = ready.or_else(|| m.new_channel.take_ready());
     let mut choice = ready.map(Choice::Open);
     ui.heading("Контакты");
     let top = ui.cursor().top();
-    new_group::button(ui, m, p);
+    ui.columns(2, |ui| {
+        new_group::button(&mut ui[0], m, p);
+        new_channel::button(&mut ui[1], m, p);
+    });
     if let Some((peer, error)) = m.contacts.refused() {
         let error = crate::errors::network(error);
         ui.colored_label(p.danger, format!("Не удалось открыть чат. {error}"));

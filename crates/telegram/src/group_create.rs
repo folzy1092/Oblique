@@ -76,28 +76,37 @@ impl GroupCreation {
     }
 }
 
-/// The name as it is sent, or `None` if there is nothing to send. Like
-/// MawGram, breaks and control characters become spaces and the ends are
-/// trimmed. An invisible name is no name.
+/// The name as it is sent, or `None` if there is nothing to send. An invisible
+/// name is no name.
 pub fn group_title(typed: &str) -> Option<String> {
+    let mut title = cleaned(typed, false);
+    if (1..=MAX_GROUP_TITLE).contains(&title.chars().count()) {
+        return Some(title);
+    }
+    title.zeroize();
+    None
+}
+
+/// Like MawGram, breaks and control characters become spaces and the ends are
+/// trimmed. Only a text of several `lines` keeps its line feeds.
+pub(crate) fn cleaned(typed: &str, lines: bool) -> String {
     let blank = |ch: char| {
         ch.is_whitespace()
             || matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
                 | '\u{2060}'..='\u{2069}' | '\u{feff}')
     };
-    let mut title: String = typed
+    let mut text: String = typed
         .chars()
         .filter(|ch| *ch != '\r')
         .map(|ch| match ch {
+            '\n' if lines => ch,
             '\u{2028}' | '\u{2029}' => ' ',
             ch if ch.is_control() => ' ',
             ch => ch,
         })
         .collect();
-    let kept = title.trim_matches(blank);
-    let result =
-        (!kept.is_empty() && kept.chars().count() <= MAX_GROUP_TITLE).then(|| kept.to_owned());
-    title.zeroize();
+    let result = text.trim_matches(blank).to_owned();
+    text.zeroize();
     result
 }
 
@@ -199,7 +208,6 @@ fn accept(
         return None;
     };
     let peer: e::Peer = t::PeerChat { chat_id: chat.id }.into();
-    let row = chats::peer_id(&peer).ok()?;
     chat.title = match group_title(&chat.title) {
         Some(confirmed) => confirmed,
         None => title.to_owned(),
@@ -224,13 +232,31 @@ fn accept(
     {
         return None;
     }
+    // The socket copy brings the people. A row of a group has no use for them.
+    // An ordinary group has no update box of its own, so none is passed on.
+    Some(NewGroup {
+        dialog: row(wire, chats, message, None, &mut MessageBoxes::new())?,
+        missing: missing(people, answer.missing_invitees),
+    })
+}
+
+/// The chat list row of a chat which this account has just created, with the
+/// message about it. `pts` is the position of this message in a channel.
+pub(crate) fn row(
+    wire: &Wire,
+    chats: Vec<e::Chat>,
+    message: t::MessageService,
+    pts: Option<i32>,
+    boxes: &mut MessageBoxes,
+) -> Option<Dialog> {
+    let row = chats::peer_id(&message.peer_id).ok()?;
     let page = t::messages::Dialogs {
         dialogs: vec![
             t::Dialog {
                 pinned: false,
                 unread_mark: false,
                 view_forum_as_messages: false,
-                peer,
+                peer: message.peer_id.clone(),
                 top_message: message.id,
                 read_inbox_max_id: message.id,
                 read_outbox_max_id: message.id,
@@ -239,7 +265,7 @@ fn accept(
                 unread_reactions_count: 0,
                 unread_poll_votes_count: 0,
                 notify_settings: defaults().into(),
-                pts: None,
+                pts,
                 draft: None,
                 folder_id: None,
                 ttl_period: None,
@@ -248,16 +274,10 @@ fn accept(
         ],
         messages: vec![message.into()],
         chats,
-        // The socket copy brings the people. A row of a group has no use for them.
         users: Vec::new(),
     };
-    // An ordinary group has no update box of its own, so none is passed on.
-    let rows = chats::project_dialogs(wire, false, true, page, &mut MessageBoxes::new());
-    let dialog = rows.ok()?.0.pop().filter(|dialog| dialog.peer == row)?;
-    Some(NewGroup {
-        dialog,
-        missing: missing(people, answer.missing_invitees),
-    })
+    let rows = chats::project_dialogs(wire, false, true, page, boxes);
+    rows.ok()?.0.pop().filter(|dialog| dialog.peer == row)
 }
 
 fn created(message: e::Message) -> Option<t::MessageService> {

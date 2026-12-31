@@ -243,7 +243,7 @@ fn go_back(m: &mut Model, press: Press) {
     }
 }
 
-fn ways_back(ui: &mut Ui, settled: bool) -> Option<Press> {
+pub(super) fn ways_back(ui: &mut Ui, settled: bool) -> Option<Press> {
     let back = pressed(&ui.button("Назад"));
     let cancel = pressed(&ui.button("Отмена"));
     match (settled, back, cancel) {
