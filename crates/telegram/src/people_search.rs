@@ -174,6 +174,7 @@ async fn find(
         return Err(Failure::Unsupported);
     }
     wire.faces.learn(&reply.users, &reply.chats);
+    wire.signed.learn(&reply.chats);
     let peer = chats::peer_id(&reply.peer).map_err(unreadable)?;
     // Exactly one record of the answered peer, which has the requested name.
     let found = match &reply.peer {

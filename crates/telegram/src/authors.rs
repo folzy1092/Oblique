@@ -7,8 +7,7 @@ use crate::{Author, Brief, Byline, MessageId, PeerId, Portrait, RowEnd, chats::p
 use grammers_client::tl::{enums as e, types as t};
 use grammers_session::updates::UpdatesLike;
 use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::Arc,
 };
@@ -31,34 +30,6 @@ pub(crate) struct Names {
     /// The people of packets with a service message. It can wait in the message
     /// box until a later packet, which describes others.
     packets: HashMap<(PeerId, i32), Arc<[Named]>>,
-    /// What the latest answers say about channels, until the account worker
-    /// collects it: whether they show who writes.
-    channels: HashMap<PeerId, bool>,
-}
-
-/// The channels which have shown who writes their posts. The window can hold
-/// such posts longer than a connection, so this outlives the names.
-#[derive(Default)]
-pub(crate) struct Signed(RefCell<HashSet<PeerId>>);
-
-impl Signed {
-    /// Those which have stopped.
-    pub(crate) fn answer(&self, names: &mut Names) -> Option<crate::Event> {
-        let mut signed = self.0.borrow_mut();
-        let mut stopped = vec![];
-        for (channel, shows) in std::mem::take(&mut names.channels) {
-            if shows {
-                signed.insert(channel);
-            } else if signed.remove(&channel) {
-                stopped.push((channel, names.who(Some(channel), None)));
-            }
-        }
-        (!stopped.is_empty()).then_some(crate::Event::Unsigned(stopped))
-    }
-
-    pub(crate) fn clear(&self) {
-        self.0.take();
-    }
 }
 
 /// A person and the name.
@@ -123,14 +94,6 @@ impl Names {
             };
             if let Some(id) = chat_id(chat) {
                 self.add(id, title, "", color, profiles);
-                let broadcast = match chat {
-                    e::Chat::Channel(c) => c.broadcast,
-                    e::Chat::ChannelForbidden(c) => c.broadcast,
-                    _ => false,
-                };
-                if broadcast {
-                    self.channels.insert(id, profiles);
-                }
             }
         }
     }
@@ -145,11 +108,7 @@ impl Names {
         profiles: bool,
     ) {
         if self.known.len() < LIMIT || self.known.contains_key(&id) {
-            let color = match color {
-                Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
-                _ => None,
-            };
-            let color = color.unwrap_or_else(|| default_color(id));
+            let color = name_color(id, color);
             let name = clean(name);
             let first = if name.starts_with(first) { first } else { "" };
             let first = bytes(if first.is_empty() { &name } else { first });
@@ -511,6 +470,29 @@ fn channel(id: i64) -> Result<PeerId, crate::Failure> {
 }
 
 /// Data::DecideColorIndex works on the ID without the chat type.
+fn name_color(id: PeerId, color: Option<&e::PeerColor>) -> u8 {
+    let color = match color {
+        Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
+        _ => None,
+    };
+    color.unwrap_or_else(|| default_color(id))
+}
+
+/// A channel as the author of its own posts.
+pub(crate) fn channel_author(chat: &e::Chat) -> Option<(PeerId, Author)> {
+    let (title, color) = match chat {
+        e::Chat::Channel(c) => (&c.title, c.color.as_ref()),
+        e::Chat::ChannelForbidden(c) => (&c.title, None),
+        _ => return None,
+    };
+    let id = chat_id(chat)?;
+    let author = Author {
+        name: clean(title).into(),
+        color: name_color(id, color),
+    };
+    Some((id, author))
+}
+
 fn default_color(id: PeerId) -> u8 {
     let bare = match id.0 {
         id if id >= 0 => id,
