@@ -144,7 +144,48 @@ impl Panel {
         }
     }
 
-    pub(crate) fn admits(&mut self, current: Option<Target>, action: &Action) -> bool {
+    /// Check the immutable backend input before polling worker events, again
+    /// before painting, and before dispatch. An earlier widget may have consumed
+    /// mutable events; cancellation must still revoke the weak consent lease.
+    pub(crate) fn sync_input(&mut self, ctx: &egui::Context, current: Option<Target>) -> bool {
+        let focused_root = ctx.input(|i| {
+            let raw = &i.raw;
+            raw.viewport_id == egui::ViewportId::ROOT
+                && raw.focused
+                && i.focused
+                && raw.viewports.get(&egui::ViewportId::ROOT).is_some_and(|v| {
+                    v.focused != Some(false) && v.visible() != Some(false) && !v.close_requested()
+                })
+                && !raw.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::WindowFocused(false)
+                            | egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                ..
+                            }
+                    )
+                })
+        });
+        if !focused_root {
+            self.close();
+            return false;
+        }
+        self.sync(current);
+        true
+    }
+
+    pub(crate) fn admits(
+        &mut self,
+        ctx: &egui::Context,
+        current: Option<Target>,
+        action: &Action,
+    ) -> bool {
+        self.sync_input(ctx, current) && self.admit_current(current, action)
+    }
+
+    fn admit_current(&mut self, current: Option<Target>, action: &Action) -> bool {
         self.sync(current);
         self.open.as_ref().is_some_and(|p| match action {
             Action::Inspect(w) => p.matches(w) && p.phase == Phase::Inspecting,
@@ -236,24 +277,15 @@ impl Panel {
         ctx: &egui::Context,
         current: Option<(Target, &str)>,
     ) -> Option<Action> {
-        if ctx.input(|i| {
-            !i.focused
-                || i.viewport().close_requested()
-                || i.key_pressed(egui::Key::Escape)
-                || i.events
-                    .iter()
-                    .any(|e| matches!(e, egui::Event::WindowFocused(false)))
-        }) {
-            self.close();
+        let target = current.map(|(t, _)| t);
+        if !self.sync_input(ctx, target) {
             return None;
         }
-        let target = current.map(|(t, _)| t);
-        self.sync(target);
         let quiet = ctx.input(|i| {
             !i.pointer.any_down()
                 && !i.key_down(egui::Key::Space)
                 && !i.key_down(egui::Key::Enter)
-                && !i.events.iter().any(|e| {
+                && !i.raw.events.iter().any(|e| {
                     matches!(
                         e,
                         egui::Event::PointerButton { .. } | egui::Event::Key { .. }
@@ -270,7 +302,8 @@ impl Panel {
         let armed = p.armed;
         let t = p.target;
         let repeat = ctx.input(|i| {
-            i.events
+            i.raw
+                .events
                 .iter()
                 .any(|e| matches!(e, egui::Event::Key { repeat: true, .. }))
         });
@@ -390,7 +423,7 @@ mod tests {
         }
         assert!(p.open(t, None).is_none());
         let w = start(&mut p, t);
-        assert!(p.admits(Some(t), &Action::Inspect(w.clone())));
+        assert!(p.admit_current(Some(t), &Action::Inspect(w.clone())));
         assert!(
             w.target.current().scope == t.scope && w.target.current().revision == t.row_revision
         );
@@ -426,9 +459,9 @@ mod tests {
             assert!(p.confirm(Some(t)).is_none());
             p.open.as_mut().unwrap().armed = true;
             let act = p.confirm(Some(t)).unwrap();
-            assert!(p.admits(Some(t), &act));
+            assert!(p.admit_current(Some(t), &act));
             p.sync(changed);
-            assert!(!p.admits(Some(t), &act));
+            assert!(!p.admit_current(Some(t), &act));
             assert_eq!(w.lease.strong_count(), 0);
             p.finished(Some(t), &w, Some(Standing::Open));
             assert!(p.open.is_none());
@@ -456,7 +489,7 @@ mod tests {
                     Phase::Unknown
                 };
                 assert!(p.open.as_ref().unwrap().phase == expected);
-                assert!(!p.admits(Some(t), &act));
+                assert!(!p.admit_current(Some(t), &act));
                 let Some(Action::Inspect(new)) = p.inspect_again(Some(t)) else {
                     panic!()
                 };
@@ -502,6 +535,7 @@ mod tests {
                 |ui| {
                     if let Some(a) = p.show(ui.ctx(), Some((t, "Тестовый контакт")))
                     {
+                        assert!(p.admits(ui.ctx(), Some(t), &a));
                         out.push(a);
                     }
                 },
@@ -553,5 +587,114 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_eq!(w.lease.strong_count(), 0);
         assert!(p.open.is_none() && p.blocking());
+    }
+    #[test]
+    fn raw_escape_and_focus_loss_drop_the_lease_before_worker_ingress() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        for events in [
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+        ] {
+            let ctx = egui::Context::default();
+            let t = target();
+            let mut p = Panel::default();
+            let w = start(&mut p, t);
+            // Simulate an earlier widget consuming Escape and processed focus events.
+            let mut output = ctx.run_ui(
+                RawInput {
+                    focused: true,
+                    events: events.clone(),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.ctx().input_mut(|i| {
+                        i.consume_key(Modifiers::NONE, Key::Escape);
+                        i.events.retain(|e| !matches!(e, Event::WindowFocused(_)));
+                        assert!(i.events.is_empty());
+                        assert!(!i.raw.events.is_empty());
+                    });
+                    assert!(!p.sync_input(ui.ctx(), Some(t)));
+                    assert_eq!(w.lease.strong_count(), 0);
+                    // Simulate the event drain after the raw guard.
+                    p.observed(Some(t), &w, Some(Standing::Blocked));
+                    assert!(p.open.is_none());
+                    assert!(p.show(ui.ctx(), Some((t, "Тестовый контакт"))).is_none());
+                    assert!(p.blocking());
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn raw_secondary_unfocused_and_close_disallow_already_queued_confirmation() {
+        use egui::{Event, Key, Modifiers, RawInput, ViewportEvent, ViewportId, ViewportInfo};
+        for mode in 0..7 {
+            let ctx = egui::Context::default();
+            let t = target();
+            let mut p = Panel::default();
+            let w = start(&mut p, t);
+            p.observed(Some(t), &w, Some(Standing::Open));
+            p.open.as_mut().unwrap().armed = true;
+            let act = p.confirm(Some(t)).unwrap();
+            let mut raw = RawInput {
+                focused: true,
+                ..Default::default()
+            };
+            match mode {
+                0 => {
+                    let other = ViewportId::from_hash_of("secondary");
+                    raw.viewport_id = other;
+                    raw.viewports.insert(
+                        other,
+                        ViewportInfo {
+                            parent: Some(ViewportId::ROOT),
+                            focused: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                }
+                1 => raw.focused = false,
+                2 => raw.viewports.get_mut(&ViewportId::ROOT).unwrap().focused = Some(false),
+                3 => raw
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(ViewportEvent::Close),
+                4 => raw.viewports.get_mut(&ViewportId::ROOT).unwrap().minimized = Some(true),
+                5 => raw.events.push(Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }),
+                6 => raw
+                    .events
+                    .extend([Event::WindowFocused(false), Event::WindowFocused(true)]),
+                _ => unreachable!(),
+            }
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.ctx().input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Escape);
+                    i.events.retain(|e| !matches!(e, Event::WindowFocused(_)));
+                });
+                assert!(!p.admits(ui.ctx(), Some(t), &act));
+                assert_eq!(w.lease.strong_count(), 0);
+                assert!(p.open.is_none());
+                // A late verified event cannot resurrect the canceled panel.
+                p.finished(Some(t), &w, Some(Standing::Blocked));
+                assert!(p.show(ui.ctx(), Some((t, "Тестовый контакт"))).is_none());
+                assert!(p.blocking());
+            });
+            output.textures_delta.clear();
+        }
     }
 }
