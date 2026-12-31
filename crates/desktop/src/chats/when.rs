@@ -27,6 +27,13 @@ impl Times {
         Self { now, zone }
     }
 
+    /// The chat, the author and the time of a message for a screen reader.
+    pub fn read(&self, chat: &str, head: &Head) -> String {
+        let time = self.now.and_then(|now| label(head.date, now, &self.zone));
+        let parts = [Some(chat), head.who.name(), time.as_deref()];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+
     /// Paints the time at the right end of the upper line, whose middle is
     /// `y`. Returns where the rest of the line has to end.
     pub fn paint(&self, painter: &Painter, right: Pos2, head: &Head, p: &Palette) -> f32 {

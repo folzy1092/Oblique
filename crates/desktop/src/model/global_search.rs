@@ -72,6 +72,8 @@ pub(crate) struct Search {
     pub(crate) stage: Stage,
     /// A chosen message whose chat this connection has not described yet.
     opening: Option<Key>,
+    /// The chat in which somebody was writing before.
+    pub(crate) back: Option<PeerId>,
 }
 
 /// Line breaks and tabs can be pasted into the field.
@@ -135,11 +137,12 @@ impl Search {
     /// Another query is being written, so the results are those of an old one.
     pub(crate) fn edited(&mut self) {
         let query = std::mem::take(&mut self.query);
-        let (open, focus) = (self.open, self.focus);
+        let (open, focus, back) = (self.open, self.focus, self.back);
         *self = Self {
             open,
             focus,
             query,
+            back,
             ..Self::default()
         };
     }

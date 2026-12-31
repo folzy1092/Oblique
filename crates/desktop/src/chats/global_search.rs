@@ -12,6 +12,18 @@ pub(crate) fn query_id() -> Id {
     Id::unique("global-message-query")
 }
 
+pub(crate) fn result_id(key: (PeerId, MessageId)) -> Id {
+    Id::unique(("global-message", key))
+}
+
+/// The person closes the search and goes on writing where the cursor was.
+pub(crate) fn dismiss(m: &mut Model) {
+    if let Some(back) = m.global_search.back {
+        m.take_focus = m.secondary.filter(|&peer| peer == back).or(m.primary);
+    }
+    m.global_search.close();
+}
+
 /// Once the search is closed, undo must not bring its words back.
 pub(crate) fn tidy(ctx: &egui::Context, m: &Model) {
     if !m.global_search.is_open() {
@@ -29,6 +41,15 @@ pub(super) fn button(ui: &mut Ui, m: &mut Model, p: &Palette) {
     let button = ui
         .add_enabled(ready, button)
         .on_disabled_hover_text("Недоступно без подключения и в режиме стримера");
+    if button.is_pointer_button_down_on() || button.clicked() {
+        // The press takes the cursor out of the message.
+        let writes = |peer: &PeerId| {
+            let id = chat_keys::composer_id(m.scope, *peer);
+            ui.memory(|memory| memory.has_focus(id))
+        };
+        let mut panes = [m.primary, m.secondary].into_iter().flatten();
+        m.global_search.back = panes.find(writes).or(m.global_search.back);
+    }
     if button.clicked() {
         m.global_search.open();
         ui.ctx().request_repaint();
@@ -138,7 +159,7 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
         });
     });
     if close {
-        search.close();
+        dismiss(m);
         ui.ctx().request_repaint();
         return true;
     }
@@ -202,15 +223,13 @@ fn results(
                     on = p.action(ui, more.unwrap_or_default(), false).clicked();
                     continue;
                 };
-                let (peer, id) = row.key;
                 // The list knows a newer name than the answer.
-                let title = m.dialog(peer).map_or(&row.title, |d| &d.title);
+                let title = m.dialog(row.key.0).map_or(&row.title, |d| &d.title);
                 let chosen = search.chosen == Some(row.key);
                 let (_, r) = ui.allocate_space(vec2(ui.available_width(), height));
-                let response =
-                    ui.interact(r, Id::unique(("global-message", peer, id)), Sense::click());
+                let response = ui.interact(r, result_id(row.key), Sense::click());
                 response.widget_info(|| {
-                    let label = format!("{title}: {}", row.line);
+                    let label = format!("{}: {}", times.read(title, &row.head), row.line);
                     egui::WidgetInfo::selected(egui::Role::Button, true, chosen, label)
                 });
                 // Rows can move between the press and the release.

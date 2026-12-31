@@ -517,6 +517,77 @@ fn the_panel_says_whether_the_results_are_everything() {
     assert!(says(&mut lab, hidden));
 }
 
+fn focused(lab: &Lab, id: egui::Id) -> bool {
+    lab.ctx.memory(|memory| memory.has_focus(id))
+}
+
+/// Goes on with Tab until a screen reader hears these words. Returns all of
+/// what it hears there.
+fn tab_to(lab: &mut Lab, words: &str) -> String {
+    let key = Event::Key {
+        key: Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..60 {
+        for event in lab.draw(vec![key.clone()]).platform_output.events {
+            let label = event.widget_info().label.clone().unwrap_or_default();
+            if label.contains(words) {
+                return label;
+            }
+        }
+    }
+    panic!("no {words}");
+}
+
+#[test]
+fn escape_on_a_result_closes_the_search_and_not_the_chat() {
+    let (_dir, mut lab) = results();
+    tab_to(&mut lab, "первый чай");
+    plain(&mut lab, Key::Escape);
+    assert!(!lab.app.model.global_search.is_open());
+    assert_eq!(lab.app.model.primary, Some(CHAT));
+}
+
+#[test]
+fn a_screen_reader_hears_who_has_written_a_result_and_when() {
+    let (_dir, mut lab) = fixture();
+    ask(&mut lab, "чай");
+    let mut row = found(2, 7, "второй чай");
+    row.message.outgoing = false;
+    row.message.byline.brief = tg::Brief::Speaker(8);
+    row.message.byline.speaker = Some(tg::Author {
+        name: "Анна Синтетическая".into(),
+        color: 0,
+    });
+    answer(&mut lab, vec![row], End::Complete);
+    let heard = tab_to(&mut lab, "второй чай");
+    assert!(heard.contains("Анна") && heard.contains("2020"), "{heard}");
+}
+
+/// As after the search inside of a chat.
+#[test]
+fn whoever_was_writing_goes_on_in_the_message_after_the_search() {
+    let closings: [fn(&mut Lab); 2] = [|lab| plain(lab, Key::Escape), |lab| lab.click("Закрыть")];
+    for close in closings {
+        for wrote in [true, false] {
+            let (_dir, mut lab) = fixture();
+            let message = crate::chat_keys::composer_id(lab.app.model.scope, CHAT);
+            if wrote {
+                lab.ctx.memory_mut(|memory| memory.request_focus(message));
+            }
+            lab.draw(vec![]);
+            ask(&mut lab, "чай");
+            assert!(typing(&lab));
+            close(&mut lab);
+            lab.draw(vec![]);
+            assert_eq!(focused(&lab, message), wrote);
+        }
+    }
+}
+
 #[test]
 fn the_search_waits_for_the_connection_and_says_so() {
     let (_dir, mut lab) = results();

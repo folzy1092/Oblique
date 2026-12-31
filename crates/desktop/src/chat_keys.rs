@@ -475,9 +475,11 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
             nav.pane_action = Some(action)
         }
         Action::Dismiss => {
-            let query = crate::chats::global_search::query_id();
-            if m.global_search.is_open() && (m.primary.is_none() || focused(query)) {
-                m.global_search.close();
+            use crate::chats::global_search::{dismiss, query_id, result_id};
+            let mut results = m.global_search.rows.iter();
+            let inside = focused(query_id()) || results.any(|row| focused(result_id(row.key)));
+            if m.global_search.is_open() && (m.primary.is_none() || inside) {
+                dismiss(m);
             } else if focused(list) {
                 ctx.memory_mut(|mem| mem.surrender_focus(list));
             } else if let Some(peer) = editor
