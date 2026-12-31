@@ -8,6 +8,7 @@ mod actions;
 mod auth;
 mod authors;
 mod calls;
+mod channel_create;
 mod chats;
 pub mod contact_edit;
 pub mod contact_projection;
@@ -22,6 +23,7 @@ mod mute;
 mod mute_change;
 mod notify_defaults;
 pub use calls::IncomingCall;
+pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
 pub use documents::{Document, DocumentKind};
 pub use group_create::{
@@ -254,6 +256,16 @@ pub enum Command {
         title: String,
         ticket: std::sync::Weak<()>,
     },
+    /// One explicitly confirmed private channel with these cleaned texts. The
+    /// ticket works as for a group.
+    CreateChannel {
+        request: u64,
+        scope: Scope,
+        title: String,
+        /// Empty without a description.
+        about: String,
+        ticket: std::sync::Weak<()>,
+    },
     /// One request of an explicitly confirmed addition: one person for an
     /// ordinary group, up to 100 for a supergroup. The same ticket covers every
     /// request of one confirmation, and revoking it stops those not sent yet.
@@ -446,6 +458,11 @@ pub enum Event {
     GroupCreation {
         request: u64,
         outcome: GroupCreation,
+    },
+    /// The only answer to an explicit request for a new channel.
+    ChannelCreation {
+        request: u64,
+        outcome: ChannelCreation,
     },
     /// The only answer to one request which adds people to a group.
     GroupInvitation {
@@ -915,6 +932,7 @@ impl Telegram {
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
@@ -1036,6 +1054,7 @@ pub enum FailureScope {
     Contacts(u64),
     PeerDialog(u64),
     GroupCreation(u64),
+    ChannelCreation(u64),
     GroupInvitation(u64),
     Person(u64),
     History(PeerId, u64),
@@ -1092,6 +1111,10 @@ impl FailureScope {
                 request,
                 outcome: GroupCreation::failed(error),
             },
+            Self::ChannelCreation(request) => Event::ChannelCreation {
+                request,
+                outcome: ChannelCreation::failed(error),
+            },
             Self::GroupInvitation(request) => Event::GroupInvitation {
                 request,
                 outcome: GroupInvitation::failed(error),
@@ -1124,6 +1147,7 @@ impl Command {
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
             Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
+            Self::CreateChannel { request, .. } => FailureScope::ChannelCreation(request),
             Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
             Self::Person { request, .. } => FailureScope::Person(request),
             Self::Retry(_)
@@ -1171,6 +1195,12 @@ impl Command {
                 title,
                 ..
             } => *request > 0 && group_create::valid(people, title),
+            Self::CreateChannel {
+                request,
+                title,
+                about,
+                ..
+            } => *request > 0 && channel_create::valid(title, about),
             Self::InviteToGroup {
                 request,
                 group,
@@ -1271,6 +1301,10 @@ impl Drop for Command {
             Self::Edit { expected, text, .. } => {
                 expected.zeroize();
                 text.zeroize();
+            }
+            Self::CreateChannel { title, about, .. } => {
+                title.zeroize();
+                about.zeroize();
             }
             _ => {}
         }

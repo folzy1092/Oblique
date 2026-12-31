@@ -66,13 +66,13 @@ pub struct Person {
     pub unreachable: bool,
 }
 
-struct Sending {
-    request: u64,
+pub(super) struct Sending {
+    pub(super) request: u64,
     /// The worker checks it right before the request leaves. Without it, only
     /// a request which has already left can still create the group.
-    ticket: Option<Arc<()>>,
+    pub(super) ticket: Option<Arc<()>>,
     /// The user is still on the page and expects the group to open.
-    open: bool,
+    pub(super) open: bool,
 }
 
 /// People whom Telegram did not add to a created group.
@@ -451,15 +451,15 @@ impl Model {
         self.warn(explain(trouble));
     }
 
-    /// Take sentences about groups back once they are no longer true.
-    fn end_news(&mut self, over: &[&str]) {
+    /// Take sentences about a new chat back once they are no longer true.
+    pub(super) fn end_news(&mut self, over: &[&str]) {
         let Some(shown) = self.notice.as_deref() else {
             return;
         };
         if !over.iter().any(|news| shown.contains(news)) {
             return;
         }
-        // Such a notice was only about the group, whatever else it explained.
+        // Such a notice was only about this chat, whatever else it explained.
         let ours = over.iter().any(|news| shown.starts_with(news));
         let mut rest = if ours {
             self.with_advice(String::new())
@@ -495,7 +495,7 @@ impl Model {
 
     /// The newest chat goes above the others, but below the pins. The state of
     /// the pages and the server's offsets do not change.
-    fn insert_group(&mut self, dialog: Dialog) -> bool {
+    pub(super) fn insert_group(&mut self, dialog: Dialog) -> bool {
         if self.indices.contains_key(&dialog.peer) {
             return true;
         }
@@ -554,6 +554,7 @@ impl Model {
     /// this account, if anything.
     pub fn last_advice(&mut self) -> Option<String> {
         self.drop_group();
+        self.drop_channel();
         self.drop_invite();
         let advice = self.with_advice(String::new());
         (!advice.is_empty()).then(|| advice.trim_start().to_owned())

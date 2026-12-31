@@ -19,6 +19,7 @@ mod draft_versions;
 mod history;
 mod history_reset;
 pub(crate) mod invite;
+pub(crate) mod new_channel;
 pub(crate) mod new_group;
 mod paired_drafts;
 mod reaction_counts;
@@ -360,6 +361,7 @@ pub struct Model {
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
     pub new_group: new_group::NewGroup,
+    pub new_channel: new_channel::NewChannel,
     pub invite: invite::Invite,
     pub filter: String,
     filter_lower: String,
@@ -425,6 +427,7 @@ impl Model {
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
             new_group: Default::default(),
+            new_channel: Default::default(),
             invite: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
@@ -798,10 +801,12 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
-    const DOUBTS: [&str; 7] = [
+    const DOUBTS: [&str; 9] = [
         crate::chats::forward::UNCERTAIN,
         new_group::UNCERTAIN,
         new_group::NOT_CREATED,
+        new_channel::UNCERTAIN,
+        new_channel::NOT_CREATED,
         invite::UNCERTAIN,
         contacts::people::UNCERTAIN,
         crate::attachment::DROPPED,
@@ -816,6 +821,8 @@ impl Model {
             new_group::CREATED,
             new_group::PARTLY,
             new_group::NO_ROOM,
+            new_channel::CREATED,
+            new_channel::NO_ROOM,
             invite::PARTIAL,
             invite::ADDED,
             invite::UNREAD,
@@ -1275,6 +1282,7 @@ impl Model {
                     self.pages = Default::default();
                     self.suspend_contacts();
                     self.suspend_group(auth);
+                    self.suspend_channel(auth);
                     self.suspend_invite(auth);
                     self.change = None;
                     self.details = None;
@@ -1349,6 +1357,7 @@ impl Model {
                 self.refresh_invite();
             }
             Event::GroupCreation { request, outcome } => self.group_creation(request, outcome),
+            Event::ChannelCreation { request, outcome } => self.channel_creation(request, outcome),
             Event::GroupInvitation { request, outcome } => self.group_invitation(request, outcome),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
@@ -1886,6 +1895,27 @@ pub mod fixture {
                 ..contact_dialog(PeerId(900_002))
             },
             missing,
+        }))
+    }
+    /// A new private channel of this account without posts.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn channel(request: u64, title: &str) -> oblique_telegram::ChannelCreation {
+        use oblique_telegram::*;
+        let details = GroupDetails {
+            kind: GroupKind::Broadcast,
+            members: None,
+            role: Some(GroupRole::Owner),
+            protected: false,
+            admin: Box::new([]),
+            personal: None,
+            defaults: None,
+            community: false,
+        };
+        ChannelCreation::Created(Box::new(Dialog {
+            group: Some(std::sync::Arc::new(GroupInfo::Active(details))),
+            peer: PeerId(-1_000_000_700_000 - request as i64),
+            title: title.into(),
+            ..contact_dialog(PeerId(900_002))
         }))
     }
     /// Everyone joins but the nameless contact, whose settings forbid it.

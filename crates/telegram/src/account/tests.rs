@@ -1001,6 +1001,7 @@ async fn slot_cannot_show_drafts_to_a_different_owner_after_logout() {
 
 mod calls;
 mod cancel;
+mod channel_create;
 mod channel_recovery;
 mod channel_updates;
 mod common_updates;

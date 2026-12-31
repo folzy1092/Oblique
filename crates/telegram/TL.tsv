@@ -446,7 +446,7 @@ layer	kind	symbol	id	consumer
 233	rpc	channels.checkSearchPostsFlood	22567115	binding only
 233	rpc	channels.checkUsername	10e6bd2c	binding only
 233	rpc	channels.convertToGigagroup	b290c69	binding only
-233	rpc	channels.createChannel	91006707	binding only
+233	rpc	channels.createChannel	91006707	channel_create.rs
 233	rpc	channels.deactivateAllUsernames	a245dd3	binding only
 233	rpc	channels.deleteChannel	c0111fe3	binding only
 233	rpc	channels.deleteHistory	9baa9647	binding only
