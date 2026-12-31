@@ -265,7 +265,7 @@ async fn only_the_end_of_a_session_takes_the_account_offline() {
             let mut went_offline = false;
             loop {
                 match events.recv().await.unwrap() {
-                    Event::Auth(auth) => went_offline |= auth == Auth::Offline,
+                    Event::Repairing | Event::Auth(Auth::Offline) => went_offline = true,
                     Event::Failed(_) => panic!("{error:?}: an error for the user"),
                     Event::NotifyDefaultsFailed(seen)
                     | Event::ContactsFailed { error: seen, .. } => {

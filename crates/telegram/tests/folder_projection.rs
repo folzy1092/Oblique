@@ -585,6 +585,28 @@ fn the_open_folder_returns_after_a_lost_connection_unless_another_view_was_chose
 }
 
 #[test]
+fn a_repaired_connection_finds_its_folders_where_they_were() {
+    let a = scope(1, 1);
+    let mut book = FolderBook::default();
+    book.activate(a);
+    // The first answer never comes.
+    let lost = book.begin(a).unwrap();
+    book.interrupt(a);
+    assert!(book.status(a) == LoadStatus::Idle && !book.loading(a));
+    let ticket = book.begin(a).unwrap();
+    let folders = || Ok(project(vec![e::DialogFilter::Filter(filter(2))]));
+    assert!(!book.complete(lost, folders()) && book.complete(ticket, folders()));
+    assert!(book.choose(a, TabId::Folder(2)));
+    let refresh = book.begin(a).unwrap();
+    book.interrupt(scope(1, 2));
+    assert!(book.loading(a));
+    book.interrupt(a);
+    assert!(!book.loading(a) && !book.complete(refresh, folders()));
+    assert_eq!(book.selected(a), Some(TabId::Folder(2)));
+    assert_eq!(book.status(a), LoadStatus::Ready);
+}
+
+#[test]
 fn metadata_page_overlap_and_live_invalidation_do_not_guess_mentions() {
     let mut cache = MetadataCache::default();
     let row = DialogMetadata {

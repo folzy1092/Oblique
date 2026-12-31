@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The rows of one group of the offline stand, one for most kinds.
 use oblique_telegram::{
-    Author, Headers,
+    Author, Dialog, Headers,
     Kind::{self, *},
     LoadedPicture, Mark, Marks, Message, MessageId, PeerId, Picture, PictureFile, Reply,
-    ServerClock, Style, Target, TextKind, WantedPicture,
+    ServerClock, Style, Target, TextKind, WantedPicture, Who,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -35,12 +35,17 @@ pub(in crate::model) fn start(clock: &ServerClock) {
 /// hills as in the previews.
 pub(in crate::model) fn load(wanted: &WantedPicture) -> Option<LoadedPicture> {
     let (w, h) = (wanted.file.width, wanted.file.height);
+    // So that no two chats look the same.
+    let turn = match wanted.picture.is_face() {
+        true => wanted.peer.0.unsigned_abs() % 3,
+        false => 0,
+    };
     let image = image::RgbImage::from_fn(w.into(), h.into(), |x, y| {
         let (x, y) = (x as f32 / f32::from(w), y as f32 / f32::from(h));
         let ground = 0.72 + 0.06 * (x * 9.).sin();
         let hills = 0.55 + 0.1 * (x * 5. + 1.).sin();
         let sun = ((x - 0.7).powi(2) + ((y - 0.38) * f32::from(h) / f32::from(w)).powi(2)).sqrt();
-        image::Rgb(if y > ground {
+        let mut color = if y > ground {
             [26, 56, 56]
         } else if y > hills {
             [52, 70, 88]
@@ -48,11 +53,19 @@ pub(in crate::model) fn load(wanted: &WantedPicture) -> Option<LoadedPicture> {
             [255, 228, 176]
         } else {
             [250, (170. - 40. * y) as u8, (80. + 120. * y) as u8]
-        })
+        };
+        color.rotate_left(turn as usize);
+        image::Rgb(color)
     });
     let mut bytes = std::io::Cursor::new(Vec::new());
     image.write_to(&mut bytes, image::ImageFormat::Jpeg).ok()?;
     Some(LoadedPicture::lab(bytes.into_inner()))
+}
+
+/// For most chats, and none for the others.
+pub(in crate::model) fn face(peer: PeerId) -> Option<Arc<Picture>> {
+    let number = peer.0.unsigned_abs() % 1000;
+    (number % 4 != 0).then(|| Picture::lab_face(peer, number as i64, WIDE))
 }
 
 /// Every look which the author of a text can give it.
@@ -136,10 +149,11 @@ fn answer(row: &mut Message, id: MessageId, quote: Option<&str>) {
     let reply = Reply {
         to: Target::Here(id),
         quote: quote.map(Into::into),
+        spare: false,
     };
     row.extra.above = Some(Arc::new(Headers {
         reply: Some(reply),
-        forward: None,
+        ..Default::default()
     }));
 }
 
@@ -147,6 +161,7 @@ fn forward(row: &mut Message, name: &str, color: u8) {
     row.extra.above = Some(Arc::new(Headers {
         reply: None,
         forward: author(name, color),
+        copied: true,
     }));
     row.text_kind = TextKind::Other;
 }
@@ -166,8 +181,22 @@ fn headed(rows: &mut [Message]) {
     forward(post, "Новости гор (Мария)", 4);
 }
 
+/// When and by whom the last message of a chat was written.
+pub(in crate::model) fn written(row: &mut Dialog, clock: &ServerClock) {
+    let now = clock.now().map_or(0, |now| now.as_secs() as i32);
+    let hours = [1, 3, 14, 26, 49, 75, 170, 400, 2, 9000];
+    row.head.date = now - 3600 * hours[(row.peer.0 as usize - 1) % hours.len()];
+    let person = |name: &str, first: &str| Who::Person(name.into(), first.len() as u16);
+    row.head.who = match row.peer.0 {
+        5 => person("Анна Мария Ильина", "Анна Мария"),
+        9 => Who::You,
+        _ => Who::Nobody,
+    };
+}
+
 fn named(row: &mut Message, name: &str, color: u8) {
     row.byline = oblique_telegram::Byline {
+        brief: oblique_telegram::Brief::Speaker(name.len() as u16),
         author: author(name, color),
         speaker: author(name, color),
         group: 10 + u64::from(color),
@@ -241,9 +270,10 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
         }
         row.extra.kind = kind;
     }
-    let [.., rich, closed, timed, _] = rows else {
+    let [.., rich, closed, timed, last] = rows else {
         return;
     };
+    named(last, "Вера", 6);
     formatted(rich);
     closed
         .text

@@ -61,37 +61,71 @@ pub(super) struct Link {
 
 /// A sign which ends an address for everybody who sees it.
 fn apart(c: char) -> bool {
-    matches!(c, '\u{1f000}'..='\u{1faff}' | '\u{2600}'..='\u{27bf}' | '\u{2b05}'..='\u{2b07}')
-        || "⭐⭕\u{20e3}•→،؛؟।，、：；！？（）「」『』【】《》".contains(c)
+    match c {
+        // Slashes, bars, dots, dashes and letters in other forms.
+        '\u{1f650}'..='\u{1f67f}' | '\u{1f780}'..='\u{1f7d8}' => false,
+        // Whole words in a box, such as NEW.
+        '\u{1f191}'..='\u{1f19a}' => true,
+        '\u{1f100}'..='\u{1f1ff}' | '\u{268a}' | '\u{268b}' | '\u{26aa}'..='\u{26ac}' => false,
+        '\u{2758}'..='\u{275a}' | '\u{2796}' => false,
+        '\u{1f000}'..='\u{1faff}' | '\u{2600}'..='\u{27bf}' | '\u{2b05}'..='\u{2b07}' => true,
+        '\u{23e9}'..='\u{23f3}' => true,
+        _ => "⭐⭕\u{20e3}←↑→↓↖↗↘↙↩↪⤴⤵▶◀►◄‼⁉،؛؟।，、：；！？（）「」『』【】《》".contains(c),
+    }
 }
+
+/// They stand before the lines of a list. After a letter they are like a dot.
+const BULLETS: &str = "•●■□▪▫◆◇◾◽▸▹※⚪⚫⚬";
 
 /// Whether nothing beside a link looks like a part of its address. The author
 /// can put the mark on a part of a longer one, or a space between the parts
 /// which nobody can see.
 fn stands_alone(before: &str, words: &str, after: &str) -> bool {
-    let gap = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{a0}');
+    let gap = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{a0}' | '\u{3000}');
     let word = before.rsplit(gap).next().unwrap_or_default();
     // The words can show the whole name of the site, from its scheme to the
     // sign after it. Then nothing beside them changes where they seem to lead,
     // unless they stand inside of another address.
-    let site = words.split_once("://").map(|(_, rest)| rest);
+    let site = web::scheme(words).map(|scheme| &words[scheme.len() + 3..]);
+    // A sign of an emoji which nobody sees by itself.
+    let joins = |c: char| matches!(c, '\u{fe0f}' | '\u{200d}');
+    let opens = |c: char| "([{<«„“\":".contains(c) || apart(c);
+    // They also stand inside of names.
+    let inside = |c: char| web::letter(c) || "-'’ʼ".contains(c);
     let begins = if site.is_some() {
-        let slash = |c: char| "/\\⁄∕⧸╱⟋〳／".contains(c);
-        let later = |c: char| "?#=&@%".contains(c);
-        !(word.contains(slash) || word.contains('.') && word.contains(later))
+        // Only known signs: many others look like a slash or a dot.
+        let known = |c: char| {
+            inside(c)
+                || opens(c)
+                || joins(c)
+                || matches!(
+                    c,
+                    '\u{1f100}'..='\u{1f1ff}' | '\u{200b}' | '\u{200e}' | '\u{202f}'
+                )
+                || BULLETS.contains(c)
+                || ".,;!…)]}>»”‘–—־=*+_~#&@%№₽$€£¥|·‹›°×¡¿。ℹ➖⏸⏹⏺⬛⬜".contains(c)
+        };
+        // The words before it can be an address which goes on behind them.
+        let dot = |c: char| ".·。".contains(c) || BULLETS.contains(c);
+        let later = |c: char| "?？#=&@%".contains(c);
+        word.chars().all(known) && !(word.contains(dot) && word.contains(later))
     } else {
-        // A sign of an emoji which nobody sees by itself.
-        let joins = |c: char| matches!(c, '\u{fe0f}' | '\u{200d}');
-        let opens = |c: char| "([{<«„“\":".contains(c) || apart(c);
-        // They also stand inside of names.
-        let lone = |c: char| "'‘-–—=*".contains(c);
-        word.chars().all(|c| opens(c) || lone(c))
+        // The first ones can belong to the name of a mailbox.
+        let mail = words.contains('@');
+        let lone = |c: char| {
+            BULLETS.contains(c) || "'‘-–—>»”➖".contains(c) || !mail && "=*+_~#".contains(c)
+        };
+        let ends: &[char] = if mail { &[')'] } else { &['.', ')'] };
+        let number = word.trim_end_matches(ends);
+        let numbered = number.len() + 1 == word.len() && number.parse::<u16>().is_ok();
+        numbered
+            || word.chars().all(|c| opens(c) || lone(c) || joins(c))
             || word.trim_end_matches(joins).ends_with(opens)
-                && word
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || opens(c) || joins(c) || "-'’ʼ".contains(c))
+                && word.chars().all(|c| inside(c) || opens(c) || joins(c))
     };
-    let closes = |c: char| ")]}>»“”’\"'.,:;!?…".contains(c);
+    let closes = |c: char| ")]}>»“”’\"'.,:;!?…。".contains(c);
+    let whose = after.strip_prefix(['\'', '’']);
+    let after = whose.and_then(|s| s.strip_prefix('s')).unwrap_or(after);
     let next = after.trim_start_matches(closes).chars().next();
     begins
         && (site.is_some_and(|site| site.contains(['/', '?', '#']))

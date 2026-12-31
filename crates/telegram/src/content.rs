@@ -5,8 +5,8 @@
 //! can read no file references or addresses for a request in it, and no bytes
 //! besides the tiny preview of a photograph.
 use crate::{
-    Document, Failure, Headers, Marks, Message, MessageId, Picture, TextKind, authors, chats,
-    entities, headers, picture,
+    Brief, Document, Failure, Headers, Marks, Message, MessageId, Picture, TextKind, authors,
+    chats, entities, headers, picture,
 };
 use grammers_client::tl::{enums as e, types as t};
 use std::{borrow::Cow, sync::Arc};
@@ -36,7 +36,7 @@ pub struct Extra {
 }
 
 /// What the chat list has to know about the message which its preview shows.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Head {
     /// None without a preview.
     pub id: Option<MessageId>,
@@ -46,6 +46,40 @@ pub struct Head {
     pub people: bool,
     /// `Message::counts`.
     pub counts: bool,
+    /// Zero if it is not known.
+    pub date: i32,
+    pub who: Who,
+}
+
+/// Who has written the last message of a chat with more than one person.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Who {
+    #[default]
+    Nobody,
+    You,
+    /// The whole name, shared with the rows, and the bytes of the first name.
+    Person(Arc<str>, u16),
+}
+
+impl Who {
+    pub fn of(byline: &crate::Byline) -> Self {
+        match (byline.brief, &byline.speaker) {
+            (Brief::You, _) => Who::You,
+            (Brief::Speaker(first), Some(author)) => Who::Person(author.name.clone(), first),
+            _ => Who::Nobody,
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Nobody => None,
+            Self::You => Some("Вы"),
+            Self::Person(name, first) => {
+                let name = name.get(..usize::from(*first)).unwrap_or(name);
+                (!name.is_empty()).then_some(name)
+            }
+        }
+    }
 }
 
 /// A one-time attachment is never opened here.
@@ -314,6 +348,8 @@ impl Message {
             expires: self.extra.expires,
             people: self.extra.kind.names_people(),
             counts: self.counts(),
+            date: self.date,
+            who: Who::of(&self.byline),
         }
     }
 

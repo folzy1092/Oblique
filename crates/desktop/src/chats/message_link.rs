@@ -40,6 +40,9 @@ pub(crate) fn begin(ctx: &egui::Context, m: &mut Model, peer: PeerId, id: Messag
         }
         return;
     }
+    if !m.online() || !m.confirmed(peer, id) {
+        return;
+    }
     let ticket = Arc::new(());
     let request = m.copy_link(peer, id, Arc::downgrade(&ticket));
     m.message_link = Some(PendingLink {

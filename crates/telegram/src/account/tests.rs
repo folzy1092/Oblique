@@ -1037,6 +1037,7 @@ mod recovery_backoff;
 mod recovery_isolation;
 mod sent_author;
 mod shot;
+mod strangers;
 mod sync_recovery;
 mod typing;
 mod unread_mark;

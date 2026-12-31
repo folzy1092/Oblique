@@ -2,7 +2,7 @@
 //! Limits of single messages: the date on which a row has to be gone, stricter
 //! copies of a loaded row, and what counts as unread. MawGram 005e8da8,
 //! Data::Session::checkTTLs and History::inboxRead.
-use super::{Dialog, Event, Message, MessageId, Model, PeerId, Timeline};
+use super::{Dialog, Message, MessageId, Model, PeerId, Timeline};
 use oblique_telegram::{GroupInfo, Head};
 use std::time::{Duration, SystemTime};
 
@@ -106,12 +106,20 @@ impl Model {
     }
 
     /// Show this message in the list.
-    pub(super) fn describe(&mut self, index: usize, preview: String, head: Head) {
+    pub(super) fn describe(&mut self, index: usize, preview: String, mut head: Head) {
+        use oblique_telegram::Who;
         let dialog = &mut self.dialogs[index];
+        if head.id.is_some()
+            && head.id == dialog.head.id
+            && matches!(&head.who, Who::Person(name, _) if name.is_empty())
+        {
+            head.who = dialog.head.who.clone();
+        }
         let hidden = dialog.group.as_deref().is_some_and(GroupInfo::hide_preview);
         dialog.preview = if hidden { String::new() } else { preview };
+        let expires = head.expires;
         dialog.head = head;
-        self.watch_preview(head.expires);
+        self.watch_preview(expires);
     }
 
     /// An answer can bring a stricter copy of the message in the list.
@@ -152,7 +160,7 @@ impl Model {
         // Until the server has named its time, this computer has to do. A wrong
         // clock can hide a message until the history is read again.
         let local = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let now = self.clock.now().or_else(|| local().ok())?;
+        let now = self.server_now().or_else(|| local().ok())?;
         let date = i32::try_from(now.as_secs()).unwrap_or(i32::MAX);
         let due = |next: Option<i32>| next.is_some_and(|next| next <= date);
 
@@ -181,8 +189,8 @@ impl Model {
             self.stale_passes = 2;
         }
         for (peer, ids) in gone {
-            let peer = Some(peer);
-            self.ingest(self.scope, Event::Deleted { peer, ids });
+            // Not as an event: without a connection those are dropped.
+            self.remove_messages(Some(peer), ids);
         }
         let waiting = self.folders.plan.expire(date);
         let next = self.timelines.values().map(|t| t.next_expiry);

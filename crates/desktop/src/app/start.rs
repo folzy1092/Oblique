@@ -3,7 +3,7 @@
 //! nobody asks Telegram again what it has already refused.
 use super::{App, Page};
 use crate::{errors, roster::OfflineStatus, theme::Palette};
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, Frame, Stroke, Ui};
 use oblique_store::{LocalStatus, Store};
 use oblique_telegram::{self as tg, Auth, Command, Link, Network, Scope, Telegram};
 use std::{
@@ -11,6 +11,17 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// The worker refuses what was on its way when the connection broke.
+pub(super) const NOT_SIGNED_OUT: &str =
+    "Вы не вышли из аккаунта: нет соединения. Повторите выход позже.";
+const NOT_SENT: &str = "Не отправлено: нет соединения. Текст остался в поле.";
+
+/// A shorter break is over before anybody could read about it. MawGram waits
+/// as long, see kConnectingStateDelay.
+const QUIET: Duration = Duration::from_secs(1);
+/// Only then a break seems worth a button.
+const SHORT: Duration = Duration::from_secs(10);
 
 type Dial = dyn Fn(Scope, Arc<Store>, Network, egui::Context, Command) -> Result<Telegram, tg::Failure>
     + Send
@@ -26,6 +37,9 @@ pub(super) struct Start {
     pub(super) dial: Arc<Dial>,
     #[cfg(test)]
     pub(super) link: Option<Link>,
+    /// Commands which have come as far as the worker, or its stand.
+    #[cfg(test)]
+    pub(super) let_through: usize,
 }
 
 impl Default for Start {
@@ -43,6 +57,8 @@ impl Default for Start {
             dial,
             #[cfg(test)]
             link: None,
+            #[cfg(test)]
+            let_through: 0,
         }
     }
 }
@@ -163,9 +179,7 @@ impl App {
         // As after a lost worker: the next one tells only news.
         self.model.forget_facts();
         self.desk.submitted(&Command::Disconnect);
-        self.desk
-            .deliver(&mut self.model, tg::Event::Auth(Auth::Offline));
-        self.overview.refresh();
+        self.change_auth(ctx, Auth::Offline);
         self.run(ctx, move || {
             client.shutdown().map_err(errors::network)?;
             Ok(super::Completion::Stopped)
@@ -217,13 +231,69 @@ impl App {
         }
         match self.link() {
             None | Some(Link::Idle | Link::Refused) => return false,
-            Some(Link::Working) => {
+            Some(link) => self.attempt(ui, p, link, "Подключаемся к Telegram…", true),
+        }
+        true
+    }
+
+    /// The same beside the chats which wait for it. It lies over the foot of
+    /// the list, so nothing moves.
+    pub(super) fn connection_line(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some(held) = &self.model.held else { return };
+        let (lasts, refusal) = (held.since.elapsed(), held.refusal());
+        let Some(place) = held.place else { return };
+        if let Some(rest) = refusal {
+            ctx.request_repaint_after(rest);
+        } else if lasts < QUIET {
+            ctx.request_repaint_after(QUIET - lasts);
+            return;
+        }
+        let area = egui::Area::new(egui::Id::unique("connection-line"))
+            .fixed_pos(place.left_bottom())
+            .pivot(egui::Align2::LEFT_BOTTOM);
+        area.show(ctx, |ui| {
+            p.apply(ui);
+            let frame = Frame::new()
+                .fill(p.surface)
+                .stroke(Stroke::new(1., p.outline))
+                .corner_radius(p.round)
+                .inner_margin(10);
+            frame.show(ui, |ui| {
+                ui.set_max_width((place.width() - 20.).max(120.));
+                if refusal.is_some() {
+                    ui.colored_label(p.danger, NOT_SENT);
+                }
+                // The event about the end of all attempts comes after the link.
+                let link = match self.link() {
+                    Some(link @ Link::Waiting { .. }) => link,
+                    _ => Link::Working,
+                };
+                self.attempt(ui, p, link, "Соединение…", lasts >= SHORT);
+            });
+        });
+    }
+
+    /// The sign-in page tells about a wait which Telegram demands, and what
+    /// comes after it.
+    pub(super) fn leave_wait_to_page(&mut self) {
+        let demanded = matches!(self.link(), Some(Link::Waiting { demanded: true, .. }));
+        if self.page == Page::Login && self.model.auth == Auth::Offline && demanded {
+            self.model.drop_wait();
+        }
+    }
+
+    fn attempt(&mut self, ui: &mut Ui, p: Palette, link: Link, working: &str, stops: bool) {
+        match link {
+            Link::Working | Link::Idle | Link::Refused => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Подключаемся к Telegram…");
+                    ui.label(working);
                 });
+                if !stops {
+                    return;
+                }
             }
-            Some(Link::Waiting { at, demanded, .. }) if demanded => {
+            Link::Waiting { at, demanded, .. } if demanded => {
                 let wait =
                     errors::pause(at.saturating_duration_since(Instant::now()).as_secs() + 1);
                 ui.label(format!(
@@ -231,7 +301,7 @@ impl App {
                 ));
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
-            Some(Link::Waiting { at, left, .. }) => {
+            Link::Waiting { at, left, .. } => {
                 let wait =
                     errors::pause(at.saturating_duration_since(Instant::now()).as_secs() + 1);
                 ui.label(format!("Нет соединения. Следующая попытка через {wait}."));
@@ -247,7 +317,6 @@ impl App {
         if p.action(ui, "Остановить подключение", false).clicked() {
             self.stop_connection(ui.ctx());
         }
-        true
     }
 
     pub(super) fn connect_now(&mut self) {

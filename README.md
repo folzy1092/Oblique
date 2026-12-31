@@ -318,6 +318,14 @@ Oblique хранит загруженные фотографии только в
 ваш аккаунт. Для остальных виден размытый предпросмотр и подсказка с причиной.
 Открыть фотографию на весь экран, сохранить её или скопировать пока нельзя.
 
+Вместо букв в списке чатов, в сведениях о чате и в контактах видны фотографии
+людей, групп и каналов. Сначала появляется размытый предпросмотр, затем сама
+фотография, если строка на экране. Для них действуют те же пределы памяти
+и то же правило о центре данных, а выключатель автоматической загрузки на них
+не влияет: они маленькие. Буквы остаются, если фотографии нет или автор её
+скрыл. Режим стримера закрывает эти фотографии и не запрашивает их. Рядом
+с сообщениями в группах лиц пока нет.
+
 События чата, например новый участник, другое название или закреплённое
 сообщение, стоят короткой строкой посередине. Звонок показан сообщением
 с результатом и длительностью. Редкие события называются «Служебное
@@ -327,9 +335,10 @@ Oblique хранит загруженные фотографии только в
 Защищённое сообщение можно прочитать, но нельзя скопировать, переслать
 или добавить на снимок. То же касается всего личного чата, если вы или
 собеседник запретили копировать и пересылать сообщения. Oblique узнаёт
-об этом из события в чате и из подробностей о собеседнике. До этого текст
-в таком чате ещё можно скопировать, а перед пересылкой, снимком и загрузкой
-файла Oblique каждый раз спрашивает Telegram.
+об этом из события в чате, а если его нет среди загруженных сообщений, сам
+спрашивает Telegram сразу после открытия чата. Пока ответ не пришёл, текст
+ещё можно скопировать. Перед пересылкой, снимком и загрузкой файла Oblique
+спрашивает Telegram каждый раз.
 
 Сообщение с автоудалением исчезает из окна и из памяти Oblique в свой срок
 по часам Telegram, а пока они неизвестны, по часам компьютера. В автономном
@@ -489,6 +498,36 @@ Telegram, соблюдается полностью, его нельзя сок�
 Он также ждёт вас после отклонённого сеанса, при несохранённой правке прокси
 и при несогласованном переносе настроек. Когда перенос согласован, Oblique
 подключается сам.
+
+## Если связь прервалась
+
+Когда связь пропадает, чаты остаются на экране. Написанные тексты, выбранный
+ответ и место в переписке сохраняются, а Oblique сам восстанавливает соединение
+с такими же паузами, как при запуске. Если связи нет дольше секунды, внизу
+списка чатов видно, что происходит. В узком окне с открытым чатом эта строка
+стоит над полем сообщения. «Подключиться сейчас» сокращает паузу, если её
+не назначил Telegram. «Остановить подключение» закрывает чаты.
+
+Без связи можно читать загруженные сообщения и писать тексты. Отправить,
+изменить, удалить или переслать сообщение нельзя. Если нажать Enter, текст
+останется в поле и сам потом не отправится: нажмите ещё раз, когда связь
+вернётся. Сообщения с таймером исчезают вовремя и без связи, автоблокировка
+тоже работает.
+
+Когда связь вернулась, список и открытые чаты обновляются на месте. Сообщение,
+которое вы читали, не сдвигается. Если вы были в конце чата, а новые сообщения
+не помещаются на экран, вверху окажется первое пропущенное. Если пропущено очень
+много сообщений, на их месте стоит надпись, а остальные загружаются при
+прокрутке или по кнопке. Пока Oblique не узнал о чате заново, в нём нельзя
+ничего сделать, а из группы нельзя копировать. Закрытые чаты загружаются снова,
+когда вы их откроете.
+
+Oblique закрывает чаты и ждёт вас, если Telegram отклонил сеанс или попытки
+закончились. Черновики остаются. Выход из аккаунта, который прервала потеря
+связи, нужно повторить.
+
+На настоящей сети это ещё не проверено. Список проверок есть в [описании
+транспорта][transport], раздел «A lost connection».
 
 ## Автоблокировка
 
@@ -674,7 +713,8 @@ Enter всегда начинает новую строку.
 похоже на пароль, ключ или токен, перед отправкой нужно подтвердить чат.
 «Вернуть черновик» восстанавливает текст до предупреждения. Изменения, которые
 вызвали предупреждение, остаются только в памяти до отправки и теряются при
-блокировке, смене аккаунта или отключении. В настройках можно отключить запрос
+блокировке, смене аккаунта или отключении от сети. Пока Oblique сам
+восстанавливает связь, они сохраняются. В настройках можно отключить запрос
 подтверждения. Тогда такие изменения по-прежнему не попадут в локальные
 черновики. Проверка может ошибаться. Всегда проверяйте текст и адресата.
 
@@ -853,13 +893,18 @@ after a click. A spoiler needs a click to open first. Loaded photos stay in memo
 8 MiB of files and 24 MiB of pictures. Oblique loads them only from the data
 centre of your account, the others keep their preview and say why. There is no
 larger view, saving or copying yet. Streamer mode hides photos together with the
-texts of a chat and requests nothing for them. Service events stand in the
+texts of a chat and requests nothing for them. The chat list, the details of a
+chat and the contacts show the pictures of people, groups and channels in place
+of letters. They have the same limits and need no click, because they are small.
+Streamer mode covers them and does not ask for them. There are none beside the
+messages of a group yet. Service events stand in the
 middle as one short line, and rare ones are only called **Служебное сообщение**.
 One-time media, paid media, stories and restricted messages stay a neutral line.
 A protected message can be read, but not copied, forwarded or put into a
 snapshot. The same holds for a whole private chat in which you or the other
-person has forbidden it. Oblique learns this from the event in the chat and from
-the details of the person. Until then a text can still be copied there, while
+person has forbidden it. Oblique learns this from the event in the chat, or asks
+Telegram by itself right after the chat is opened. Until the answer comes a text
+can still be copied there, while
 forwarding, a snapshot and a file download ask Telegram each time. A message
 with an auto-delete timer leaves the window and the memory of Oblique in time,
 by Telegram's clock, or by the clock of the computer until Telegram's is known.
@@ -966,6 +1011,28 @@ unavailable, it tries four more times and then waits for the button.
 Oblique waits for you after **Отключиться от сети** or a stopped attempt
 until you connect or restart it, after a rejected session, while a proxy
 edit is unsaved, and until an import matches the profile.
+
+A lost connection leaves the chats on the screen. Texts, the chosen reply and
+the place in a chat stay while Oblique repairs the connection by itself, with
+the pauses described above. After a second a line at the foot of the chat list
+tells about it. In a narrow window with an open chat it is above the message
+field. **Подключиться сейчас** shortens a pause unless Telegram demands it, and
+**Остановить подключение** closes the chats.
+
+Without a connection you can read what is loaded and write texts. Nothing can
+be sent, edited, deleted or forwarded. A text for which you pressed Enter stays
+in the field and is not sent later by itself. Timers of messages and the
+automatic lock go on.
+
+After the return the list and the open chats are renewed in place, and the
+message you were reading does not move. If you were at the end and the missed
+messages do not fit, the first of them is at the top. A heading marks the place
+of very many missed messages, which load when you scroll or press the button.
+Until Telegram has described a chat again, nothing can be done in it, and
+nothing can be copied from a group. A rejected session or the end of all
+attempts closes the chats and keeps the drafts. A sign-out which was cut off has
+to be repeated. None of this is proved on a real network yet. The section
+"A lost connection" of the [transport notes][transport] lists what to check.
 
 Keep your existing installation and data intact. The [importer][migration]
 accepts a selected version 0.7.0 test folder containing `extera.json` and

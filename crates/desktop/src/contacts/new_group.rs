@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Steps for one new ordinary group: people, name, explicit creation. After
 //! MawGram 0.7.0 boxes/add_contact_box.cpp and add_participants_box.cpp.
-use super::{Choice, ROW, UNNAMED};
+use super::{Album, Choice, ROW, UNNAMED};
 use crate::model::{
     Model,
     contacts::{Contacts, State},
@@ -47,7 +47,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
                 m.scope,
                 &mut m.contacts,
                 &mut m.new_group,
-                p,
+                &mut Album::new(&m.faces, &mut m.loads, &mut m.previews, p),
                 top,
                 settled,
             ) {
@@ -198,10 +198,11 @@ pub(super) fn people(
     scope: Scope,
     contacts: &mut Contacts,
     group: &mut NewGroup,
-    p: Palette,
+    album: &mut Album,
     top: f32,
     settled: bool,
 ) -> Option<Press> {
+    let p = album.p;
     let mut press = None;
     let count = group.chosen().len();
     ui.label(format!(
@@ -220,7 +221,7 @@ pub(super) fn people(
         press = ways_back(ui, settled).or(press.take());
     });
     match contacts.state() {
-        State::Ready => choices(ui, scope, contacts, group, p, top, settled),
+        State::Ready => choices(ui, scope, contacts, group, album, top, settled),
         State::Failed(error) => {
             ui.colored_label(p.danger, crate::errors::network(error));
             if ui.button("Повторить").clicked() {
@@ -285,10 +286,11 @@ fn choices(
     scope: Scope,
     contacts: &mut Contacts,
     group: &mut NewGroup,
-    p: Palette,
+    album: &mut Album,
     top: f32,
     settled: bool,
 ) {
+    let p = album.p;
     let count = contacts.matching();
     if count == 0 {
         ui.label("Контакты не найдены");
@@ -310,7 +312,7 @@ fn choices(
                 let id = egui::Id::unique(("new-group-person", scope, row.peer));
                 let doubt = group.in_doubt(row.peer);
                 let room = if doubt { 62. } else { 34. };
-                let (r, response) = line(ui, id, row.peer, name, Sense::click(), p, room);
+                let (r, response) = line(ui, id, row.peer, name, Sense::click(), album, room);
                 response.widget_info(|| {
                     let name = spoken(name, false, doubt);
                     egui::WidgetInfo::selected(egui::Role::CheckBox, true, chosen, name)
@@ -376,9 +378,10 @@ fn line(
     peer: PeerId,
     name: &str,
     sense: Sense,
-    p: Palette,
+    album: &mut Album,
     room: f32,
 ) -> (Rect, Response) {
+    let p = album.p;
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW));
     let response = ui.interact(r, id, sense);
     if response.gained_focus() {
@@ -391,13 +394,7 @@ fn line(
     let radius = 19.;
     let center = pos2(r.left() + radius + 7., r.center().y);
     let hide = p.streamer.elsewhere(peer, None);
-    if hide.avatar {
-        crate::streamer::avatar(ui, center, radius, p);
-    } else {
-        // The letter would tell the first one of a hidden name.
-        let title = if hide.name { "" } else { name };
-        crate::chats::avatar(ui, center, radius, peer, title, p);
-    }
+    album.avatar(ui, (center, radius), (peer, name), hide);
     let x = center.x + radius + 11.;
     let font = FontId::proportional(16.);
     let mut job = egui::text::LayoutJob::simple(
@@ -472,11 +469,13 @@ fn name(ui: &mut Ui, m: &mut Model, p: Palette, top: f32, settled: bool) -> Opti
     } else {
         "Таймер автоудаления из настроек Telegram группе не передаётся."
     });
-    members(ui, m.scope, &m.new_group, p, top);
+    let album = &mut Album::new(&m.faces, &mut m.loads, &mut m.previews, p);
+    members(ui, m.scope, &m.new_group, album, top);
     choice
 }
 
-pub(super) fn members(ui: &mut Ui, scope: Scope, group: &NewGroup, p: Palette, top: f32) {
+pub(super) fn members(ui: &mut Ui, scope: Scope, group: &NewGroup, album: &mut Album, top: f32) {
+    let p = album.p;
     let people = group.chosen();
     if people.is_empty() {
         ui.label("Никто не выбран. Вернитесь назад, чтобы выбрать людей.");
@@ -502,7 +501,7 @@ pub(super) fn members(ui: &mut Ui, scope: Scope, group: &NewGroup, p: Palette, t
                     _ => None,
                 };
                 let room = if sign.is_some() { 34. } else { 0. };
-                let (r, response) = line(ui, id, person.peer, name, sense, p, room);
+                let (r, response) = line(ui, id, person.peer, name, sense, album, room);
                 response.widget_info(|| {
                     let label = spoken(name, person.unreachable, doubt);
                     egui::WidgetInfo::labeled(egui::Role::Label, true, label)

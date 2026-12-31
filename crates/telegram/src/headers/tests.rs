@@ -411,7 +411,9 @@ fn an_answer_across_topics_of_one_group_can_be_followed() {
             });
             let reply = reply(&m).unwrap();
             assert!(matches!(reply.to, Target::Here(MessageId(3))));
+            // The answered message itself is newer than these words.
             assert_eq!(reply.quote.as_deref(), text);
+            assert!(reply.spare);
         }
     }
 }
@@ -439,4 +441,20 @@ fn a_copied_answer_can_name_the_author_of_the_words() {
         assert_eq!(name(&shown), Some(author));
         assert_ne!(forwarder.as_deref(), Some(author));
     }
+}
+
+/// In Saved Messages the bubble itself names the first author, so no line
+/// above it does.
+#[test]
+fn a_copy_is_known_without_a_line_about_it() {
+    let above = |m: &t::Message| row(m).extra.above.unwrap();
+    let mut saved = answer(user(OWNER), |r| r.reply_to_msg_id = Some(7));
+    assert!(!above(&saved).copied);
+    saved.fwd_from = from(|f| {
+        f.from_id = Some(user(7));
+        f.saved_from_peer = Some(supergroup(9));
+        f.saved_from_msg_id = Some(78);
+    });
+    let above = above(&saved);
+    assert!(above.copied && above.forward.is_none());
 }

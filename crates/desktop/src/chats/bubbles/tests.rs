@@ -35,6 +35,7 @@ fn only_one_known_author_joins_across_uninterrupted_local_history() {
         markers.before(Some(row), Some(prev)).joined
     };
     let mut markers = Markers {
+        missed: None,
         complete: false,
         unread: None,
         zone: &TimeZone::UTC,

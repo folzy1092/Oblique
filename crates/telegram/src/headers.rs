@@ -20,12 +20,14 @@ const LINE: usize = 256;
 const ELSEWHERE: &str = "Сообщение из другого чата";
 
 /// Few messages have any, so a row holds one pointer to them.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Headers {
     pub reply: Option<Reply>,
     /// The name can end with the signature of a post. Empty if the server did
     /// not describe the origin.
     pub forward: Option<Author>,
+    /// The message was forwarded, also if nothing says so above it.
+    pub copied: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -33,6 +35,9 @@ pub struct Reply {
     pub to: Target,
     /// The part which the sender has chosen. It stands instead of the line.
     pub quote: Option<Box<str>>,
+    /// The sender has not chosen it. Telegram gives it for the case that the
+    /// message itself cannot be shown.
+    pub spare: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -66,10 +71,11 @@ impl Headers {
         let reply = Reply {
             to: Target::Here(to),
             quote: None,
+            spare: false,
         };
         Arc::new(Self {
             reply: Some(reply),
-            forward: None,
+            ..Self::default()
         })
     }
 
@@ -149,7 +155,12 @@ pub(crate) fn of(
         reply.quote = None;
     }
     let forward = forward(m, names, owner, speaker);
-    (reply.is_some() || forward.is_some()).then(|| Arc::new(Headers { reply, forward }))
+    let headers = Headers {
+        copied: m.fwd_from.is_some(),
+        reply,
+        forward,
+    };
+    (headers.reply.is_some() || headers.forward.is_some()).then(|| Arc::new(headers))
 }
 
 fn reply(m: &t::Message, names: &Names) -> Option<Reply> {
@@ -160,6 +171,7 @@ fn reply(m: &t::Message, names: &Names) -> Option<Reply> {
             return Some(Reply {
                 to: elsewhere(author, Kind::Story),
                 quote: None,
+                spare: false,
             });
         }
     };
@@ -183,16 +195,6 @@ fn reply(m: &t::Message, names: &Names) -> Option<Reply> {
     if id.is_none() && !external {
         return None;
     }
-    // Telegram fills in what was quoted for an answer in another chat, even if
-    // the sender has not chosen a part.
-    let quote = header
-        .quote_text
-        .as_deref()
-        .filter(|_| header.quote || external);
-    let quote = quote.map(|text| {
-        let marks = entities::marks(text, header.quote_entities.as_ref());
-        line(&marks.covered(text))
-    });
     let to = match id {
         Some(id) if !away && !header.reply_to_scheduled && !header.reply_to_ephemeral => {
             Target::Here(MessageId(id))
@@ -213,9 +215,17 @@ fn reply(m: &t::Message, names: &Names) -> Option<Reply> {
             )
         }
     };
+    // Telegram fills in the text of an external answer also if the sender has
+    // not chosen a part.
+    let quote = header.quote_text.as_deref();
+    let quote = quote.filter(|_| header.quote || external).map(|text| {
+        let marks = entities::marks(text, header.quote_entities.as_ref());
+        line(&marks.covered(text))
+    });
     Some(Reply {
         to,
         quote: quote.filter(|text| !text.is_empty()),
+        spare: !header.quote,
     })
 }
 

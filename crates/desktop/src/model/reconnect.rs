@@ -93,7 +93,7 @@ impl Model {
     pub(super) fn suspend_choices(&mut self, next: Auth) {
         // Repeated offline notifications must not replace the first snapshot
         // with the empty login screen. Consumed drafts were settled first.
-        if self.auth == Auth::Authorized {
+        if self.shows_chats() {
             self.reconnect.restored_under_edit.clear();
             for peer in self.reconnect.covered.drain() {
                 self.reconnect.review.insert(peer, Review::Options);
@@ -171,10 +171,11 @@ impl Model {
             Review::Options => "Проверьте параметры черновика и подтвердите выбор.",
             Review::Reply => {
                 if let Some(id) = self.replies.get(&peer) {
-                    // Whatever the strip above the field can show.
-                    match self.timelines.get(&peer).map(|t| t.original(*id)) {
+                    // Whatever the strip above the field can show, once this
+                    // connection has told it.
+                    match self.timelines.get(&peer).map(|t| t.told_original(*id)) {
                         Some(Original::Found(_)) => return true,
-                        Some(Original::Gone) => {
+                        Some(Original::Gone(_)) => {
                             "Исходное сообщение удалено. Выберите другой ответ или отмените ответ."
                         }
                         _ => "Исходное сообщение ещё загружается. Подождите или отмените ответ.",

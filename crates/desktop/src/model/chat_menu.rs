@@ -4,6 +4,7 @@ use super::{
     Auth, Command, Dialog, DialogFilter, Message, MessageId, Model, PeerId, Reading, has_unread,
 };
 use oblique_telegram::Failure;
+use std::collections::HashSet;
 use zeroize::Zeroize;
 
 impl Model {
@@ -75,6 +76,8 @@ impl Model {
             && self.auth == Auth::Authorized
             && !t.passive
             && !t.loading
+            && t.renewal.is_none()
+            && !self.untold.contains(&peer)
             && !t.refreshing_head
             && whole
             && !t.rows.range(start..).any(Message::counts)
@@ -165,35 +168,13 @@ impl Model {
     /// The account has no such chat any more. Nothing here is asked of the
     /// server, and a later page of the list may bring the chat back as new.
     pub(crate) fn forget_chat(&mut self, peer: PeerId) {
-        let Some(index) = self.indices.remove(&peer) else {
-            return;
-        };
-        self.dialogs.remove(index);
-        for (i, dialog) in self.dialogs.iter().enumerate().skip(index) {
-            self.indices.insert(dialog.peer, i);
-        }
-        if self.dialog_anchor.as_ref().is_some_and(|a| a.peer == peer) {
-            self.dialog_anchor = None;
-        }
-        self.folders.forget(peer);
-        self.refilter();
         if self.secondary == Some(peer) {
             self.secondary = None;
         }
         if self.primary == Some(peer) {
             self.primary = self.secondary.take();
         }
-        self.timelines.remove(&peer);
-        self.timeline_order.retain(|p| *p != peer);
-        self.live_heads.remove(&peer);
-        self.recent.reset(Some(peer));
-        self.reads.remove(&peer);
-        self.marking.remove(&peer);
-        self.muting.remove(&peer);
-        self.forget_found(peer);
-        if self.details.is_some_and(|(p, _)| p == peer) {
-            self.details = None;
-        }
+        self.leave_list(&HashSet::from([peer]));
         // The question has said that the draft goes too.
         self.guard.forget(peer);
         self.replies.remove(&peer);
@@ -205,6 +186,33 @@ impl Model {
         if let Some(mut text) = self.drafts.remove(&peer.0) {
             text.zeroize();
         }
+    }
+
+    /// These chats go with their messages. What the person has written for them
+    /// stays.
+    pub(super) fn leave_list(&mut self, gone: &HashSet<PeerId>) {
+        if gone.is_empty() {
+            return;
+        }
+        self.hold_view(|peer| gone.contains(&peer));
+        self.dialogs.retain(|dialog| !gone.contains(&dialog.peer));
+        let rows = self.dialogs.iter().enumerate();
+        self.indices = rows.map(|(i, dialog)| (dialog.peer, i)).collect();
+        for &peer in gone {
+            self.folders.forget(peer);
+            self.untold.remove(&peer);
+            self.unpaged.remove(&peer);
+            self.timelines.remove(&peer);
+            self.live_heads.remove(&peer);
+            self.recent.reset(Some(peer));
+            self.reads.remove(&peer);
+            self.marking.remove(&peer);
+            self.muting.remove(&peer);
+            self.forget_found(peer);
+        }
+        self.timeline_order.retain(|peer| !gone.contains(peer));
+        self.details.take_if(|(peer, _)| gone.contains(peer));
+        self.refilter();
         self.commands.retain(|command| match command {
             Command::History { peer: p, .. }
             | Command::Search { peer: p, .. }
@@ -215,7 +223,7 @@ impl Model {
             | Command::Mute { peer: p, .. }
             | Command::PinDialog { peer: p, .. }
             | Command::Archive { peer: p, .. }
-            | Command::Typing(p) => *p != peer,
+            | Command::Typing(p) => !gone.contains(p),
             _ => true,
         });
     }

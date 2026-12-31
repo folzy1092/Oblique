@@ -3,6 +3,7 @@
 //! and again only if the person asks. Unknown values are named as such.
 use super::super::{active_window, presence};
 use super::{Model, Palette, PeerId, card, egui};
+use crate::model::held::OFFLINE;
 use crate::streamer::{HIDDEN, Hide};
 use egui::{Button, Id, Label, RichText, Ui, UiBuilder};
 use oblique_telegram::profile::{Person, Profile, Room, Subject};
@@ -69,7 +70,9 @@ pub(super) fn show(ui: &mut Ui, m: &Model, p: Palette, peer: PeerId, hide: Hide)
         let id = Id::unique(("details-again", m.scope, peer, ui.layer_id()));
         ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
             ui.horizontal(|ui| {
-                again = ui.button(label).clicked() && !details.loading();
+                let button = ui.add_enabled(m.online(), Button::new(label));
+                let button = button.on_disabled_hover_text(OFFLINE);
+                again = button.clicked() && !details.loading();
                 if details.loading() {
                     ui.spinner();
                 }

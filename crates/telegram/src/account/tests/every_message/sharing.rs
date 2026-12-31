@@ -247,7 +247,7 @@ fn the_lines_say_which_of_the_two_happened() {
 /// An answer on the screen names a service line from another time. What it says
 /// about copying was true then, and nobody knows whether it still is.
 #[tokio::test]
-async fn an_old_answered_line_says_nothing_about_copying() {
+async fn an_old_line_says_nothing_about_copying() {
     let rows = f::messages::GetHistory::CONSTRUCTOR_ID;
     let get = f::messages::GetMessages::CONSTRUCTOR_ID;
     for closed in [false, true] {
@@ -259,6 +259,13 @@ async fn an_old_answered_line_says_nothing_about_copying() {
         let script = scripted(vec![
             (rows, Ok(page(vec![answer.into()], vec![]))),
             (get, Ok(page(vec![toggle(20, !closed).into()], vec![]))),
+            (
+                rows,
+                Ok(page(
+                    vec![toggle(21, !closed).into(), text(20).into()],
+                    vec![],
+                )),
+            ),
         ]);
         let mut c = authorized_fixture(&a, script).await;
         if closed {
@@ -278,5 +285,101 @@ async fn an_old_answered_line_says_nothing_about_copying() {
         .await
         .unwrap();
         assert_eq!(told(&mut events), []);
+        // Nor does a line near a message which is shown with its neighbours.
+        c.command(Command::SearchContext {
+            request: 10,
+            peer: PEER,
+            around: MessageId(20),
+        })
+        .await
+        .unwrap();
+        assert_eq!(told(&mut events), []);
+    }
+}
+
+/// The window still knows from an earlier worker that the chat was closed.
+#[tokio::test]
+async fn a_chat_which_has_been_opened_meanwhile_is_told_by_the_next_worker() {
+    let user = f::users::GetFullUser::CONSTRUCTOR_ID;
+    for full in [true, false] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        a.sharing.earlier.lock().unwrap().insert(PEER);
+        let replies = [(user, Ok(documents::full(false)))];
+        let replies = scripted(replies.into_iter().filter(|_| full).collect());
+        let mut c = authorized_fixture(&a, replies).await;
+        if full {
+            let ticket = Arc::new(());
+            let command = Command::Profile {
+                request: 7,
+                peer: PEER,
+                ticket: Arc::downgrade(&ticket),
+            };
+            c.command(command).await.unwrap();
+        } else {
+            let line = new(toggle(46, false), 11);
+            c.process(incoming(vec![line], vec![])).await.unwrap();
+        }
+        assert_eq!(told(&mut events).first(), Some(&Some(false)));
+        // Only once.
+        let line = new(toggle(47, false), 12);
+        c.process(incoming(vec![line], vec![])).await.unwrap();
+        assert!(!told(&mut events).contains(&Some(false)));
+    }
+    // Another person can sign in.
+    let known = Loaded::default();
+    known.earlier.lock().unwrap().insert(PEER);
+    known.clear();
+    let line = new(toggle(46, false), 11);
+    assert!(known.changes([line].iter()).is_none());
+}
+
+/// The messages of the chat say nothing, so the record is read when the chat is
+/// opened, after everything which the person waits for.
+#[tokio::test(start_paused = true)]
+async fn an_opened_chat_is_looked_up_once() {
+    let user = f::users::GetFullUser::CONSTRUCTOR_ID;
+    let soon = Duration::from_secs(1);
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let failure = Err(RpcFailure::Other(Failure::Timeout));
+    let replies = vec![(user, failure), (user, Ok(documents::full(true)))];
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    c.wire = Wire::fixture_active(c.wire.session.clone(), scripted(replies));
+    let (commands, mut waiting) = mpsc::channel(4);
+    let client = super::super::cancel::handle(&a, mpsc::channel(1).1).0;
+    let show = |chat: Option<i64>| client.show(client.scope(), [chat.map(PeerId), None]);
+
+    show(Some(PEER.0));
+    let mut looked = vec![];
+    // The first answer is lost. The person comes back to the chat, twice.
+    for _ in 0..3 {
+        let input = c.next(&mut waiting, 0).await.unwrap();
+        assert!(matches!(input, Input::Shown));
+        c.process(input).await.unwrap();
+        commands
+            .try_send(super::super::disconnected(history(None)))
+            .unwrap();
+        let input = c.next(&mut waiting, 0).await.unwrap();
+        assert!(matches!(input, Input::Stale(_) | Input::Command(_)));
+        while let Ok(input) = tokio::time::timeout(soon, c.next(&mut waiting, 0)).await {
+            let input = input.unwrap();
+            let Input::Record(peer) = input else { break };
+            assert_eq!(peer, PEER);
+            c.process(input).await.unwrap();
+            looked.push(told(&mut events));
+        }
+        show(None);
+        let input = c.next(&mut waiting, 0).await.unwrap();
+        c.process(input).await.unwrap();
+        show(Some(PEER.0));
+    }
+    assert_eq!(looked, [vec![], vec![Some(true)]]);
+
+    // A group has marks of its own, and nobody closes the saved messages.
+    let owner = c.wire.session.owner().unwrap().unwrap();
+    for chat in [-73, owner] {
+        show(Some(chat));
+        let input = c.next(&mut waiting, 0).await.unwrap();
+        c.process(input).await.unwrap();
+        assert!(c.unread_record().is_none());
     }
 }

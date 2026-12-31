@@ -21,6 +21,7 @@ pub(super) fn handle(
         shown: actor.shown.clone(),
         wanted: Default::default(),
         link: actor.link.clone(),
+        closed: Default::default(),
         clock: Default::default(),
         cancelling: std::sync::atomic::AtomicUsize::new(0),
         events,

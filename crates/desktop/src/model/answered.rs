@@ -2,10 +2,10 @@
 //! Answered messages which are not in the loaded history. The headers of their
 //! answers show one line of each. They live in the timeline, so they go with it
 //! after a gap, a lock, a sign-out or a change of the account.
-use super::{Auth, Command, Message, MessageId, Model, PeerId, Timeline, content};
+use super::{Command, Message, MessageId, Model, PeerId, Timeline, content};
 use oblique_telegram::{ANSWERED, Answered, Failure};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -17,10 +17,12 @@ const LONGEST_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub(super) struct Answers {
-    /// None for a message which is deleted or out of reach.
-    known: HashMap<MessageId, Option<Answered>>,
+    known: HashMap<MessageId, Result<Answered, Gone>>,
     /// The oldest first.
     order: VecDeque<MessageId>,
+    /// From before a break. Their words stay on the screen until this
+    /// connection has told them again.
+    stale: HashSet<MessageId>,
     request: Option<u64>,
     /// After a failure.
     later: Option<Instant>,
@@ -31,12 +33,42 @@ pub(super) struct Answers {
 pub(crate) enum Original {
     /// Not loaded and not asked for yet, or on its way.
     Unknown,
-    Gone,
+    Gone(Gone),
     Found(Answered),
 }
 
+/// Why nobody can show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gone {
+    /// It has been deleted or has expired since, so nothing repeats its words.
+    Removed,
+    /// Telegram has not found it.
+    Missing,
+}
+
 impl Answers {
-    fn put(&mut self, id: MessageId, answered: Option<Answered>) {
+    /// No answer comes any more, and what is known can have changed meanwhile.
+    pub(super) fn interrupt(&mut self) {
+        self.request = None;
+        self.later = None;
+        self.failures = 0;
+        let deleted = Err(Gone::Removed);
+        let open = self.known.iter().filter(|(_, known)| **known != deleted);
+        self.stale = open.map(|(id, _)| *id).collect();
+    }
+
+    /// Nobody has to ask for it.
+    fn settled(&self, id: MessageId) -> bool {
+        self.known.contains_key(&id) && !self.stale.contains(&id)
+    }
+
+    fn put(&mut self, id: MessageId, answered: Result<Answered, Gone>) {
+        // A deleted number never comes back. The answer to an older question can
+        // still describe the message, or say only that it is missing.
+        if let Some(Err(Gone::Removed)) = self.known.get(&id) {
+            return;
+        }
+        self.stale.remove(&id);
         if self.known.insert(id, answered).is_some() {
             return;
         }
@@ -45,13 +77,17 @@ impl Answers {
             && let Some(oldest) = self.order.pop_front()
         {
             self.known.remove(&oldest);
+            self.stale.remove(&oldest);
         }
     }
 
     /// The dates on which some of them have to be gone.
     pub(super) fn expiries(&self) -> impl Iterator<Item = (MessageId, Option<i32>)> {
-        let found = |(id, answered): (&MessageId, &Option<Answered>)| {
-            answered.as_ref().map(|answered| (*id, answered.expires))
+        let found = |(id, answered): (&MessageId, &Result<Answered, Gone>)| {
+            answered
+                .as_ref()
+                .ok()
+                .map(|answered| (*id, answered.expires))
         };
         self.known.iter().filter_map(found)
     }
@@ -64,13 +100,21 @@ impl Timeline {
         }
         match self.answers.known.get(&id) {
             None => Original::Unknown,
-            Some(None) => Original::Gone,
-            Some(Some(answered)) => Original::Found(answered.clone()),
+            Some(Err(gone)) => Original::Gone(*gone),
+            Some(Ok(answered)) => Original::Found(answered.clone()),
         }
     }
 
-    pub(super) fn note_answered(&mut self, id: MessageId, answered: Option<Answered>) {
-        let expires = answered.as_ref().and_then(|answered| answered.expires);
+    /// The same, but only as this connection has told it.
+    pub(super) fn told_original(&self, id: MessageId) -> Original {
+        if self.has(id) && !self.confirmed(id) || self.answers.stale.contains(&id) {
+            return Original::Unknown;
+        }
+        self.original(id)
+    }
+
+    pub(super) fn note_answered(&mut self, id: MessageId, answered: Result<Answered, Gone>) {
+        let expires = answered.as_ref().ok().and_then(|answered| answered.expires);
         self.next_expiry = content::sooner(self.next_expiry, expires);
         self.answers.put(id, answered);
     }
@@ -78,7 +122,7 @@ impl Timeline {
     /// Another copy of a message which some header can show.
     pub(super) fn renew_answered(&mut self, row: &Message) {
         if self.answers.known.contains_key(&row.id) {
-            self.note_answered(row.id, Some(row.answered()));
+            self.note_answered(row.id, Ok(row.answered()));
         }
     }
 
@@ -92,7 +136,7 @@ impl Timeline {
             .filter(gone)
             .collect();
         for id in lost {
-            self.note_answered(id, None);
+            self.note_answered(id, Err(Gone::Removed));
         }
     }
 }
@@ -105,15 +149,16 @@ impl Model {
         peer: PeerId,
         ids: impl Iterator<Item = MessageId>,
     ) -> Option<Duration> {
-        if self.auth != Auth::Authorized || self.group_unavailable(peer) {
+        if !self.online() || self.untold.contains(&peer) || self.group_unavailable(peer) {
             return None;
         }
         let t = self.timelines.get_mut(&peer)?;
         if t.answers.request.is_some() {
             return None;
         }
-        let known = |id: &MessageId| t.has(*id) || t.answers.known.contains_key(id);
-        let mut ids: Vec<_> = ids.filter(|id| !known(id)).collect();
+        let mut ids: Vec<_> = ids
+            .filter(|id| !t.has(*id) && !t.answers.settled(*id))
+            .collect();
         ids.sort_unstable_by_key(|id| id.0);
         ids.dedup();
         ids.truncate(ANSWERED);
@@ -153,7 +198,7 @@ impl Model {
                 t.answers.later = None;
                 t.answers.failures = 0;
                 for (id, answered) in found.into_iter().take(ANSWERED) {
-                    t.note_answered(id, answered);
+                    t.note_answered(id, answered.ok_or(Gone::Missing));
                 }
             }
             Err(error) => {

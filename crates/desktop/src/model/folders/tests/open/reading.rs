@@ -852,6 +852,7 @@ fn the_timer_of_the_last_message_comes_with_the_answer() {
             expires: ends.then_some(END),
             people: false,
             counts: true,
+            ..Default::default()
         };
         answer_chats(&mut m, ticket, Ok((vec![row.clone()], vec![facts])));
         assert!(m.dialog(peer).unwrap() == &row);

@@ -368,6 +368,7 @@ pub(crate) struct Wire {
     pub(crate) limits: crate::outbox::Limits,
     pub(crate) statuses: crate::profile::Statuses,
     pub(crate) sharing: crate::sharing::Facts,
+    pub(crate) faces: crate::faces::Facts,
     pub(crate) sounds: crate::sounds::Facts,
     // A cached refusal is never a new server wait. Record only actual replies
     // and the precise RPC that failed, even for commands with several requests.
@@ -405,6 +406,7 @@ impl Wire {
             limits: Default::default(),
             statuses: Default::default(),
             sharing: Default::default(),
+            faces: Default::default(),
             sounds: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
@@ -442,6 +444,7 @@ impl Wire {
             limits: Default::default(),
             statuses: Default::default(),
             sharing: Default::default(),
+            faces: Default::default(),
             sounds: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
@@ -480,6 +483,7 @@ impl Wire {
             limits: Default::default(),
             statuses: Default::default(),
             sharing: Default::default(),
+            faces: Default::default(),
             sounds: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),

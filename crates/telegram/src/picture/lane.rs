@@ -4,7 +4,7 @@
 //! their way, and only for these. No trouble with a picture ends the
 //! connection. Only from the home data centre: another one needs an
 //! authorization there.
-use super::{PhotoId, Picture, PictureFile};
+use super::{MAX_PICTURE_FILE, PhotoId, Picture, PictureFile};
 use crate::{
     Event, Failure, MessageId, PeerId, chats,
     wire::{Courier, FileRefusal, RpcFailure},
@@ -414,9 +414,18 @@ impl Order {
         if home.map_err(|_| PictureFailure::Later)? != source.dc {
             return Err(PictureFailure::Elsewhere.into());
         }
-        let size = want.file.size();
-        let mut bytes = Zeroizing::new(Vec::with_capacity(size));
-        while bytes.len() < size {
+        let peer = match source.face {
+            Some(peer) => Some(self.owner(peer).await?),
+            None => None,
+        };
+        // The file of a face has the length which its last part gives it.
+        let size = match want.file.size() {
+            0 => MAX_PICTURE_FILE as usize,
+            size => size,
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        let mut whole = false;
+        while bytes.len() < size && !whole {
             if self.stop.get() {
                 return Err(Trouble::Stopped);
             }
@@ -430,13 +439,21 @@ impl Order {
                 // Then the server answers with the file and not with the
                 // address of a cache for popular ones.
                 cdn_supported: false,
-                location: t::InputPhotoFileLocation {
-                    id: want.picture.id.0,
-                    access_hash: source.access_hash,
-                    file_reference: source.reference().clone(),
-                    thumb_size: char::from(want.file.letter).into(),
-                }
-                .into(),
+                location: match &peer {
+                    Some(peer) => t::InputPeerPhotoFileLocation {
+                        big: false,
+                        peer: peer.clone(),
+                        photo_id: want.picture.id.0,
+                    }
+                    .into(),
+                    None => t::InputPhotoFileLocation {
+                        id: want.picture.id.0,
+                        access_hash: source.access_hash,
+                        file_reference: source.reference().clone(),
+                        thumb_size: char::from(want.file.letter).into(),
+                    }
+                    .into(),
+                },
                 offset: bytes.len() as i64,
                 limit: part as i32,
             };
@@ -450,13 +467,18 @@ impl Order {
                 return Err(PictureFailure::Gone.into());
             };
             let answer = Zeroizing::new(answer.bytes);
-            if answer.len() != part.min(size - bytes.len()) {
+            whole = peer.is_some() && answer.len() < part;
+            if !whole && answer.len() != part.min(size - bytes.len()) {
                 return Err(PictureFailure::Gone.into());
             }
             bytes.extend_from_slice(&answer);
             if answer.len() == part && time < QUICK {
                 self.pace.set(PART);
             }
+        }
+        // Without its last part it is too long.
+        if peer.is_some() && !whole {
+            return Err(PictureFailure::Gone.into());
         }
         // The type which the server names is not looked at, as in MawGram.
         if !bytes.starts_with(b"\xff\xd8\xff") {
@@ -465,10 +487,25 @@ impl Order {
         Ok(bytes)
     }
 
+    /// The person or the chat of a small photograph, by which it is asked for.
+    async fn owner(&self, peer: PeerId) -> Result<e::InputPeer, Trouble> {
+        let id = grammers_session::types::PeerId::from_bot_api_dialog_id(peer.0);
+        let known = self
+            .courier
+            .session
+            .peer_ref(id.ok_or(PictureFailure::Gone)?);
+        let known = known.await.map_err(|_| PictureFailure::Later)?;
+        Ok(known.ok_or(PictureFailure::Gone)?.into())
+    }
+
     /// Read the message again. It must still show this photograph openly.
     async fn renew(&self) -> Result<(), Trouble> {
         let Self { courier, want, .. } = self;
         let source = want.picture.source.as_ref().ok_or(PictureFailure::Gone)?;
+        // There is no message to read again.
+        if source.face.is_some() {
+            return Err(PictureFailure::Gone.into());
+        }
         let peer = grammers_session::types::PeerId::from_bot_api_dialog_id(want.peer.0);
         let peer = peer.ok_or(PictureFailure::Gone)?;
         let channel = peer.kind() == PeerKind::Channel;

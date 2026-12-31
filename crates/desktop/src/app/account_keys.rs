@@ -176,7 +176,7 @@ impl App {
             return None;
         }
         match (self.page, m.auth) {
-            (Page::Chats, Auth::Authorized) if self.local.is_some() || self.startup.lab => (),
+            (Page::Chats, _) if m.shows_chats() && (self.local.is_some() || self.startup.lab) => {}
             (Page::Login, Auth::Offline) if self.client.is_none() && self.draft_writes == 0 => {
                 let status = self
                     .overview

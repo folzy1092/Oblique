@@ -94,6 +94,11 @@ impl Desk {
         }
     }
 
+    /// A sign-out is on its way.
+    pub(super) fn signs_out(&self) -> bool {
+        self.parting == Some(Parting::SignOut)
+    }
+
     /// Another account, or this one opened again.
     fn enter(&mut self, model: &Model) {
         if self.scope.replace(model.scope) != Some(model.scope) {
@@ -113,8 +118,7 @@ impl Desk {
         self.follow(&event);
         let news = self.overhear(model, &mut event);
         self.count.changed = true;
-        if matches!(event, tg::Event::Auth(tg::Auth::Offline)) && model.auth == tg::Auth::Authorized
-        {
+        if matches!(event, tg::Event::Auth(tg::Auth::Offline)) && model.shows_chats() {
             let now = server_time(model);
             let missing = |(peer, ..): &(PeerId, u32, bool)| model.dialog(*peer).is_none();
             self.count.before.retain(missing);
@@ -158,6 +162,13 @@ impl Desk {
             if over || parting == Some(Parting::SignOut) {
                 self.notices.clear();
             }
+        } else if matches!(event, tg::Event::Repairing) {
+            if self.link == Link::Up {
+                self.link = Link::Broken;
+            }
+            // The worker has refused a sign-out which was on its way. The end
+            // of this break must not pass for it.
+            self.parting.take_if(|p| *p == Parting::SignOut);
         } else if let Some(error) = event.failure() {
             use tg::Failure::{Busy, FloodWait, Pending};
             let general = matches!(event, tg::Event::Failed(_));
@@ -236,7 +247,7 @@ pub(super) fn server_time(model: &Model) -> UnixTime {
             .duration_since(SystemTime::UNIX_EPOCH)
             .ok()
     };
-    let now = model.clock.now().or_else(local).unwrap_or_default();
+    let now = model.server_now().or_else(local).unwrap_or_default();
     let seconds = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
     UnixTime::new(seconds).expect("not negative")
 }
@@ -444,7 +455,9 @@ impl App {
             return;
         }
         self.desk.enter(&self.model);
-        if self.model.auth == tg::Auth::Offline {
+        // While the chats are held the worker has said so itself. What it does
+        // at this moment can already belong to the next event.
+        if self.model.auth == tg::Auth::Offline && self.model.held.is_none() {
             let by_itself = self.repairs();
             self.desk.repaired(by_itself);
         }

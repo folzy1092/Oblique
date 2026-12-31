@@ -182,6 +182,8 @@ pub struct Palette {
     pub outline: Color,
     pub text: Color,
     pub chat_name: Color,
+    /// `primary` for words on every row of a list.
+    pub list_accent: Color,
     pub muted: Color,
     pub danger: Color,
     pub round: u8,
@@ -666,6 +668,7 @@ impl Theme {
             outline: hsl(h, a * 1.15, if dark { 0.46 } else { 0.52 }),
             text,
             chat_name: text,
+            list_accent: text,
             muted,
             danger: if dark {
                 Color::from_rgb(255, 183, 167)
@@ -728,19 +731,20 @@ impl Theme {
                 );
             }
         }
+        // Choose one legible tone for both headings and virtualized rows.
+        // The same name can move between an idle, hovered and selected row.
+        let backgrounds = [
+            low,
+            selected,
+            low.blend(pal.panel),
+            surface.blend(pal.panel),
+        ];
+        pal.list_accent = (0..5)
+            .map(|step| primary.lerp_to_gamma(text, step as f32 / 5.))
+            .find(|&ink| backgrounds.iter().all(|&bg| contrast(ink, bg) >= 4.5))
+            .unwrap_or(text);
         if self.name_accent {
-            // Choose one legible tone for both headings and virtualized rows.
-            // The same name can move between an idle, hovered and selected row.
-            let backgrounds = [
-                low,
-                selected,
-                low.blend(pal.panel),
-                surface.blend(pal.panel),
-            ];
-            pal.chat_name = (0..5)
-                .map(|step| primary.lerp_to_gamma(text, step as f32 / 5.))
-                .find(|&ink| backgrounds.iter().all(|&bg| contrast(ink, bg) >= 4.5))
-                .unwrap_or(text);
+            pal.chat_name = pal.list_accent;
         }
         pal
     }
@@ -1093,6 +1097,8 @@ mod tests {
                             contrast(p.chat_name, bg) >= 4.5,
                             "{mode:?} {dark} {accent:?}"
                         );
+                        // Names and drafts have it without the switch as well.
+                        assert_eq!(p.chat_name, p.list_accent);
                     }
                 }
             }

@@ -45,8 +45,12 @@ fn message(id: i32, text: &str) -> Message {
 fn reply(to: Target, quote: Option<&str>) -> Option<Arc<Headers>> {
     let quote = quote.map(Into::into);
     Some(Arc::new(Headers {
-        reply: Some(Reply { to, quote }),
-        forward: None,
+        reply: Some(Reply {
+            to,
+            quote,
+            spare: false,
+        }),
+        ..Default::default()
     }))
 }
 
@@ -75,6 +79,7 @@ fn forwarded(id: i32, name: &str) -> Message {
     row.extra.above = Some(Arc::new(Headers {
         reply: None,
         forward: Some(person(name, 1)),
+        copied: true,
     }));
     row
 }
@@ -95,6 +100,8 @@ struct Stand {
     texts: Vec<(String, Rect, Color32)>,
     bars: Vec<(Rect, Color32)>,
     nodes: Vec<(Role, String, Rect)>,
+    /// The texts of which no edge cuts off a part.
+    whole: Vec<String>,
 }
 
 impl Stand {
@@ -123,6 +130,7 @@ impl Stand {
             texts: vec![],
             bars: vec![],
             nodes: vec![],
+            whole: vec![],
         };
         stand.rest();
         stand
@@ -159,12 +167,16 @@ impl Stand {
         out.textures_delta.clear();
         self.texts.clear();
         self.bars.clear();
+        self.whole.clear();
         for shape in &out.shapes {
             match &shape.shape {
                 Shape::Text(t) => {
                     let bounds = Rect::from_min_size(t.pos, t.galley.size());
                     let ink = t.galley.job.sections.last().map(|s| s.format.color);
                     let text = t.galley.text().to_owned();
+                    if shape.clip_rect.contains_rect(bounds) {
+                        self.whole.push(text.clone());
+                    }
                     self.texts.push((text, bounds, ink.unwrap_or_default()));
                 }
                 Shape::Rect(r) if r.rect.width() == BAR => self.bars.push((r.rect, r.fill)),
@@ -407,6 +419,37 @@ fn a_quote_stands_instead_of_the_line() {
     x.tell(vec![(7, None)]);
     let (gone, quote) = (x.text(GONE).unwrap(), x.text("чужие слова").unwrap());
     assert!(gone.bottom() <= quote.top() + 0.5);
+}
+
+/// An answer across the topics of a group brings the words of the message.
+#[test]
+fn spare_words_stand_only_for_a_message_which_is_gone() {
+    let spare = |id, to| {
+        let mut row = answer(id, to, Some("старые слова"));
+        let above = Arc::make_mut(row.extra.above.as_mut().unwrap());
+        above.reply.as_mut().unwrap().spare = true;
+        row
+    };
+    let mut x = Stand::new(vec![
+        message(10, "Новые слова"),
+        spare(11, 10),
+        spare(12, 7),
+    ]);
+    assert_eq!(x.texts("Новые слова").len(), 2);
+    assert!(x.text("старые слова").is_none());
+    x.tell(vec![(7, None)]);
+    let (gone, words) = (x.text(GONE).unwrap(), x.text("старые слова").unwrap());
+    assert!(gone.bottom() <= words.top() + 0.5);
+    assert_eq!(x.texts("старые слова").len(), 1);
+    // Whoever deletes a message does not want its words here either.
+    let deleted = Network::Deleted {
+        peer: Some(PEER),
+        ids: vec![MessageId(10)],
+    };
+    x.m.ingest(x.m.scope, deleted);
+    x.rest();
+    assert_eq!(x.texts(GONE).len(), 2);
+    assert_eq!(x.texts("старые слова").len(), 1);
 }
 
 #[test]

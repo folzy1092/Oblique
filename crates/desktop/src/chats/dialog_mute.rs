@@ -30,7 +30,8 @@ impl Badges {
         &mut self,
         ui: &Ui,
         row: &Response,
-        pinned: bool,
+        // The end of the upper line.
+        right: f32,
         color: Color32,
         until: i64,
         title: &mut Painter,
@@ -54,11 +55,8 @@ impl Badges {
         ui.ctx()
             .accesskit_node_builder(row.id, |node| node.set_description(description));
 
-        // Use the upper line only. Leave the pin, unread badge and preview in place.
-        let center = pos2(
-            row.rect.right() - if pinned { 36. } else { 19. },
-            row.rect.center().y - 11.,
-        );
+        // Use the upper line only. Leave the time and the lower line in place.
+        let center = pos2(right - 9., row.rect.center().y - 11.);
         let mut clip = title.clip_rect();
         clip.max.x = clip.max.x.min(center.x - 12.);
         title.shrink_clip_rect(clip);
@@ -108,7 +106,7 @@ mod tests {
     };
 
     #[test]
-    fn list_marks_only_confirmed_mutes_and_preserves_pin_unread_and_preview() {
+    fn list_marks_only_confirmed_mutes_and_preserves_unread_and_preview() {
         let mut m = Model::new(Scope {
             account: AccountId(1),
             generation: 1,
@@ -167,12 +165,11 @@ mod tests {
                         })
                         .unwrap()
                 };
-                let pin = pos2(row.right() - 19., row.center().y - 11.);
-                assert_eq!(
-                    out.shapes.iter().any(
-                        |s| matches!(&s.shape, Shape::Circle(c) if c.radius == 3. && c.center.distance(pin) < 0.6)
-                    ),
-                    pinned
+                // The number of new messages takes the place of the pin.
+                assert!(
+                    !out.shapes.iter().any(
+                        |s| matches!(&s.shape, Shape::Circle(c) if c.radius == 3. && row.contains(c.center))
+                    )
                 );
                 let unread = text("7");
                 let preview = text(&m.dialogs[index].preview);
@@ -193,8 +190,7 @@ mod tests {
                 assert_eq!(slashes.len(), usize::from(marked));
                 if let Some([a, b]) = slashes.first() {
                     assert!(text(&m.dialogs[index].title).1.right() < a.x);
-                    assert!(b.y < unread.0.y);
-                    assert!(!pinned || b.x < pin.x - 3.);
+                    assert!(b.y < unread.0.y && b.x < row.right());
                 }
             }
         }
@@ -224,7 +220,8 @@ mod tests {
                 assert_eq!(badges.now(), Some((now / 1000) as i64));
                 for until in [i64::MAX, 104, 101] {
                     let (r, row) = ui.allocate_exact_size(vec2(224., 54.), Sense::click());
-                    badges.paint(ui, &row, false, Color32::RED, until, &mut ui.painter_at(r));
+                    let end = r.right() - 10.;
+                    badges.paint(ui, &row, end, Color32::RED, until, &mut ui.painter_at(r));
                 }
                 badges.schedule(ui.ctx());
             });

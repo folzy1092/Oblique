@@ -216,6 +216,19 @@ fn only_a_neighbour_which_can_mislead_leads_to_a_question() {
         "网址：[example.org]，谢谢",
         "詳細は[https://example.org/a]をご覧ください",
         "링크:[https://example.org/a]입니다",
+        "Voilà:[example.org], größer:[https://example.org/a]",
+        "1)[example.org] 2.[t.me/example]",
+        "->[example.org] =>[t.me/example] >>[example.org]",
+        "▶\u{fe0f}[t.me/example] ⏰[example.org] ●[example.org]",
+        "цена 100₽:[https://example.org/a]",
+        "官网\u{3000}[example.org]。",
+        "See [example.org]'s page and [https://example.org]’s",
+        "ℹ\u{fe0f}[https://example.org/a] 🆕[t.me/example]",
+        "Сайт|[https://example.org/a]| ·[https://example.org/a]",
+        "\u{200e}[https://example.org/a] Voir «\u{202f}[https://example.org/a]\u{202f}».",
+        "+20°C:[https://example.org/a] Liên kết:[https://example.org/a]",
+        "🇷🇺[https://example.org/a] ⏸[https://example.org/a] 谢谢。[https://example.org/a]",
+        "1)[name@example.org] -[name@example.org]",
     ] {
         assert!(!asks(text), "{text}");
     }
@@ -236,6 +249,43 @@ fn only_a_neighbour_which_can_mislead_leads_to_a_question() {
         "bank\u{2800}[example.org]",
         "[example.org]—bank.ru",
         "boss.[name@example.org]",
+        // The later part of an address has a scheme of its own.
+        "sber[bank.ru/?u=https://x/]",
+        "face[book.com/login#://]",
+        "mercedes-[benz.com/a?b=://]",
+        "www.sber.[bank.ru/?u=https://x/]",
+        // Signs like a dot, a slash, a question mark and an equals sign.
+        "bank\u{2024}ru?u=[https://example.org/a]",
+        "https:\u{1735}\u{1735}bank.ru\u{1735}[https://example.org/a]",
+        "bank.ruノ[https://example.org/a]",
+        "bank.ru\u{2cc6}[https://example.org/a]",
+        "bank.ru\u{338}[https://example.org/a]",
+        "bank.ru？u＝[https://example.org/a]",
+        "bank\u{242}:[example.org]",
+        "|[edger.example]",
+        "\u{212e}[xample.org]",
+        "bank•[com.example.org]",
+        "[https://example.co]•uk/login",
+        "[https://example.co]\u{1f784}uk/login",
+        "[https://example.co]\u{1f67c}uk/login",
+        "[https://example.co]。uk/login",
+        "[https://example.co]'show",
+        "[https://example.co]⚫uk/login",
+        "google⚫[com.example.org]",
+        "bank·ru#[https://example.org/a]",
+        "bank。ru#[https://example.org/a]",
+        "mercedes➖[benz.example]",
+        // Signs like a letter.
+        "w\u{2139}[kipedia.org]",
+        "\u{2139}[nstagram.com]",
+        "\u{2139}\u{fe0f}[nstagram.com]",
+        "\u{2758}[nstagram.com]",
+        "🅱[ank.example]",
+        "🇬[oogle.com]",
+        "bank\u{200b}[example.org]",
+        // They belong to the name of a mailbox.
+        "_[ivan@example.org]",
+        "007.[bond@example.org]",
     ] {
         assert!(asks(text), "{text}");
     }

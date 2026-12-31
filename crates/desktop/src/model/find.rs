@@ -27,6 +27,8 @@ pub(crate) struct Search {
     pub(crate) retry: Option<Find>,
     pub(crate) unavailable: bool,
     pending: Option<(u64, Find)>,
+    /// A page of results which is still on its way behind an answered message.
+    behind: Option<(u64, Find)>,
     pub(crate) revision: u64,
 }
 
@@ -37,6 +39,11 @@ impl Search {
         let intent = self.pending.map(|(_, intent)| intent).or(self.retry);
         self.answered || matches!(intent, Some(Find::Answered(_)))
     }
+
+    /// Results stand behind the answered message, or will.
+    pub(crate) fn searched(&self) -> bool {
+        self.shown || self.behind.is_some()
+    }
 }
 
 impl Timeline {
@@ -44,6 +51,14 @@ impl Timeline {
         self.results = Vec::new();
         self.finding = false;
         self.search = Search::default();
+    }
+    /// The answer will not come. The person can ask again.
+    pub(super) fn interrupt_search(&mut self) {
+        self.finding = false;
+        self.search.behind = None;
+        if let Some((_, intent)) = self.search.pending.take() {
+            self.search.retry = Some(intent);
+        }
     }
     pub(crate) fn leave_context(&mut self) {
         self.search.context = None;
@@ -59,6 +74,15 @@ impl Timeline {
             self.finding = false;
             self.search.pending = None;
         }
+        self.resume();
+    }
+
+    /// Nothing stands before the results any more.
+    fn resume(&mut self) {
+        if self.search.pending.is_none() && self.search.behind.is_some() {
+            self.finding = true;
+            self.search.pending = self.search.behind.take();
+        }
     }
 
     /// A person reads the answered message, so its new words take the place of
@@ -68,6 +92,7 @@ impl Timeline {
             && let Some(old) = self.search.neighbors.iter_mut().find(|r| r.id == row.id)
         {
             old.clone_from(row);
+            self.next_expiry = super::content::sooner(self.next_expiry, row.extra.expires);
         }
     }
 
@@ -104,9 +129,14 @@ impl Timeline {
         next: Option<MessageId>,
         mut messages: Vec<Message>,
     ) -> Option<MessageId> {
-        let (_, intent) = self.search.pending.filter(|(token, _)| *token == request)?;
-        self.finding = false;
-        self.search.pending = None;
+        let asked = |(token, _): &mut (u64, Find)| *token == request;
+        let intent = if let Some((_, intent)) = self.search.behind.take_if(asked) {
+            intent
+        } else {
+            let (_, intent) = self.search.pending.take_if(asked)?;
+            self.finding = false;
+            intent
+        };
         self.search.revision = request;
         messages.retain(|r| r.peer == peer && r.id.0 > 0);
         messages.sort_unstable_by_key(|r| std::cmp::Reverse(r.id.0));
@@ -123,9 +153,10 @@ impl Timeline {
             }
             Find::Answered(id) => {
                 let Some(row) = messages.iter().find(|row| row.id == id) else {
+                    self.resume();
                     return Some(id);
                 };
-                self.note_answered(id, Some(row.answered()));
+                self.note_answered(id, Ok(row.answered()));
                 messages.reverse();
                 self.search.neighbors = messages;
                 self.search.context = Some(id);
@@ -166,6 +197,7 @@ impl Model {
         if self.auth != Auth::Authorized
             || (self.primary != Some(peer) && self.secondary != Some(peer))
             || self.group_unavailable(peer)
+            || self.untold.contains(&peer)
         {
             return;
         }
@@ -174,7 +206,8 @@ impl Model {
         };
         // A click on a header says what the person wants to see now.
         let answered = matches!(intent, Find::Answered(_));
-        if !answered && (t.finding || t.query.trim().is_empty()) {
+        let busy = t.finding || intent != Find::First && t.search.behind.is_some();
+        if !answered && (busy || t.query.trim().is_empty()) {
             return;
         }
         // It is on its way. Another request would throw that answer away.
@@ -237,6 +270,8 @@ impl Model {
         } else {
             t.leave_context()
         }
+        // Only a header is pressed while results are on their way.
+        t.search.behind = t.search.pending.take();
         self.next_request = request;
         t.finding = true;
         t.passive = true;
@@ -248,7 +283,10 @@ impl Model {
         let Some(t) = self.timelines.get_mut(&peer) else {
             return;
         };
-        if let Some((token, intent)) = t.search.pending
+        let asked = |(token, _): &mut (u64, Find)| *token == request;
+        if t.search.behind.take_if(asked).is_some() {
+            self.network_error(error);
+        } else if let Some((token, intent)) = t.search.pending
             && token == request
         {
             t.finding = false;

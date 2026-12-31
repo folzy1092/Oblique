@@ -9,6 +9,7 @@ pub(crate) use details::forget_filter;
 mod dialog_mute;
 mod double_click;
 pub(crate) mod emoji;
+pub(crate) mod faces;
 mod filters;
 mod find;
 pub(crate) mod forward;
@@ -33,11 +34,13 @@ pub(crate) mod schedule;
 pub(crate) mod shot;
 pub(crate) mod typing;
 mod unread_mark;
+mod when;
 
 use crate::actions::{Change, Operation};
 use crate::chat_keys;
 use crate::heights;
-use crate::model::{DialogPage, Model, answered::Original, text_prefix};
+use crate::model::renewal::{self, UNTOLD};
+use crate::model::{DialogPage, Model, answered::Original, held::OFFLINE, text_prefix};
 use crate::profile::Settings;
 use crate::streamer;
 use crate::theme::{Hover, Palette};
@@ -45,6 +48,7 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Frame, Layout, Panel, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
+use faces::Album;
 use oblique_telegram::{Command, MessageId, MessageLink, PeerId, Scope};
 use std::borrow::Cow;
 
@@ -623,6 +627,7 @@ fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Pale
 }
 
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
+    m.line_at(ui.max_rect());
     ui.add_space(4.);
     Frame::new()
         .fill(p.high)
@@ -675,6 +680,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let mut menu: Option<(PeerId, egui::Popup<'static>)> = None;
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
+    let times = when::Times::new(mutes.now());
     let rows = n + usize::from(page != DialogPage::End);
     let salt = crate::folder_view::ScrollSalt {
         scope: m.scope,
@@ -720,7 +726,9 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                             } else {
                                 "Ещё диалоги"
                             };
-                            if p.action(ui, label, false).clicked() {
+                            let button =
+                                ui.add_enabled_ui(m.online(), |ui| p.action(ui, label, false));
+                            if button.inner.on_disabled_hover_text(OFFLINE).clicked() {
                                 if custom {
                                     m.request_folder_page();
                                 } else {
@@ -797,13 +805,13 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     let x = if s.theme.hide_avatars {
                         r.left() + 11.
                     } else {
-                        if hide.avatar {
-                            streamer::avatar(ui, center, radius, p);
-                        } else if hide.name {
-                            avatar(ui, center, radius, d.peer, "", p);
-                        } else {
-                            avatar(ui, center, radius, d.peer, &d.title, p);
-                        }
+                        let who = (d.peer, &*d.title);
+                        Album::new(&m.faces, &mut m.loads, &mut m.previews, p).avatar(
+                            ui,
+                            (center, radius),
+                            who,
+                            hide,
+                        );
                         center.x + radius + 11.
                     };
                     let mut painter = ui.painter_at(Rect::from_min_max(
@@ -816,27 +824,34 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                         streamer::line(&painter, pos2(x, center.y + 12.), 0.66, p.muted);
                         continue;
                     }
-                    if pinned {
-                        ui.painter().circle_filled(
-                            pos2(r.right() - 19., center.y - 11.),
-                            3.,
-                            p.primary,
-                        );
-                    }
                     let mut preview_clip = painter.clip_rect();
+                    // Without a line the message itself is not known.
+                    let end = pos2(r.right() - 10., center.y - 10.);
+                    let end = if d.preview.is_empty() {
+                        end.x
+                    } else {
+                        times.paint(&painter, end, &d.head, &p)
+                    };
+                    let mut upper = preview_clip;
+                    upper.max.x = end;
+                    painter.shrink_clip_rect(upper);
                     if ui.is_rect_visible(r)
                         && let Some(until) = mutes
                             .now()
                             .and_then(|now| m.dialog_muted_until(d.peer, now))
                     {
-                        mutes.paint(ui, &response, pinned, p.muted, until, &mut painter);
+                        mutes.paint(ui, &response, end, p.muted, until, &mut painter);
                     }
                     if let Some(label) =
                         crate::model::unread_label(d, s.theme.disable_number_rounding)
                     {
                         let right = unread_mark::paint(ui, &response, &p, label);
                         preview_clip.max.x = preview_clip.max.x.min(right);
-                        painter.shrink_clip_rect(preview_clip);
+                    } else if pinned {
+                        // The number of new messages takes this place.
+                        let pin = pos2(r.right() - 16., center.y + 12.);
+                        ui.painter().circle_filled(pin, 3., p.primary);
+                        preview_clip.max.x = preview_clip.max.x.min(pin.x - 9.);
                     }
                     if hide.name {
                         streamer::line(&painter, pos2(x, center.y - 10.), 0.6, p.muted);
@@ -865,12 +880,21 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     } else {
                         preview_line(draft.unwrap_or(&d.preview), draft.is_some())
                     };
+                    let mut line = pos2(x, center.y + 12.);
+                    let message = !preparing && !m.guard.transient(d.peer) && draft.is_none();
+                    if message && !d.preview.is_empty() && !p.streamer.names() {
+                        line = when::paint_name(&painter, line, &d.head, &p);
+                    }
                     painter.text(
-                        pos2(x, center.y + 12.),
+                        line,
                         Align2::LEFT_CENTER,
                         preview,
                         FontId::proportional(14.),
-                        if draft.is_some() { p.primary } else { p.muted },
+                        if draft.is_some() {
+                            p.list_accent
+                        } else {
+                            p.muted
+                        },
                     );
                 }
             },
@@ -1049,7 +1073,9 @@ fn local_message_clock_tracks_offset_edit_marker_and_seconds() {
 }
 
 pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
-    m.auth == oblique_telegram::Auth::Authorized
+    // Copying in a group can have been forbidden while there was no connection.
+    m.shows_chats()
+        && !(peer.0 < 0 && m.untold.contains(&peer))
         && (m.primary == Some(peer) || m.secondary == Some(peer))
         && m.dialog(peer)
             .is_some_and(|d| d.peer == peer && markers::may_copy(peer, d.group.as_deref()))
@@ -1076,12 +1102,31 @@ fn header_click() -> egui::Id {
     egui::Id::unique("history-header-click")
 }
 
+/// Where a series of quick clicks has begun.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Series {
+    Header,
+    /// Each of them is a step of its own there.
+    Corner,
+}
+
+fn moved_by_click(ui: &Ui, series: Series) {
+    let now = ui.input(|i| i.time);
+    ui.data_mut(|d| d.insert_temp(header_click(), (now, series)));
+}
+
 /// A click on a header can move the history. The second click of the same
 /// gesture would then hit whatever is under the pointer now.
-fn header_echo(ui: &Ui) -> bool {
+fn header_echo(ui: &Ui) -> Option<Series> {
     let now = ui.input(|i| i.time);
-    ui.data(|d| d.get_temp::<f64>(header_click()))
-        .is_some_and(|at| now - at < ui.options(|o| o.input_options.max_double_click_delay))
+    let last = ui.data(|d| d.get_temp::<(f64, Series)>(header_click()));
+    let delay = ui.options(|o| o.input_options.max_double_click_delay);
+    let (_, series) = last.filter(|(at, _)| now - at < delay)?;
+    // An impatient person clicks more than twice.
+    if ui.input(|i| i.pointer.primary_clicked()) {
+        moved_by_click(ui, series);
+    }
+    Some(series)
 }
 
 fn found_row(scope: Scope, peer: PeerId) -> egui::Id {
@@ -1113,15 +1158,15 @@ fn show_answered(
     m: &mut Model,
     peer: PeerId,
     (answer, id): (MessageId, MessageId),
-    width: f32,
+    room: corner::Room,
 ) {
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
     if t.has(id) {
-        t.returns.leave(answer, id, t.anchor, width);
+        t.leave_answer(answer, id, room);
         show_row(ctx, t, m.scope, peer, id);
-    } else if matches!(t.original(id), Original::Gone) {
+    } else if matches!(t.original(id), Original::Gone(_)) {
         m.say(crate::model::answered::GONE);
     } else {
         m.find(peer, crate::model::Find::Answered(id));
@@ -1138,6 +1183,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let dialog = m.dialog(peer);
     let can_copy = may_copy(m, peer);
+    let online = m.online();
+    let untold = m.untold.contains(&peer);
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let hide = p
         .streamer
@@ -1150,9 +1197,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let count = unread.and_then(|d| crate::model::unread_label(d, theme.disable_number_rounding));
     let title = person(m, peer);
     let retry = m.read_failed(peer) && ui.small_button("Повторить отметку о прочтении").clicked();
+    let waits = match (online, untold) {
+        (false, _) => older::Waits::Connection,
+        (true, true) => older::Waits::Chat,
+        (true, false) => older::Waits::No,
+    };
     if m.timelines
         .get_mut(&peer)
-        .is_some_and(|t| older::row(ui, t, p))
+        .is_some_and(|t| older::row(ui, t, p, waits))
     {
         m.request_history(peer);
     }
@@ -1160,10 +1212,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         return;
     };
     let now = ui.input(|i| i.time);
-    let echo = header_echo(ui);
+    let series = header_echo(ui);
+    let echo = series.is_some();
     let mut jump = None;
     if chat_keys::search_open(ui.ctx(), m.scope, peer) || t.search.answered() {
-        t.passive = true;
+        t.passive = !t.returns.arriving;
         match find::panel(ui, t, m.scope, peer, p, can_copy, hide.text) {
             Some(find::Pick::Jump(id)) => jump = Some(id),
             Some(find::Pick::Request(action)) => {
@@ -1206,12 +1259,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             id
         });
     if t.rows.is_empty() && !t.loading {
-        let empty = if t.end {
-            "Здесь пока нет сообщений"
-        } else {
-            "В загруженной части истории нет сообщений"
+        let empty = match waits {
+            _ if t.end => "Здесь пока нет сообщений",
+            older::Waits::Connection => "Сообщения загрузятся, когда вернётся соединение.",
+            older::Waits::Chat if !t.older.failed => "",
+            _ => "В загруженной части истории нет сообщений",
         };
-        ui.label(RichText::new(empty).color(p.muted));
+        if !empty.is_empty() {
+            ui.label(RichText::new(empty).color(p.muted));
+        }
     }
     let mut last = None;
     let mut reply = None;
@@ -1237,7 +1293,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // renders text, without the wide-post and media layout exceptions.
     let bubble_width = (width * 0.81).clamp(150., 430.);
     t.restore |= t.heights.prepare(bubble_width, t.rows.len());
-    if t.restore && t.at_bottom && !t.restoring_saved && !t.seeking_anchor() {
+    // While the chat is renewed, a new page must not carry the view over what
+    // was missed.
+    let renews = t.renewal.is_some();
+    if t.restore && t.at_bottom && !renews && !t.restoring_saved && !t.seeking_anchor() {
         // Whatever has changed, the end stays the end, and a message which has
         // come in the same moment is seen.
         t.anchor = None;
@@ -1250,6 +1309,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     };
     #[cfg(not(feature = "lab"))]
     let zone = jiff::tz::TimeZone::system();
+    let missed = t.missed(std::time::Instant::now());
+    if renews && missed.is_none() {
+        ui.ctx().request_repaint_after(renewal::SOON);
+    }
     let first_unread = read.and_then(|read| markers::first_unread(&t.rows, read, t.end));
     let rows = row::Rows {
         peer,
@@ -1261,6 +1324,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         markers: markers::Markers {
             complete: t.end,
             unread: first_unread,
+            missed,
             zone: &zone,
             palette: p,
         },
@@ -1269,7 +1333,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     };
     let mut area = ScrollArea::vertical()
         .id_salt(("history", m.scope, peer, t.history_epoch))
-        .stick_to_bottom(true)
+        .stick_to_bottom(!renews)
         .auto_shrink([false, false]);
     // A row which is loaded keeps its place even if the next page is already
     // under way. One which is not may still come with it.
@@ -1483,7 +1547,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 let header = ui.interact(link.rect, id, sense);
                 header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
                 if chosen(&header) && !menu {
-                    ui.data_mut(|d| d.insert_temp(header_click(), now));
+                    moved_by_click(ui, Series::Header);
                     answered = link.to.map(|to| (message.id, to));
                 }
                 match link.to {
@@ -1605,28 +1669,43 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     link_press = Some((message.id, Some(index)));
                 }
                 const VEILED: &str = "Сообщения этого чата скрыты режимом стримера.";
+                // It can have been changed or deleted during a break.
+                let known = !untold && t.confirmed(message.id);
+                let ready = online && known;
+                let why = if online { UNTOLD } else { OFFLINE };
                 if let Some(file) = &message.document
                     && ui
                         .add_enabled(
-                            !hide.text,
+                            ready && !hide.text,
                             Button::new(if file.kind() == oblique_telegram::DocumentKind::Text {
                                 "Сохранить текстовый файл…"
                             } else {
                                 "Посмотреть изображение"
                             }),
                         )
-                        .on_disabled_hover_text(VEILED)
+                        .on_disabled_hover_text(if hide.text { VEILED } else { why })
                         .clicked()
                 {
                     save = Some(file.clone());
                     ui.close();
                 }
-                if ui.button("Ответить").clicked() {
+                // A reply can also be chosen while there is no connection. It is
+                // checked before the text goes out.
+                if ui
+                    .add_enabled(known || !online, Button::new("Ответить"))
+                    .on_disabled_hover_text(UNTOLD)
+                    .clicked()
+                {
                     reply = Some(message.id);
                     ui.close();
                 }
-                if Change::eligible(message, Operation::Edit) && ui.button("Изменить…").clicked()
-                {
+                // Telegram has to do these, so they wait for the connection.
+                let act = |ui: &mut Ui, label: &str| {
+                    ui.add_enabled(ready, Button::new(label))
+                        .on_disabled_hover_text(why)
+                        .clicked()
+                };
+                if Change::eligible(message, Operation::Edit) && act(ui, "Изменить…") {
                     let op = if can_copy {
                         Operation::Edit
                     } else {
@@ -1635,22 +1714,20 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     m.change = Change::new(m.scope, message, op);
                     ui.close();
                 }
-                if Change::eligible(message, Operation::Delete)
-                    && ui.button("Удалить у меня…").clicked()
+                if Change::eligible(message, Operation::Delete) && act(ui, "Удалить у меня…")
                 {
                     m.change = Change::new(m.scope, message, Operation::Delete);
                     ui.close();
                 }
-                if can_copy && shot::sendable(message) && ui.button("Переслать…").clicked()
-                {
+                if can_copy && shot::sendable(message) && act(ui, "Переслать…") {
                     forward_id = Some(message.id);
                     ui.close();
                 }
                 if can_copy
                     && shot::candidate(message)
                     && ui
-                        .add_enabled(!hide.text, Button::new("Снимок сообщения…"))
-                        .on_disabled_hover_text(VEILED)
+                        .add_enabled(ready && !hide.text, Button::new("Снимок сообщения…"))
+                        .on_disabled_hover_text(if hide.text { VEILED } else { why })
                         .clicked()
                 {
                     snapshot = Some(message.id);
@@ -1658,7 +1735,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 }
                 if let Some(label) = link
                     && MessageLink::private(peer, message.id).is_some()
-                    && ui.button(label).clicked()
+                    && act(ui, label)
                 {
                     link_id = Some(message.id);
                     ui.close();
@@ -1773,13 +1850,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         content: scroll.content_size.y,
         unread: first_unread,
         count: count.as_deref(),
-        echo,
+        width: bubble_width,
+        deaf: series == Some(Series::Header) || menu,
     };
+    let room = corner::Room {
+        width: bubble_width,
+        height: view.area.height(),
+    };
+    t.returns.arriving &= t.restore;
     if let Some(way) = corner::show(ui, t, &view, &p) {
         match way {
             corner::Way::Back(back) => {
                 show_row(ui.ctx(), t, m.scope, peer, back.answer);
-                t.go_back(back, bubble_width);
+                t.go_back(back, room);
             }
             corner::Way::Unread(id) => {
                 t.leave_context();
@@ -1792,8 +1875,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         }
         // Whoever asks for the new messages reads them.
         t.activate_history();
+        t.returns.arriving = true;
         // Another row can lie under the pointer now.
-        ui.data_mut(|d| d.insert_temp(header_click(), now));
+        moved_by_click(ui, Series::Corner);
         ui.ctx().request_repaint();
     }
     let older = older::wanted(ui, t, &scroll, wheel);
@@ -1804,7 +1888,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         m.replies.insert(peer, id);
     }
     if let Some(way) = answered {
-        show_answered(ui.ctx(), m, peer, way, bubble_width);
+        show_answered(ui.ctx(), m, peer, way, room);
     }
     wanted.extend(m.replies.get(&peer));
     wanted.extend(m.send_requested.get(&peer).and_then(|sent| sent.reply));
@@ -1857,13 +1941,18 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if let Some(id) = link_id {
         message_link::begin(ui.ctx(), m, peer, id);
     }
+    // After the receipts: what this renewal has covered counts as seen only
+    // when it has been drawn.
+    if m.settle_renewal(peer) {
+        ui.ctx().request_repaint();
+    }
 }
 
 fn send_options(ui: &mut Ui, m: &mut Model, peer: PeerId) -> bool {
     let editor = chat_keys::composer_id(m.scope, peer);
     let mut return_focus = false;
     let allowed = ui.input(active_window)
-        && m.auth == oblique_telegram::Auth::Authorized
+        && m.shows_chats()
         && m.change.is_none()
         && m.guard.pending.is_none()
         && m.details.is_none()
@@ -2175,7 +2264,7 @@ fn pane(
                                     .map(|range| range.primary.index.0);
                                 m.draft_changed |= m.resume.view.set_cursor(peer, index);
                             }
-                            if response.changed() && ui.input(active_window) {
+                            if response.changed() && m.online() && ui.input(active_window) {
                                 let id = ui.scope_id().with(("typing", m.scope, peer));
                                 let now = ui.input(|i| i.time);
                                 if ui.data(|d| d.get_temp::<f64>(id).is_none_or(|t| now - t > 4.)) {
@@ -2208,6 +2297,9 @@ fn pane(
     egui::CentralPanel::default()
         .frame(Frame::new().fill(p.surface).inner_margin(6))
         .show(ui, |ui| {
+            if !secondary {
+                m.line_at(ui.max_rect());
+            }
             // Pass a disabled effect to release any cached textures and stop
             // the frame clock while keeping the user's saved choice intact.
             let wallpaper = if s.theme.atmospheric_background() {
@@ -2273,12 +2365,19 @@ pub fn render(
         false
     });
     m.previews.begin();
+    if let Some(held) = &mut m.held {
+        held.place = None;
+    }
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
     m.loads.by_hand = s.photos_by_hand;
     if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    }
+    if !active && m.guard.pending.is_some() {
+        // Nobody has seen the question go.
+        m.warn(crate::paste_guard::NOT_SENT);
     }
     if !active || m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
@@ -2396,7 +2495,7 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
-    if active && m.auth == oblique_telegram::Auth::Authorized {
+    if active && m.online() {
         let direct = |peer: &PeerId| m.dialog(*peer).is_some_and(|d| d.group.is_none());
         let visible = m.primary.filter(direct);
         let side = m.secondary.filter(|peer| split && direct(peer));

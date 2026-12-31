@@ -18,6 +18,7 @@ mod delivery;
 pub mod dialog_mute;
 mod documents;
 mod entities;
+mod faces;
 pub mod folder_projection;
 mod forward;
 mod group_create;
@@ -31,7 +32,7 @@ mod notify_defaults;
 pub use calls::IncomingCall;
 pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
-pub use content::{Extra, Head, Kind, Once};
+pub use content::{Extra, Head, Kind, Once, Who};
 pub use delivery::{Delivery, News};
 pub use documents::{Document, DocumentKind};
 pub use entities::{Mark, Marks, Style};
@@ -80,8 +81,8 @@ mod wire;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
@@ -523,6 +524,9 @@ pub enum Event {
     /// A delayed common difference is independent of foreground actions.
     SyncDelayed(bool),
     Auth(Auth),
+    /// The connection of an authorized account is lost. The worker will try
+    /// again without the person. `Authorized` ends it, or any other `Auth`.
+    Repairing,
     /// A fresh login was accepted remotely but failed local verification.
     /// This attempt must not be reused, and may appear in Telegram Devices.
     LoginFailed(Failure),
@@ -582,6 +586,9 @@ pub enum Event {
     /// People whose private chat forbids to take its messages out, or no
     /// longer does. A chat which was never named here allows it.
     Sharing(Vec<(PeerId, bool)>),
+    /// Another photograph of a person or a chat, or none any more.
+    /// Presentation only.
+    Faces(Vec<(PeerId, Option<std::sync::Arc<Picture>>)>),
     /// Whose notifications may sound. None stands for the choice of the
     /// category, and there for a sound. What was never named here is None.
     Sounds(Vec<(Whose, Option<bool>)>),
@@ -962,7 +969,20 @@ pub struct Byline {
     /// The same author for the header of an answer, which names everybody.
     /// None if Telegram has not described the message.
     pub speaker: Option<Author>,
+    pub brief: Brief,
     pub end: RowEnd,
+}
+
+/// Who stands before the line of a message in the chat list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Brief {
+    /// The chat itself says who writes, or the post hides it.
+    #[default]
+    Nobody,
+    You,
+    /// The speaker, with so many bytes of the name. That is the first name of
+    /// a person.
+    Speaker(u16),
 }
 
 /// Closed set of errors. Raw RPC messages, OS errors and exception contents
@@ -1051,6 +1071,7 @@ pub struct Telegram {
     shown: Arc<watch::Sender<profile::Shown>>,
     wanted: Arc<watch::Sender<Vec<WantedPicture>>>,
     link: Arc<watch::Sender<Link>>,
+    closed: sharing::Earlier,
     clock: ServerClock,
     cancelling: AtomicUsize,
     events: mpsc::Receiver<Event>,
@@ -1114,6 +1135,7 @@ impl Telegram {
         let shown = actor.shown.clone();
         let wanted = actor.wanted.clone();
         let link = actor.link.clone();
+        let closed = actor.sharing.earlier.clone();
         let clock = actor.clock.clone();
         let worker = std::thread::Builder::new()
             .name("oblique-telegram".into())
@@ -1146,6 +1168,7 @@ impl Telegram {
             shown,
             wanted,
             link,
+            closed,
             clock,
             cancelling: AtomicUsize::new(0),
             events,
@@ -1163,6 +1186,15 @@ impl Telegram {
         if scope == self.scope {
             self.shown
                 .send_if_modified(|shown| std::mem::replace(shown, chats) != chats);
+        }
+    }
+
+    /// The private chats which an earlier worker of this account has named in
+    /// `Event::Sharing` as closed. This one says it when they are open.
+    pub fn closed(&self, scope: Scope, chats: impl IntoIterator<Item = PeerId>) {
+        if scope == self.scope {
+            let mut closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+            *closed = chats.into_iter().collect();
         }
     }
 

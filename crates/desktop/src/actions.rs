@@ -1,8 +1,12 @@
 //! A message mutation targets one visible revision. The connection performs
 //! a second check against Telegram before attempting the write.
-use crate::{chats::indicators, model::Model, theme::Palette};
+use crate::{
+    chats::indicators,
+    model::{Model, held::OFFLINE, renewal::UNTOLD},
+    theme::Palette,
+};
 use eframe::egui::{self, Button, TextEdit};
-use oblique_telegram::{Auth, Command, Failure, Message, MessageId, PeerId, Scope, TextKind};
+use oblique_telegram::{Command, Failure, Message, MessageId, PeerId, Scope, TextKind};
 use std::sync::Arc;
 use zeroize::Zeroize;
 
@@ -90,7 +94,7 @@ impl Change {
 
     fn current(&self, model: &Model) -> bool {
         if self.scope != model.scope
-            || model.auth != Auth::Authorized
+            || !model.shows_chats()
             || !(model.primary == Some(self.peer) || model.secondary == Some(self.peer))
             || model.dialog(self.peer).is_none()
             || model.group_unavailable(self.peer)
@@ -117,8 +121,12 @@ impl Change {
         }
     }
 
-    fn command(&mut self, model: &mut Model) -> Option<Command> {
-        if self.pending().is_some() || !self.current(model) {
+    pub(crate) fn command(&mut self, model: &mut Model) -> Option<Command> {
+        if self.pending().is_some()
+            || !model.online()
+            || !model.confirmed(self.peer, self.id)
+            || !self.current(model)
+        {
             return None;
         }
         let (peer, id, expected) = (self.peer, self.id, self.expected.clone());
@@ -203,6 +211,23 @@ pub(crate) fn edit_failed(
     change.state = EditState::Rejected(error);
     change.confirmed = false;
     change.fresh = true;
+}
+
+/// The connection is being repaired. What was typed stays, and whatever was on
+/// its way has to be checked before another attempt.
+pub(crate) fn interrupt(m: &mut Model) {
+    let Some(change) = &mut m.change else { return };
+    let saving = matches!(change.state, EditState::Saving(_));
+    if change.pending().is_some() {
+        change.unconfirmed_write |= saving;
+        change.state = EditState::Rejected(if saving {
+            Failure::Unconfirmed
+        } else {
+            Failure::Offline
+        });
+        change.confirmed = false;
+        change.fresh = true;
+    }
 }
 
 /// The window goes with its text. A lock must not take either in silence.
@@ -388,7 +413,19 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             } else {
                 "Удалить у меня"
             };
-            ok = ui.add_enabled(rejected || valid, Button::new(action)).clicked();
+            let why = match (m.online(), m.confirmed(change.peer, change.id)) {
+                (false, _) => Some(OFFLINE),
+                (true, false) => Some(UNTOLD),
+                (true, true) => None,
+            };
+            let ready = why.is_none() && (rejected || valid);
+            let button = ui.add_enabled(ready, Button::new(action));
+            ok = if let Some(why) = why {
+                button.on_disabled_hover_text(why);
+                false
+            } else {
+                button.clicked()
+            };
         });
     });
     if ok || cancel || (change.pending().is_none() && result.should_close()) {

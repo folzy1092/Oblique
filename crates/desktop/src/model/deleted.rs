@@ -8,7 +8,7 @@ use super::{
 mod tests;
 
 impl Timeline {
-    fn remove_rows(
+    pub(super) fn remove_rows(
         &mut self,
         mut ids: &[MessageId],
         dialog: Option<&mut Dialog>,
@@ -73,6 +73,31 @@ impl Timeline {
 }
 
 impl Model {
+    /// The messages have gone, because the server said so or because their time
+    /// has come. The second also happens without a connection.
+    pub(super) fn remove_messages(&mut self, peer: Option<PeerId>, ids: Vec<MessageId>) {
+        self.folders.plan.deleted(peer, &ids);
+        self.pairs.revoke(peer, Some(&ids));
+        let active: Vec<_> = self
+            .replies
+            .keys()
+            .copied()
+            .filter(|p| {
+                peer.is_none_or(|target| target == *p) && self.resume.view.second(*p).is_some()
+            })
+            .collect();
+        self.deleted(peer, ids);
+        for p in active {
+            if !self.replies.contains_key(&p) {
+                self.reconnect.require_reply(p);
+            }
+        }
+        if self.folders.custom(self.scope) {
+            self.folders.dirty = true;
+        }
+        self.revoke_stale();
+    }
+
     pub(super) fn deleted(&mut self, peer: Option<PeerId>, mut ids: Vec<MessageId>) {
         if ids.is_empty() {
             return;
@@ -132,10 +157,12 @@ impl Model {
                     timeline.remove_rows(&ids, None, &mut self.recent);
                 }
                 timeline.lose_answered(&ids);
-                closed |= timeline.remove_matches(|m| deleted(&m.id));
+                let read = [self.primary, self.secondary].contains(&Some(id));
+                closed |= timeline.remove_matches(|m| deleted(&m.id)) && read;
             }
         }
-        if closed {
+        // A warning is more important.
+        if closed && !(self.error && self.notice.is_some()) {
             self.say(super::answered::GONE);
         }
         // Loaded rows are already marked removed. A live delivery can also

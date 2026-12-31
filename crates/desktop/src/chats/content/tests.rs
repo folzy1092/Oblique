@@ -691,7 +691,7 @@ fn the_name_of_a_contact_is_hidden_with_the_other_names() {
     for hidden in [false, true] {
         let mut chat = Chat::new(vec![contact.clone()]);
         let d = &mut chat.m.dialogs[0];
-        (d.preview, d.head) = (preview.clone(), head);
+        (d.preview, d.head) = (preview.clone(), head.clone());
         chat.s.theme.streamer = mode(hidden, false);
         chat.settle();
         let places = chat.texts.iter().filter(|t| t.text.contains(name)).count();

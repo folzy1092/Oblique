@@ -173,6 +173,7 @@ async fn find(
     if reply.users.len().saturating_add(reply.chats.len()) > MAX_RELATED {
         return Err(Failure::Unsupported);
     }
+    wire.faces.learn(&reply.users, &reply.chats);
     let peer = chats::peer_id(&reply.peer).map_err(unreadable)?;
     // Exactly one record of the answered peer, which has the requested name.
     let found = match &reply.peer {
