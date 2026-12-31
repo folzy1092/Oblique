@@ -968,7 +968,14 @@ fn whatever_changes_below_an_open_question_closes_it() {
             act(&mut x);
             x.settle();
             assert!(x.m.deletion.is_none() && !x.asking(), "{name}");
-            assert_eq!(x.notice(), if gone { GONE } else { "" }, "{name}");
+            // During the check nobody has seen yet what has changed.
+            let changed = !checked && ["text", "edited", "kind"].contains(&name);
+            let why = match name {
+                _ if gone => GONE,
+                _ if changed => &network(Failure::Changed),
+                _ => "",
+            };
+            assert_eq!(x.notice(), why, "{name}");
             // The worker sees that nobody waits for it any more.
             assert_eq!(ticket.strong_count(), 0, "{name}");
             // It does not come back with the window either.
@@ -987,11 +994,16 @@ fn another_picture_or_file_closes_the_question() {
         let picture = oblique_telegram::Picture::lab_with_files(id, (800, 600), &[], false, &[]);
         Some(picture)
     };
-    let file = || Some(oblique_telegram::Document::lab_png(PERSON, OWN, 1000));
-    let first = file();
+    // Each of them is a revision of its own, as after a reaction.
+    let file = |size| Some(oblique_telegram::Document::lab_png(PERSON, OWN, size));
     type Edit = Box<dyn Fn(&mut Message)>;
-    let acts: [(&str, Edit, bool); 4] = [
+    let acts: [(&str, Edit, bool); 6] = [
         ("same", Box::new(|_| ()), true),
+        (
+            "revision",
+            Box::new(move |row| row.document = file(1000)),
+            true,
+        ),
         (
             "no picture",
             Box::new(|row| row.extra.picture = None),
@@ -1002,20 +1014,28 @@ fn another_picture_or_file_closes_the_question() {
             Box::new(move |row| row.extra.picture = picture(6)),
             false,
         ),
-        ("file", Box::new(move |row| row.document = file()), false),
+        ("no file", Box::new(|row| row.document = None), false),
+        (
+            "file",
+            Box::new(move |row| row.document = file(2000)),
+            false,
+        ),
     ];
     for (name, act, stays) in acts {
         let mut x = Screen::new(PERSON);
         x.change(OWN, |row| {
             row.edited = true;
             row.extra.picture = picture(5);
-            row.document = first.clone();
+            row.document = file(1000);
         });
         ask(&mut x.m, PERSON, OWN);
         x.settle();
         let request = x.checking(OWN);
         x.change(OWN, &act);
         assert_eq!(x.m.deletion.is_some(), stays, "{name}");
+        // The question has not even come yet.
+        let why = network(Failure::Changed);
+        assert_eq!(x.notice(), if stays { "" } else { &why }, "{name}");
         if stays {
             x.offer(request, Ok(offer(both(1))));
             x.wait();

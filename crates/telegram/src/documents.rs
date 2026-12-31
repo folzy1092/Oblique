@@ -121,6 +121,13 @@ impl Document {
     pub fn message(&self) -> Key {
         self.0.key
     }
+    /// Whether it is still the same file, whatever else has changed in its
+    /// message. For everything which loads it only the same revision counts.
+    pub fn same_file(&self, other: &Self) -> bool {
+        let (now, then) = (&self.0, &other.0);
+        // The kind goes with the name.
+        now.id == then.id && now.size == then.size && now.name == then.name
+    }
 }
 
 fn metadata(m: &t::Message, owner: i64) -> Option<(Metadata, &t::Document)> {
