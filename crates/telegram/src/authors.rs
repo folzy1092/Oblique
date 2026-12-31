@@ -5,9 +5,11 @@
 //! a request, and a forwarded message's hidden origin is never looked up.
 use crate::{Author, Byline, MessageId, PeerId, RowEnd, chats::peer_id};
 use grammers_client::tl::{enums as e, types as t};
+use grammers_session::updates::UpdatesLike;
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 
 /// Service chats whose rows are forwards of someone else's message.
@@ -15,12 +17,23 @@ const REPLIES: i64 = 1_271_266_957;
 const VERIFY_CODES: i64 = 489_000;
 const LIMIT: usize = 4096;
 const NAME: usize = 128;
+/// Messages, and people of one packet, whose names are kept while they wait.
+const WAITING: usize = 256;
 const CHANNELS: i64 = 1_000_000_000_000;
 const DELETED: &str = "Удалённый аккаунт";
 
 /// Names from the latest replies of this account, and the number of replies.
 #[derive(Default)]
-pub(crate) struct Names(HashMap<PeerId, Known>, u64);
+pub(crate) struct Names {
+    known: HashMap<PeerId, Known>,
+    reply: u64,
+    /// The people of packets with a service message. It can wait in the message
+    /// box until a later packet, which describes others.
+    packets: HashMap<(PeerId, i32), Arc<[Named]>>,
+}
+
+/// A person and the name.
+type Named = (i64, String);
 
 struct Known {
     author: Author,
@@ -32,17 +45,17 @@ struct Known {
 
 impl Names {
     pub(crate) fn learn(&mut self, users: &[e::User], chats: &[e::Chat]) {
-        self.1 += 1;
+        self.reply += 1;
         let people = users.iter().filter_map(|user| match user {
             e::User::User(user) => person(user.id),
             e::User::Empty(_) => None,
         });
         let new = people
             .chain(chats.iter().filter_map(chat_id))
-            .filter(|id| !self.0.contains_key(id))
+            .filter(|id| !self.known.contains_key(id))
             .count();
-        if self.0.len() + new > LIMIT {
-            self.0.clear();
+        if self.known.len() + new > LIMIT {
+            self.known.clear();
         }
         for user in users {
             let e::User::User(user) = user else { continue };
@@ -54,23 +67,12 @@ impl Names {
             }
             // A reduced record can lack the name this account sees.
             if user.min
-                && let Some(known) = self.0.get_mut(&id)
+                && let Some(known) = self.known.get_mut(&id)
             {
-                known.reply = self.1;
+                known.reply = self.reply;
                 continue;
             }
-            let full = [&user.first_name, &user.last_name]
-                .map(|part| clean(part.as_deref().unwrap_or_default()));
-            let full = match full.each_ref().map(String::as_str) {
-                [first, ""] => first.to_owned(),
-                ["", last] => last.to_owned(),
-                [first, last] => format!("{first} {last}"),
-            };
-            let name = if full.is_empty() {
-                user.username.clone().unwrap_or_default()
-            } else {
-                full
-            };
+            let name = full_name(user);
             self.add(id, &name, user.color.as_ref(), false);
         }
         for chat in chats {
@@ -89,7 +91,7 @@ impl Names {
     }
 
     fn add(&mut self, id: PeerId, name: &str, color: Option<&e::PeerColor>, profiles: bool) {
-        if self.0.len() < LIMIT || self.0.contains_key(&id) {
+        if self.known.len() < LIMIT || self.known.contains_key(&id) {
             let color = match color {
                 Some(e::PeerColor::Color(c)) => c.color.and_then(|n| u8::try_from(n % 7).ok()),
                 _ => None,
@@ -97,12 +99,12 @@ impl Names {
             let color = color.unwrap_or_else(|| default_color(id));
             let name = clean(name);
             // Rows share one allocation until the name really changes.
-            if let Some(known) = self.0.get_mut(&id)
+            if let Some(known) = self.known.get_mut(&id)
                 && *known.author.name == *name
                 && known.author.color == color
             {
                 known.profiles = profiles;
-                known.reply = self.1;
+                known.reply = self.reply;
                 return;
             }
             let author = Author {
@@ -111,23 +113,72 @@ impl Names {
             };
             let known = Known {
                 author,
-                reply: self.1,
+                reply: self.reply,
                 profiles,
             };
-            self.0.insert(id, known);
+            self.known.insert(id, known);
         }
+    }
+
+    /// Before the message box, which can hold the packet back.
+    pub(crate) fn arrived(&mut self, packet: &UpdatesLike) {
+        let (updates, users) = match packet {
+            UpdatesLike::Updates(e::Updates::Updates(u)) => (&u.updates, &u.users),
+            UpdatesLike::Updates(e::Updates::Combined(u)) => (&u.updates, &u.users),
+            _ => return,
+        };
+        let lines = updates.iter().filter_map(|update| {
+            let raw = match update {
+                e::Update::NewMessage(u) => &u.message,
+                e::Update::NewChannelMessage(u) => &u.message,
+                _ => return None,
+            };
+            let e::Message::Service(m) = raw else {
+                return None;
+            };
+            Some((peer_id(&m.peer_id).ok()?, m.id))
+        });
+        let mut lines = lines.take(WAITING).peekable();
+        if lines.peek().is_none() {
+            return;
+        }
+        let people = users.iter().take(WAITING).filter_map(|user| {
+            let e::User::User(user) = user else {
+                return None;
+            };
+            let name = match self.known.get(&person(user.id)?) {
+                _ if user.deleted => DELETED.to_owned(),
+                Some(known) if user.min => known.author.name.to_string(),
+                _ => clean(&full_name(user)),
+            };
+            (!name.is_empty()).then_some((user.id, name))
+        });
+        let people: Arc<[Named]> = people.collect();
+        for line in lines {
+            if self.packets.len() >= WAITING {
+                self.packets.clear();
+            }
+            self.packets.insert(line, people.clone());
+        }
+    }
+
+    /// The name which this person had in the packet of this service message.
+    pub(crate) fn waited(&self, line: (PeerId, i32), user_id: i64) -> Option<&str> {
+        let people = self.packets.get(&line)?;
+        let found = people.iter().find(|(id, _)| *id == user_id);
+        found.map(|(_, name)| name.as_str())
     }
 
     /// The name of a person whom the latest reply describes. A service line
     /// stays as it is, so it must not take an old name.
     pub(crate) fn person(&self, user_id: i64) -> Option<&str> {
-        let known = self.0.get(&person(user_id)?)?;
+        let known = self.known.get(&person(user_id)?)?;
         let name = &*known.author.name;
-        (known.reply == self.1 && !name.is_empty()).then_some(name)
+        (known.reply == self.reply && !name.is_empty()).then_some(name)
     }
 
     fn author(&self, id: PeerId) -> Author {
-        match self.0.get(&id) {
+        match self.known.get(&id) {
             Some(known) => known.author.clone(),
             None => Author {
                 name: "".into(),
@@ -189,7 +240,7 @@ impl Names {
         let is = |id: Option<PeerId>, other: i64| id == Some(PeerId(other));
         // Unknown settings hide the administrator, like a channel without
         // profiles does. The server may still have sent the account.
-        let hiding = m.post && !self.0.get(&peer).is_some_and(|known| known.profiles);
+        let hiding = m.post && !self.known.get(&peer).is_some_and(|known| known.profiles);
         let from = match &m.from_id {
             Some(id) if !hiding => peer_id(id).ok(),
             // The transport rebuilds a short reply to our own message without
@@ -262,6 +313,17 @@ impl Names {
             author,
             end: end(m),
         }
+    }
+}
+
+fn full_name(user: &t::User) -> String {
+    let full =
+        [&user.first_name, &user.last_name].map(|part| clean(part.as_deref().unwrap_or_default()));
+    match full.each_ref().map(String::as_str) {
+        ["", ""] => user.username.clone().unwrap_or_default(),
+        [first, ""] => first.to_owned(),
+        ["", last] => last.to_owned(),
+        [first, last] => format!("{first} {last}"),
     }
 }
 

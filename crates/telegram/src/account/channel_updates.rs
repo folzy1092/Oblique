@@ -511,7 +511,7 @@ fn validate_page(
             let e::Update::NewChannelMessage(post) = &page.other_updates[index] else {
                 continue;
             };
-            if id <= read.max_id || !matches!(&post.message, e::Message::Message(m) if !m.out) {
+            if id <= read.max_id || !crate::content::counts(&post.message) {
                 continue;
             }
             if let Some(&removed) = deleted.get(&id) {

@@ -60,6 +60,13 @@ pub(super) fn full(protected: bool) -> Vec<u8> {
     .to_bytes()
 }
 
+/// The check also learns whether the person forbids to take files out.
+fn quiet(events: &mut mpsc::Receiver<Event>) {
+    while let Ok(event) = events.try_recv() {
+        assert!(matches!(event, Event::Sharing(_)));
+    }
+}
+
 fn bytes(data: &[u8]) -> Vec<u8> {
     e::upload::File::File(t::upload::File {
         r#type: e::storage::FileType::FileUnknown,
@@ -287,7 +294,7 @@ async fn changed_permissions_bad_lengths_unknown_flags_and_cdn_never_release_byt
             c.command(request(&doc, &consent)).await.is_err(),
             "variant {kind}"
         );
-        assert!(events.try_recv().is_err());
+        quiet(&mut events);
     }
 }
 
@@ -430,7 +437,7 @@ async fn image_download_checks_type_signature_and_permissions_before_release() {
             } else {
                 assert!(result.is_err(), "variant {variant}");
             }
-            assert!(events.try_recv().is_err());
+            quiet(&mut events);
         }
     }
 }
@@ -584,7 +591,7 @@ async fn ranges_fail_closed_on_revocation_revision_mtime_type_tail_or_cancel() {
             calls.load(Ordering::SeqCst),
             if (2..=5).contains(&variant) { 2 } else { 1 }
         );
-        assert!(events.try_recv().is_err());
+        quiet(&mut events);
     }
 }
 

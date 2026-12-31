@@ -6,6 +6,9 @@ use crate::content;
 use crate::{Kind, Message, TextKind, authors::Names};
 use e::{DocumentAttribute as A, MessageAction as S, MessageMedia as M};
 
+mod copies;
+mod sharing;
+
 const PEER: PeerId = PeerId(6);
 
 fn row(m: t::Message) -> Message {
@@ -399,7 +402,22 @@ fn a_protected_and_an_expiring_text_are_shown_but_pass_no_strict_check() {
     assert_eq!(shown.extra.expires, Some(183));
     assert!(shown.text_kind == TextKind::Other && !actions::plain_text(&m));
     m.ttl_period = Some(i32::MAX);
-    assert_eq!(row(m).extra.expires, Some(i32::MAX));
+    assert_eq!(row(m.clone()).extra.expires, Some(i32::MAX));
+    // No timer, but still not an ordinary message.
+    for period in [0, -5] {
+        m.ttl_period = Some(period);
+        let shown = row(m.clone());
+        assert!(shown.extra.expires.is_none() && !actions::plain_text(&m));
+        let mut limits = content::Restriction::of(&m);
+        m.ttl_period = Some(60);
+        for _ in 0..2 {
+            limits.join(content::Restriction::of(&m));
+        }
+        let mut raw = m.clone().into();
+        limits.impose(&mut raw);
+        let shown = chats::project(raw, None).unwrap().unwrap();
+        assert_eq!(shown.extra.expires, Some(183));
+    }
     let mut line = service(S::PinMessage);
     line.ttl_period = Some(7);
     let shown = chats::project(line.into(), None).unwrap().unwrap();
@@ -443,6 +461,180 @@ fn titled(title: &str) -> S {
         title: title.into(),
     }
     .into()
+}
+
+fn video_chat(duration: Option<i32>) -> S {
+    let call = t::InputGroupCall {
+        id: 1,
+        access_hash: 1,
+    };
+    t::MessageActionGroupCall {
+        call: call.into(),
+        duration,
+    }
+    .into()
+}
+
+fn invited(users: Vec<i64>) -> S {
+    let call = t::InputGroupCall {
+        id: 1,
+        access_hash: 1,
+    };
+    t::MessageActionInviteToGroupCall {
+        call: call.into(),
+        users,
+    }
+    .into()
+}
+
+fn topic(title: &str) -> S {
+    t::MessageActionTopicCreate {
+        title_missing: false,
+        title: title.into(),
+        icon_color: 0,
+        icon_emoji_id: None,
+    }
+    .into()
+}
+
+fn custom(message: &str) -> S {
+    t::MessageActionCustomAction {
+        message: message.into(),
+    }
+    .into()
+}
+
+#[test]
+fn a_line_from_the_server_and_a_broadcast_have_their_own_words() {
+    let long = said(&service(custom(&"я".repeat(100_000))), &Names::default());
+    assert!((1..=128).contains(&long.chars().count()));
+    for (duration, line) in [
+        (None, "Трансляция началась"),
+        (Some(9), "Трансляция завершена: 0:09"),
+    ] {
+        let mut m = service(video_chat(duration));
+        m.post = true;
+        assert_eq!(said(&m, &Names::default()), line);
+    }
+}
+
+#[test]
+fn a_call_of_several_people_is_not_a_plain_incoming_call() {
+    for (out, missed, active, duration, line) in [
+        (false, false, false, None, "Приглашение в групповой звонок"),
+        (false, false, true, None, "Идёт групповой звонок"),
+        (false, true, false, None, "Пропущенный групповой звонок"),
+        (true, true, false, None, "Отклонённый групповой звонок"),
+        // Only a call which is over has a length.
+        (
+            false,
+            true,
+            true,
+            Some(65),
+            "Входящий групповой звонок 1:05",
+        ),
+        (
+            true,
+            false,
+            false,
+            Some(5),
+            "Исходящий групповой звонок 0:05",
+        ),
+    ] {
+        let call = t::MessageActionConferenceCall {
+            missed,
+            active,
+            video: false,
+            call_id: 1,
+            duration,
+            other_participants: None,
+        };
+        let mut m = service(call.into());
+        (m.peer_id, m.out) = (peer(), out);
+        assert_eq!(said(&m, &Names::default()), line);
+        let shown = chats::project(m.into(), None).unwrap().unwrap();
+        assert!(matches!(shown.extra.kind, Kind::Call(_)));
+    }
+}
+
+fn reason(platform: &str, reason: &str) -> e::RestrictionReason {
+    t::RestrictionReason {
+        platform: platform.into(),
+        reason: reason.into(),
+        text: "closed".into(),
+    }
+    .into()
+}
+
+#[test]
+fn only_a_reason_for_this_program_closes_a_message() {
+    let shown = |reasons| {
+        let mut m = text(20);
+        m.restriction_reason = Some(reasons);
+        assert_eq!(actions::plain_text(&m), row(m.clone()).text == "test");
+        row(m).preview()
+    };
+    for open in [
+        vec![reason("ios", "porn")],
+        vec![reason("all", "sensitive")],
+        vec![reason("ms", "terms"), reason("all", "sensitive")],
+    ] {
+        assert_eq!(shown(open), "test");
+    }
+    for closed in [
+        vec![],
+        vec![reason("all", "terms")],
+        vec![reason("all", "sensitive"), reason("all", "terms")],
+    ] {
+        assert_eq!(shown(closed), "Сообщение недоступно");
+    }
+}
+
+#[test]
+fn a_caption_has_the_same_limit_as_a_text() {
+    let mut m = with(photo(None));
+    m.message = "a".repeat(64 * 1024);
+    assert_eq!(row(m.clone()).text.len(), 64 * 1024);
+    m.message.push('a');
+    let shown = row(m.clone());
+    assert!(shown.text.is_empty() && shown.preview() == "Фотография");
+    m.media = None;
+    assert!(row(m).extra.kind == Kind::Unsupported);
+}
+
+#[test]
+fn a_message_which_is_only_a_link_names_the_page() {
+    let shown = |webpage: e::WebPage, text: &str| {
+        let mut media = t::MessageMediaWebPage::from_bytes(
+            &[
+                &[0; 4][..],
+                &e::WebPage::Empty(t::WebPageEmpty { id: 1, url: None }).to_bytes(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        media.webpage = webpage;
+        let mut m = with(media.into());
+        m.message = text.into();
+        row(m).preview()
+    };
+    let page = |title: Option<&str>| {
+        // Flags, number, address, short address and hash.
+        let mut bare = vec![0; 12];
+        bare.extend_from_slice(&"https://example.org/news".to_owned().to_bytes());
+        bare.extend_from_slice(&"example.org/news".to_owned().to_bytes());
+        bare.extend_from_slice(&[0; 4]);
+        let mut page = t::WebPage::from_bytes(&bare).unwrap();
+        page.title = title.map(Into::into);
+        page.into()
+    };
+    assert_eq!(shown(page(Some("Но\nвости")), ""), "Ссылка: Но вости");
+    for title in [None, Some(" ")] {
+        assert_eq!(shown(page(title), ""), "Ссылка: https://example.org/news");
+    }
+    let empty = t::WebPageEmpty { id: 1, url: None };
+    assert_eq!(shown(empty.into(), ""), "Ссылка");
+    assert_eq!(shown(page(Some("Новости")), "Смотри"), "Смотри");
 }
 
 #[test]
@@ -546,9 +738,28 @@ fn service_lines_name_only_the_people_of_the_same_answer() {
         ),
         (
             S::ScreenshotTaken,
-            "Служебное сообщение",
-            "Служебное сообщение",
+            "Анна делает снимок экрана",
+            "Сделан снимок экрана",
         ),
+        (
+            video_chat(None),
+            "Анна начинает видеочат",
+            "Видеочат начался",
+        ),
+        (
+            video_chat(Some(65)),
+            "Анна завершает видеочат: 1:05",
+            "Видеочат завершён: 1:05",
+        ),
+        (
+            invited(vec![7]),
+            "Анна приглашает в видеочат: Борис",
+            "Приглашение в видеочат",
+        ),
+        (topic("Планы"), "Новая тема «Планы»", "Новая тема «Планы»"),
+        (topic(""), "Новая тема", "Новая тема"),
+        (custom("Гото\u{202e}во\nещё"), "Готово ещё", "Готово ещё"),
+        (custom("\n"), "Служебное сообщение", "Служебное сообщение"),
         (S::Empty, "Служебное сообщение", "Служебное сообщение"),
     ];
     for (action, known, _) in &lines {
@@ -926,7 +1137,7 @@ async fn the_chat_list_describes_a_last_message_without_text() {
     // The list hides names and removes an expired line without the row.
     let heads = dialogs.iter().map(|d| d.head);
     let facts: Vec<_> = heads
-        .map(|h| (h.service, h.expires.is_some(), h.counts))
+        .map(|h| (h.people, h.expires.is_some(), h.counts))
         .collect();
     assert_eq!(
         facts,
@@ -941,4 +1152,5 @@ async fn the_chat_list_describes_a_last_message_without_text() {
         unreachable!()
     };
     assert_eq!(dialogs[3].head.expires, row(last.clone()).extra.expires);
+    assert!(dialogs.iter().all(|d| d.head.id == Some(d.top_message)));
 }

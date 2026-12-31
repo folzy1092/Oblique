@@ -126,11 +126,12 @@ async fn read(wire: &Wire, people: &References, peer: PeerId) -> Result<Person, 
     };
     let e::users::UserFull::Full(reply) = wire.invoke(&request).await.map_err(unreadable)?;
     let e::UserFull::Full(info) = reply.full_user;
-    let e::PeerSettings::Settings(settings) = info.settings;
+    let e::PeerSettings::Settings(settings) = &info.settings;
     let user = only(reply.users, peer).ok_or(Failure::Unsupported)?;
     if info.id != peer.0 || user.is_self != (peer.0 == owner) {
         return Err(Failure::Unsupported);
     }
+    wire.sharing.full(&info);
     Ok(Person {
         reference,
         user,

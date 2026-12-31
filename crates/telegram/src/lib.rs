@@ -50,6 +50,7 @@ pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
 mod server_clock;
 mod session;
+mod sharing;
 mod shot;
 mod transfer_plan;
 mod typing;
@@ -479,6 +480,9 @@ pub enum Event {
     /// Latest visits of people in the private chats on the screen, see
     /// `Telegram::show`. Presentation only.
     Presence(Vec<(PeerId, profile::Presence)>),
+    /// People whose private chat forbids to take its messages out, or no
+    /// longer does. A chat which was never named here allows it.
+    Sharing(Vec<(PeerId, bool)>),
     /// The only answer to this request about a person.
     Person {
         request: u64,

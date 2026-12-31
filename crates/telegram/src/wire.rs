@@ -199,6 +199,7 @@ pub(crate) struct Wire {
     pub(crate) session: Arc<AccountSession>,
     pub(crate) limits: crate::outbox::Limits,
     pub(crate) statuses: crate::profile::Statuses,
+    pub(crate) sharing: crate::sharing::Facts,
     // A cached refusal is never a new server wait. Record only actual replies
     // and the precise RPC that failed, even for commands with several requests.
     refused: Cell<Option<(u32, bool)>>,
@@ -235,6 +236,7 @@ impl Wire {
             session,
             limits: Default::default(),
             statuses: Default::default(),
+            sharing: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
             answered: Cell::new(None),
@@ -270,6 +272,7 @@ impl Wire {
             session,
             limits: Default::default(),
             statuses: Default::default(),
+            sharing: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
             answered: Cell::new(None),
@@ -306,6 +309,7 @@ impl Wire {
             session,
             limits: Default::default(),
             statuses: Default::default(),
+            sharing: Default::default(),
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
             answered: Cell::new(None),

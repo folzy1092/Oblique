@@ -3,13 +3,14 @@
 //! or a service line. MawGram 005e8da8, data/data_media_types.cpp (the names in
 //! the chat list) and history/history_item.cpp (the service lines). No bytes,
 //! file references or addresses for a request leave the worker with it.
-use crate::{Document, Failure, Message, TextKind, authors, chats};
+use crate::{Document, Failure, Message, MessageId, TextKind, authors, chats};
 use grammers_client::tl::{enums as e, types as t};
 use std::borrow::Cow;
 
 /// People named by one service line. A larger number only counts the others.
 const NAMED: usize = 5;
 const PREVIEW: usize = 256;
+const TEXT: usize = 64 * 1024;
 
 /// Grows with the kinds of messages which the window can show.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -23,13 +24,15 @@ pub struct Extra {
     pub scheduled: bool,
 }
 
-/// What the chat list has to know about the last message besides its preview.
+/// What the chat list has to know about the message which its preview shows.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Head {
+    /// None without a preview.
+    pub id: Option<MessageId>,
     /// The date, by the server's clock, at which the preview has to be gone.
     pub expires: Option<i32>,
-    /// A service line, which can name people and the chat.
-    pub service: bool,
+    /// `Kind::names_people`.
+    pub people: bool,
     /// `Message::counts`.
     pub counts: bool,
 }
@@ -71,6 +74,10 @@ pub enum Kind {
     Once {
         of: Once,
         gone: bool,
+    },
+    /// Only the preview of a page. The text is empty.
+    Link {
+        page: Box<str>,
     },
     Location,
     LiveLocation,
@@ -161,6 +168,7 @@ impl Kind {
                 (Once::Round, true) => "Видеосообщение больше недоступно",
             }
             .into(),
+            Self::Link { page } => named("Ссылка", ": ", page, ""),
             Self::Location => "Местоположение".into(),
             Self::LiveLocation => "Трансляция местоположения".into(),
             Self::Venue { title } => named("Местоположение", ": ", title, ""),
@@ -206,9 +214,18 @@ impl Kind {
             | Self::Game { title }
             | Self::Invoice { title } => title,
             Self::Poll { question } => question,
+            Self::Link { page } => page,
             Self::Call(line) | Self::Service(line) => line,
             _ => "",
         }
+    }
+}
+
+impl Kind {
+    /// Whether the line can hold the name of a person or of the chat, which is
+    /// more than what the message says.
+    pub fn names_people(&self) -> bool {
+        matches!(self, Self::Service(_) | Self::Contact { .. })
     }
 }
 
@@ -244,8 +261,9 @@ impl Message {
 
     pub fn head(&self) -> Head {
         Head {
+            id: Some(self.id),
             expires: self.extra.expires,
-            service: matches!(self.extra.kind, Kind::Service(_)),
+            people: self.extra.kind.names_people(),
             counts: self.counts(),
         }
     }
@@ -255,6 +273,15 @@ impl Message {
     /// message only if the server has sent it at a chosen time.
     pub fn counts(&self) -> bool {
         !self.outgoing || self.extra.scheduled
+    }
+}
+
+/// `Message::counts` before there is a row. For a group or a channel.
+pub(crate) fn counts(raw: &e::Message) -> bool {
+    match raw {
+        e::Message::Message(m) => !m.out || m.from_scheduled,
+        e::Message::Service(m) => !m.out,
+        e::Message::Empty(_) => false,
     }
 }
 
@@ -270,9 +297,20 @@ pub(crate) struct Restriction {
 impl Restriction {
     pub(crate) fn of(m: &t::Message) -> Self {
         Self {
-            withheld: m.restriction_reason.is_some() || once(m) || closed(m).is_some(),
+            withheld: unavailable(m) || once(m) || closed(m).is_some(),
             protected: m.noforwards,
             period: m.ttl_period,
+        }
+    }
+
+    pub(crate) fn of_any(raw: &e::Message) -> Self {
+        match raw {
+            e::Message::Message(m) => Self::of(m),
+            e::Message::Service(m) => Self {
+                period: m.ttl_period,
+                ..Default::default()
+            },
+            e::Message::Empty(_) => Self::default(),
         }
     }
 
@@ -284,19 +322,41 @@ impl Restriction {
         self.withheld |= other.withheld;
         self.protected |= other.protected;
         self.period = match (self.period, other.period) {
-            (Some(a), Some(b)) => Some(a.min(b)),
+            // Zero is no timer, but still no ordinary message.
+            (Some(a), Some(b)) if a > 0 && b > 0 => Some(a.min(b)),
+            (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
     }
 
     /// Before anything reads the copy, so that no check sees a milder one.
-    pub(crate) fn impose(self, m: &mut t::Message) {
+    pub(crate) fn impose(self, raw: &mut e::Message) {
+        let m = match raw {
+            e::Message::Message(m) => m,
+            e::Message::Service(m) => {
+                m.ttl_period = self.period.or(m.ttl_period);
+                return;
+            }
+            e::Message::Empty(_) => return,
+        };
         if self.withheld && !Self::of(m).withheld {
             m.restriction_reason = Some(Vec::new());
         }
         m.noforwards |= self.protected;
         m.ttl_period = self.period.or(m.ttl_period);
     }
+}
+
+/// The official desktop client outside of the stores follows only the reasons
+/// for every platform, and "sensitive" does not close a message there. A list
+/// without a reason explains nothing, so it closes. MawGram 005e8da8,
+/// UnavailableReason::Extract and HistoryItem::createComponentsHelper.
+fn unavailable(m: &t::Message) -> bool {
+    let closes = |e::RestrictionReason::Reason(r): &e::RestrictionReason| {
+        r.platform == "all" && r.reason != "sensitive"
+    };
+    let reasons = m.restriction_reason.as_deref();
+    reasons.is_some_and(|list| list.is_empty() || list.iter().any(closes))
 }
 
 fn once(m: &t::Message) -> bool {
@@ -377,16 +437,32 @@ fn file(media: &t::MessageMediaDocument) -> Kind {
     Kind::Audio { name }
 }
 
+/// The title of a page, or else its address.
+fn page(page: &e::WebPage) -> Box<str> {
+    let (title, url) = match page {
+        e::WebPage::Page(page) => (page.title.as_deref(), Some(&*page.url)),
+        e::WebPage::Pending(page) => (None, page.url.as_deref()),
+        e::WebPage::Empty(page) => (None, page.url.as_deref()),
+        e::WebPage::NotModified(_) => (None, None),
+    };
+    let title = short(title.unwrap_or_default());
+    if title.is_empty() {
+        short(url.unwrap_or_default())
+    } else {
+        title
+    }
+}
+
 fn kind(m: &t::Message) -> Kind {
     use e::MessageMedia as M;
-    if m.restriction_reason.is_some() {
+    if unavailable(m) {
         return Kind::Unavailable;
     }
     if let Some(kind) = closed(m) {
         return kind;
     }
     let plainly = |text: &str| {
-        if m.rich_message.is_some() && text.is_empty() || text.len() > 64 * 1024 {
+        if m.rich_message.is_some() && text.is_empty() || text.len() > TEXT {
             Kind::Unsupported
         } else if text.is_empty() {
             Kind::Empty
@@ -395,6 +471,9 @@ fn kind(m: &t::Message) -> Kind {
         }
     };
     match m.media.as_ref() {
+        Some(M::WebPage(link)) if m.message.is_empty() => Kind::Link {
+            page: page(&link.webpage),
+        },
         None | Some(M::Empty | M::WebPage(_)) => plainly(&m.message),
         Some(M::Photo(photo)) if photo.ttl_seconds.is_some() => Kind::Once {
             of: Once::Photo,
@@ -457,7 +536,7 @@ fn kind(m: &t::Message) -> Kind {
 pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
     let limits = Restriction::of(m);
     let kind = kind(m);
-    let text = !limits.withheld && !matches!(kind, Kind::Unsupported);
+    let text = !limits.withheld && !matches!(kind, Kind::Unsupported) && m.message.len() <= TEXT;
     let extra = Extra {
         kind,
         protected: limits.protected || limits.withheld,
@@ -468,7 +547,8 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
 }
 
 fn expires(date: i32, period: Option<i32>) -> Option<i32> {
-    period.map(|period| date.saturating_add(period.max(0)))
+    let period = period.filter(|period| *period > 0)?;
+    Some(date.saturating_add(period))
 }
 
 /// A row with everything the answer says about its author and its people.
@@ -479,13 +559,16 @@ pub(crate) fn row(
     owner: i64,
 ) -> Result<Option<Message>, Failure> {
     let byline = names.byline(&raw, owner);
-    let line = match &raw {
-        e::Message::Service(m) => Some(service(m, Some((names, owner)))),
-        _ => None,
+    let (line, scheduled) = match &raw {
+        e::Message::Service(m) => (Some(service(m, Some((names, owner)))), false),
+        e::Message::Message(m) => (None, m.from_scheduled),
+        e::Message::Empty(_) => (None, false),
     };
     let mut row = chats::project(raw, document)?;
     if let Some(row) = &mut row {
         row.byline = byline;
+        // The server does not mark own notes as outgoing.
+        row.extra.scheduled |= scheduled && row.peer.0 == owner;
         if let Some(kind) = line {
             row.extra.kind = kind;
         }
@@ -515,23 +598,38 @@ pub(crate) fn project_service(m: &t::MessageService) -> Result<Message, Failure>
     })
 }
 
-fn call(out: bool, video: bool, state: &str, length: Option<i32>) -> Kind {
-    let what = match (video, state) {
-        (false, _) => "звонок",
-        (true, _) => "видеозвонок",
-    };
+fn call(out: bool, what: &str, state: &str, length: i32) -> Kind {
     let state = match (out, state) {
         (true, "missed") => "Отменённый",
-        (true, _) => "Исходящий",
         (false, "missed") => "Пропущенный",
-        (false, "busy") => "Отклонённый",
+        (_, "busy") if !out => "Отклонённый",
+        (true, _) => "Исходящий",
         (false, _) => "Входящий",
     };
     let mut line = format!("{state} {what}");
-    if let Some(length) = length.filter(|n| *n > 0) {
+    if length > 0 {
         line.push(' ');
         line.push_str(&clock(seconds(length)));
     }
+    Kind::Call(line.into())
+}
+
+/// A call of several people. Only one that has ended has a length, and a missed
+/// one has been declined by the others. data_media_types.cpp, ComputeCallData.
+fn conference(out: bool, a: &t::MessageActionConferenceCall) -> Kind {
+    let what = if a.video {
+        "групповой видеозвонок"
+    } else {
+        "групповой звонок"
+    };
+    let length = a.duration.unwrap_or_default();
+    let line = match (length > 0, a.missed, a.active) {
+        (true, ..) => return call(out, what, "", length),
+        (_, true, _) if out => format!("Отклонённый {what}"),
+        (_, true, _) => return call(out, what, "missed", 0),
+        (_, _, true) => format!("Идёт {what}"),
+        _ => format!("Приглашение в {what}"),
+    };
     Kind::Call(line.into())
 }
 
@@ -567,7 +665,12 @@ fn period(seconds: i32) -> String {
 /// A person without a name in the same answer leaves a neutral line.
 fn service(m: &t::MessageService, people: Option<(&authors::Names, i64)>) -> Kind {
     use e::MessageAction::*;
-    let user = |id: i64| people.and_then(|(names, _)| names.person(id));
+    let row = chats::peer_id(&m.peer_id).ok().map(|peer| (peer, m.id));
+    let user = |id: i64| {
+        let (names, _) = people?;
+        let waited = || row.and_then(|row| names.waited(row, id));
+        names.person(id).or_else(waited)
+    };
     let from = match (&m.from_id, &m.peer_id) {
         _ if m.post => None,
         (Some(e::Peer::User(user)), _) => Some(user.user_id),
@@ -582,6 +685,17 @@ fn service(m: &t::MessageService, people: Option<(&authors::Names, i64)>) -> Kin
         ("Канал", "канала", "создан")
     } else {
         ("Группа", "группы", "создана")
+    };
+    // Empty if nobody is known.
+    let list = |ids: &[i64]| {
+        let known = ids.iter().take(NAMED).filter_map(|id| user(*id));
+        let known: Vec<_> = known.collect();
+        let others = ids.len() - known.len();
+        let mut list = known.join(", ");
+        if others > 0 && !known.is_empty() {
+            list.push_str(&format!(" и ещё {others}"));
+        }
+        list
     };
     let created = |title: &str| match (&*short(title), &actor) {
         ("", _) => format!("{chat} {made}"),
@@ -610,25 +724,12 @@ fn service(m: &t::MessageService, people: Option<(&authors::Names, i64)>) -> Kin
             Some(name) => format!("{name} теперь в группе"),
             None => "Новый участник группы".into(),
         },
-        ChatAddUser(a) => {
-            let known: Vec<_> = a
-                .users
-                .iter()
-                .take(NAMED)
-                .filter_map(|id| user(*id))
-                .collect();
-            let others = a.users.len() - known.len();
-            let mut list = known.join(", ");
-            if others > 0 && !known.is_empty() {
-                list.push_str(&format!(" и ещё {others}"));
-            }
-            match (actor, known.is_empty()) {
-                (Some(name), false) => format!("{name} добавляет в группу: {list}"),
-                (None, false) => format!("Теперь в группе: {list}"),
-                (_, true) if others > 1 => format!("Новые участники группы: {others}"),
-                (_, true) => "Новый участник группы".into(),
-            }
-        }
+        ChatAddUser(a) => match (actor, &*list(&a.users)) {
+            (_, "") if a.users.len() > 1 => format!("Новые участники группы: {}", a.users.len()),
+            (_, "") => "Новый участник группы".into(),
+            (Some(name), list) => format!("{name} добавляет в группу: {list}"),
+            (None, list) => format!("Теперь в группе: {list}"),
+        },
         ChatDeleteUser(a) => match (user(a.user_id), actor) {
             (Some(name), _) if from == Some(a.user_id) => format!("{name} больше не в группе"),
             (Some(name), Some(by)) => format!("{by} удаляет из группы: {name}"),
@@ -655,12 +756,53 @@ fn service(m: &t::MessageService, people: Option<(&authors::Names, i64)>) -> Kin
                 Some(R::Busy) => "busy",
                 _ => "",
             };
-            return call(m.out, a.video, state, a.duration);
+            let what = if a.video {
+                "видеозвонок"
+            } else {
+                "звонок"
+            };
+            return call(m.out, what, state, a.duration.unwrap_or_default());
         }
-        ConferenceCall(a) => {
-            let state = if a.missed { "missed" } else { "" };
-            return call(m.out, a.video, state, a.duration);
+        ConferenceCall(a) => return conference(m.out, a),
+        GroupCall(a) => {
+            let length = a.duration.map(|length| clock(seconds(length)));
+            match (m.post, length, actor) {
+                (true, None, _) => "Трансляция началась".into(),
+                (true, Some(length), _) => format!("Трансляция завершена: {length}"),
+                (false, None, Some(name)) => format!("{name} начинает видеочат"),
+                (false, None, None) => "Видеочат начался".into(),
+                (false, Some(length), Some(name)) => format!("{name} завершает видеочат: {length}"),
+                (false, Some(length), None) => format!("Видеочат завершён: {length}"),
+            }
         }
+        InviteToGroupCall(a) => match (actor, &*list(&a.users)) {
+            (Some(name), "") => format!("{name} приглашает в видеочат"),
+            (Some(name), list) => format!("{name} приглашает в видеочат: {list}"),
+            (None, "") => "Приглашение в видеочат".into(),
+            (None, list) => format!("Приглашение в видеочат: {list}"),
+        },
+        ScreenshotTaken => match actor {
+            Some(name) => format!("{name} делает снимок экрана"),
+            None => "Сделан снимок экрана".into(),
+        },
+        TopicCreate(a) => named("Новая тема", " «", &short(&a.title), "»").into_owned(),
+        // The server's own words.
+        CustomAction(a) => match short(&a.message) {
+            text if text.is_empty() => "Служебное сообщение".into(),
+            text => text.into(),
+        },
+        NoForwardsToggle(a) => match (a.new_value, a.prev_value, actor) {
+            (true, false, Some(name)) => format!("{name} запрещает копировать и пересылать"),
+            (true, false, None) => "Копировать и пересылать запрещено".into(),
+            (false, true, Some(name)) => format!("{name} разрешает копировать и пересылать"),
+            (false, _, _) => "Копировать и пересылать разрешено".into(),
+            // The other person has not allowed it yet.
+            (true, true, _) => "Копировать и пересылать по-прежнему запрещено".into(),
+        },
+        NoForwardsRequest(_) => match actor {
+            Some(name) => format!("{name} просит разрешить копировать и пересылать"),
+            None => "Просьба разрешить копировать и пересылать".into(),
+        },
         SetMessagesTtl(a) if a.period > 0 => {
             let time = period(a.period);
             match actor {

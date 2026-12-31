@@ -127,33 +127,61 @@ pub(crate) fn check_socket_update(
     Ok(())
 }
 
-/// Give every copy of a private message the limits of the strictest one, here
-/// or still waiting in the message box. Before anything reads the batch: the
-/// UI may render between two events.
+/// Give every copy of a message the limits of the strictest one, here or still
+/// waiting in the message box. Before anything reads the batch: the UI may
+/// render between two events.
 pub(crate) fn impose_limits(updates: &mut [(e::Update, State)], known: &PrivateRestrictions) {
-    let mut limits = HashMap::<(i64, i32), Restriction>::new();
-    for (update, _) in &*updates {
-        if let Some((user, m, _)) = direct_message(update) {
-            let key = (user, m.id);
-            let all = limits.entry(key).or_default();
-            all.join(Restriction::of(m));
-            if let Some((_, pending)) = known.get(&key) {
-                all.join(*pending);
-            }
+    let mut limits = Limits::default();
+    for (update, _) in &mut *updates {
+        if let Some(raw) = message_of(update) {
+            limits.note(raw, known);
         }
     }
-    limits.retain(|_, limits| limits.any());
     for (update, _) in updates {
-        let raw = match update {
-            e::Update::NewMessage(u) => &mut u.message,
-            e::Update::EditMessage(u) => &mut u.message,
-            _ => continue,
+        if let Some(raw) = message_of(update) {
+            limits.impose(raw);
+        }
+    }
+}
+
+fn message_of(update: &mut e::Update) -> Option<&mut e::Message> {
+    match update {
+        e::Update::NewMessage(u) => Some(&mut u.message),
+        e::Update::EditMessage(u) => Some(&mut u.message),
+        e::Update::NewChannelMessage(u) => Some(&mut u.message),
+        e::Update::EditChannelMessage(u) => Some(&mut u.message),
+        _ => None,
+    }
+}
+
+/// The joined limits of all copies of each message in one answer or packet.
+#[derive(Default)]
+struct Limits(HashMap<(PeerId, i32), Restriction>);
+
+impl Limits {
+    fn key(raw: &e::Message) -> Option<(PeerId, i32)> {
+        let (peer, id) = row_key(raw);
+        Some((peer_id(peer?).ok()?, id))
+    }
+
+    /// `known` are the limits of private messages that still wait for an
+    /// earlier update.
+    fn note(&mut self, raw: &e::Message, known: &PrivateRestrictions) {
+        let Some((peer, id)) = Self::key(raw) else {
+            return;
         };
-        if let e::Message::Message(m) = raw
-            && let e::Peer::User(user) = &m.peer_id
-            && let Some(limits) = limits.get(&(user.user_id, m.id))
-        {
-            limits.impose(m);
+        let mut limits = Restriction::of_any(raw);
+        if let Some((_, waiting)) = known.get(&(peer.0, id)) {
+            limits.join(*waiting);
+        }
+        if limits.any() {
+            self.0.entry((peer, id)).or_default().join(limits);
+        }
+    }
+
+    fn impose(&self, raw: &mut e::Message) {
+        if let Some(limits) = Self::key(raw).and_then(|key| self.0.get(&key)) {
+            limits.impose(raw);
         }
     }
 }
@@ -421,7 +449,13 @@ pub(crate) fn project_dialogs(
     people.learn(&users, &chats);
     let mut titles = names(users, chats);
     let mut latest = HashMap::new();
-    for message in messages {
+    wire.sharing.rows(&messages);
+    let mut limits = Limits::default();
+    for message in &messages {
+        limits.note(message, &HashMap::new());
+    }
+    for mut message in messages {
+        limits.impose(&mut message);
         let (key, date) = match &message {
             e::Message::Message(m) => ((peer_id(&m.peer_id)?, m.id), m.date),
             e::Message::Service(m) => ((peer_id(&m.peer_id)?, m.id), m.date),
@@ -519,6 +553,7 @@ pub(crate) async fn history(
     wire: &Wire,
     targets: &mut Targets,
     hints: &mut crate::typing::Ingress,
+    known: &PrivateRestrictions,
     peer: PeerId,
     page: PageRequest,
 ) -> Result<HistoryPage, Failure> {
@@ -645,11 +680,9 @@ pub(crate) async fn history(
     let mut next: Option<MessageId> = None;
     let mut result = Vec::with_capacity(messages.len());
     // A milder duplicate cannot open a protected revision.
-    let mut limits = HashMap::<i32, Restriction>::new();
+    let mut limits = Limits::default();
     for raw in &messages {
-        if let e::Message::Message(m) = raw {
-            limits.entry(m.id).or_default().join(Restriction::of(m));
-        }
+        limits.note(raw, known);
     }
     for mut raw in messages {
         let (source, id) = row_key(&raw);
@@ -661,9 +694,8 @@ pub(crate) async fn history(
         if more && id > 0 && (offset_id == 0 || id < offset_id) && next.is_none_or(|n| id < n.0) {
             next = Some(MessageId(id));
         }
-        if let e::Message::Message(m) = &mut raw {
-            limits[&m.id].impose(m);
-        }
+        wire.sharing.rows(std::slice::from_ref(&raw));
+        limits.impose(&mut raw);
         targets.observe(&raw, owner)?;
         let document = targets.documents.get(&raw, wire.session.home_dc_id()?);
         result.extend(content::row(raw, document, &targets.names, owner)?);
