@@ -1502,6 +1502,13 @@ impl Model {
         self.warn(crate::errors::network(error));
     }
 
+    /// Somebody else says how long to wait, and that nobody has to try again.
+    pub(crate) fn drop_wait(&mut self) {
+        if let Some(error @ oblique_telegram::Failure::FloodWait(_)) = self.connection_failure {
+            self.drop_advice(&crate::errors::network(error));
+        }
+    }
+
     // Distinguish a worker outage from a failed user action with the same
     // error. Some independent UI notices replace the banner directly.
     fn showing_connection_failure(&self) -> bool {

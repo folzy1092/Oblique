@@ -2147,6 +2147,10 @@ pub fn render(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(wait));
     }
+    if !active && m.guard.pending.is_some() {
+        // Nobody has seen the question go.
+        m.warn(crate::paste_guard::NOT_SENT);
+    }
     if !active || m.primary.is_none() || !s.paste_guard {
         m.guard.pending = None;
     }

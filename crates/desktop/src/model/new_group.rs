@@ -21,8 +21,8 @@ pub const CREATED: &str = "Группа создана. Она в списке �
 pub const PARTLY: &str = "Группа создана, но Telegram добавил в неё не всех.";
 pub const NO_ROOM: &str = "Группа создана, но в списке чатов нет места для неё.";
 
-/// Another account cannot be opened before the answer.
-pub const WAIT: &str = "Дождитесь ответа о создании группы и выберите аккаунт ещё раз.";
+/// Said to whoever wants another account or the import before the answer.
+pub const WAIT: &str = "Сначала дождитесь ответа о создании группы.";
 
 /// Everything that a notice may say about a group. `Model::with_advice` keeps
 /// these sentences when another message arrives, `end_news` takes them back.

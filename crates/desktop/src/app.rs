@@ -498,11 +498,7 @@ impl App {
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
         if action.leaves() && !self.model.send_requested.is_empty() {
-            self.model.fail(if action == AfterSave::Import {
-                "Дождитесь подтверждения отправки и откройте перенос ещё раз."
-            } else {
-                "Дождитесь подтверждения отправки и выберите аккаунт ещё раз."
-            });
+            self.model.fail("Сначала дождитесь подтверждения отправки.");
             return;
         }
         // The answer would find neither its account nor its screen.
@@ -2479,6 +2475,7 @@ impl eframe::App for App {
         if self.page != Page::Chats {
             self.model.tell_invite();
         }
+        self.leave_wait_to_page();
         if let Some(notice) = self.model.notice.clone().or_else(|| {
             (self.save_error || self.read_error).then(|| "Хранилище недоступно.".to_owned())
         }) {

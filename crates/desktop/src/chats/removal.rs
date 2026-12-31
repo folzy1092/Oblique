@@ -113,8 +113,8 @@ pub(crate) const NOT_DELETED: &str = "Удалить чат не удалось.
 pub(crate) const NOT_LEFT: &str = "Выйти из чата не удалось.";
 /// Said after good news, right before such a doubt.
 const OTHER: &str = "Остался вопрос по другому чату.";
-/// Another account cannot be opened before the answer.
-pub(crate) const WAIT: &str = "Дождитесь ответа о чате и выберите аккаунт ещё раз.";
+/// Said to whoever wants another account or the import before the answer.
+pub(crate) const WAIT: &str = "Сначала дождитесь ответа о чате.";
 const HIDDEN: &str = "Имя скрыто. Чтобы подтвердить, выключите режим стримера.";
 const UNSENT: &str = "В чате есть неотправленные сообщения. Сначала отправьте или удалите их.";
 

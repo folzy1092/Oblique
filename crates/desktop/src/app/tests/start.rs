@@ -236,6 +236,39 @@ fn an_attempt_is_visible_and_can_be_stopped() {
 }
 
 #[test]
+fn a_demanded_wait_is_told_once_and_asks_for_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, _) = stand(&crate::lab_dir(&temp).unwrap().join("demand"));
+    open(&mut lab, 4);
+    let wait = tg::Failure::FloodWait(600);
+    let at = Instant::now() + Duration::from_secs(600);
+    let link = |demanded| {
+        Some(Link::Waiting {
+            at,
+            left: None,
+            demanded,
+        })
+    };
+    // As long as the page does not tell it, the notice stays.
+    lab.app.start.link = link(false);
+    lab.app
+        .model
+        .ingest(lab.app.model.scope, tg::Event::Failed(wait));
+    lab.draw(vec![]);
+    assert_eq!(lab.app.model.notice, Some(crate::errors::network(wait)));
+    lab.app.start.link = link(true);
+    lab.draw(vec![]);
+    assert!(lab.app.model.notice.is_none() && !lab.app.model.error);
+    let demand = "Telegram просит подождать 10 мин. Потом Oblique подключится сам.";
+    lab.wait_for_labels(demand, &[(STOP, 1)]);
+    // Other news stay beside it.
+    lab.app.model.fail("Контакт не добавлен.");
+    lab.draw(vec![]);
+    assert!(lab.app.model.notice.is_some());
+    finish(lab);
+}
+
+#[test]
 fn a_refused_session_is_not_tried_again_by_itself() {
     let temp = tempfile::tempdir().unwrap();
     let (mut lab, dials) = stand(&crate::lab_dir(&temp).unwrap().join("refused"));
@@ -311,6 +344,9 @@ fn the_way_to_the_import_closes_the_connection_and_brings_it_back() {
     lab.app.model.commands.clear();
     lab.app.defer(AfterSave::Import);
     assert!(lab.app.pending.is_none() && lab.app.client.is_some());
+    let told = lab.app.model.notice.take();
+    let reason = "Сначала дождитесь подтверждения отправки.";
+    assert_eq!(told.as_deref(), Some(reason));
     lab.app.model.send_requested.clear();
     lab.app.model.drafts.clear();
     lab.app.model.draft_changed = false;

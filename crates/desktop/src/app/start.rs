@@ -273,6 +273,15 @@ impl App {
         });
     }
 
+    /// The sign-in page tells about a wait which Telegram demands, and what
+    /// comes after it.
+    pub(super) fn leave_wait_to_page(&mut self) {
+        let demanded = matches!(self.link(), Some(Link::Waiting { demanded: true, .. }));
+        if self.page == Page::Login && self.model.auth == Auth::Offline && demanded {
+            self.model.drop_wait();
+        }
+    }
+
     fn attempt(&mut self, ui: &mut Ui, p: Palette, link: Link, working: &str, stops: bool) {
         match link {
             Link::Working | Link::Idle | Link::Refused => {

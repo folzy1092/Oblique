@@ -24,10 +24,10 @@ pub(super) const ADDED: &str = "Все выбранные люди добавл�
 pub(super) const UNREAD: &str =
     "Добавление людей в группу закончено. Результат ждёт на странице чатов.";
 
-/// Another account cannot be opened before these are settled.
-const WAIT: &str =
-    "Добавление людей в группу остановлено. Дождитесь ответа Telegram и выберите аккаунт ещё раз.";
-const READ: &str = "Сначала посмотрите на странице чатов, кого Telegram не добавил в группу. Потом выберите аккаунт ещё раз.";
+/// Said to whoever wants another account or the import before these are
+/// settled.
+const WAIT: &str = "Добавление людей в группу остановлено. Сначала дождитесь ответа Telegram.";
+const READ: &str = "Сначала посмотрите на странице чатов, кого Telegram не добавил в группу.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {

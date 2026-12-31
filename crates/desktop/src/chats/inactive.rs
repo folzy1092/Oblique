@@ -151,8 +151,11 @@ fn focused_paste_preserves_the_guard_and_the_submit_shortcut() {
             .is_some_and(|prompt| prompt.peer == SECOND)
     );
     assert!(model.send_requested.is_empty());
+    let told = |model: &Model| model.notice.as_deref() == Some(crate::paste_guard::NOT_SENT);
+    assert!(!told(&model));
     draw(&ctx, &mut model, (true, false, true), vec![]);
     assert!(model.guard.pending.is_none() && model.send_requested.is_empty());
+    assert!(told(&model) && model.composer(SECOND).contains("pin=0000"));
     assert!(
         !model
             .commands
