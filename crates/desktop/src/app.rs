@@ -47,7 +47,8 @@ impl Page {
         match (self, auth) {
             (Self::Login, Auth::Authorized) => Self::Chats,
             (_, Auth::Authorized) => self,
-            (Self::Chats | Self::SignOut | Self::Welcome, _) => Self::Login,
+            // These are of no use without the session.
+            (Self::Chats | Self::Contacts | Self::SignOut | Self::Welcome, _) => Self::Login,
             _ => self,
         }
     }
@@ -3728,6 +3729,7 @@ mod tests {
         }
         assert_eq!(Page::Login.after_auth(Auth::Authorized), Page::Chats);
         assert_eq!(Page::Chats.after_auth(Auth::Offline), Page::Login);
+        assert_eq!(Page::Contacts.after_auth(Auth::Offline), Page::Login);
         assert_eq!(Page::SignOut.after_auth(Auth::Offline), Page::Login);
         assert_eq!(Page::SignOut.after_auth(Auth::Authorized), Page::SignOut);
     }
