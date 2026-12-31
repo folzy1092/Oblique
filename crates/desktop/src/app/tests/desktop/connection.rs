@@ -249,6 +249,27 @@ fn the_number_belongs_to_the_account_in_use() {
 }
 
 #[test]
+fn a_quick_sign_in_does_not_inherit_the_number() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut lab, stand) = profile(&temp);
+    lab.app.model.dialogs[0].unread = 23;
+    lab.app.desk.count = Default::default();
+    lab.draw(vec![]);
+    assert!(stand.look().unread >= 23);
+    // The other account is connected before anything has been drawn.
+    let scope = Scope {
+        account: AccountId(4),
+        ..lab.app.model.scope
+    };
+    lab.app.model = Model::new(scope);
+    deliver(&mut lab, Update::Auth(Auth::Authorized));
+    lab.draw(vec![]);
+    let look = stand.look();
+    assert_eq!((look.unread, look.link), (0, Link::Up));
+    lab.app.local.take().unwrap().finish();
+}
+
+#[test]
 fn the_word_at_the_icon_promises_nothing_without_a_connection() {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::lab_dir(&temp).unwrap().join("tray");

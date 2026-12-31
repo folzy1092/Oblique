@@ -113,6 +113,7 @@ impl Desk {
             };
             (self.broken, self.alarm, self.parting) = (false, false, None);
             (self.elsewhere, self.here) = (None, None);
+            self.count = Default::default();
         }
     }
 
