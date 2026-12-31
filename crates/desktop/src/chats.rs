@@ -2659,8 +2659,10 @@ pub fn render(
     if let Some(cancel) = cancel {
         global_search::dispatch(m, p.streamer, cancel);
     }
-    let quote_escape =
-        !global_escape && !m.global_search.is_open() && m.text_selection.escape(ui.ctx());
+    let quote_escape = !global_escape
+        && !m.global_search.is_open()
+        && m.guard.pending.is_none()
+        && m.text_selection.escape(ui.ctx());
     let keys = if global_escape || quote_escape || m.global_search.is_open() {
         chat_keys::Navigation::default()
     } else {

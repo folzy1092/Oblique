@@ -574,7 +574,13 @@ fn actual_history_drag_menu_stages_only_explicit_quote_and_keeps_draft() {
         _ => panic!("ordinary fallback is forbidden"),
     };
     assert!(model.text_selection.waiting(peer));
-    assert_eq!(model.composer(peer), "my reply");
+    // Ordinary send handoff opens a fresh composer immediately while the
+    // original exact draft remains durable until worker staging or failure.
+    assert!(model.composer(peer).is_empty());
+    assert_eq!(
+        model.drafts.get(&peer.0).map(String::as_str),
+        Some("my reply")
+    );
     model.request_send(peer);
     assert!(
         model
@@ -612,7 +618,7 @@ fn actual_history_drag_menu_stages_only_explicit_quote_and_keeps_draft() {
     assert!(!model.text_selection.has_pending(peer));
 }
 
-fn staged_quote_model() -> (crate::model::Model, PeerId, MessageId) {
+pub(crate) fn staged_quote_model() -> (crate::model::Model, PeerId, MessageId) {
     let ctx = Context::default();
     let mut model = crate::model::Model::new(key().scope);
     crate::model::fixture::load(&mut model, 3, 5);
@@ -769,4 +775,23 @@ fn paste_confirmation_is_bound_to_the_quote_choice_and_never_downgrades() {
             .all(|c| !matches!(c, Command::Send { .. } | Command::SendQuote { .. }))
     );
     assert_eq!(model.composer(peer), "response");
+}
+
+#[test]
+fn split_pick_revokes_inflight_quote_before_worker_finishes() {
+    use oblique_telegram::Command;
+    let (mut model, peer, _) = staged_quote_model();
+    model.request_send(peer);
+    let command = model.commands.pop().unwrap();
+    let ticket = match &command {
+        Command::SendQuote { ticket, .. } => ticket.clone(),
+        _ => panic!("typed quote expected"),
+    };
+    assert_eq!(ticket.strong_count(), 1);
+    model.split_pick = true;
+    let mut state = std::mem::take(&mut model.text_selection);
+    state.revalidate_model(&model);
+    model.text_selection = state;
+    assert_eq!(ticket.strong_count(), 0);
+    assert!(model.text_selection.blocked(peer));
 }

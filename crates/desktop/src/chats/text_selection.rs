@@ -650,6 +650,8 @@ fn flight_current(model: &crate::model::Model, key: RowKey) -> bool {
         || pane != Some(key.peer)
         || !model.online()
         || model.sync_delayed
+        || model.global_search.is_open()
+        || model.split_pick
         || model.waits_for(key.peer, key.message).is_some()
         || !super::may_copy(model, key.peer)
         || !model
@@ -737,6 +739,13 @@ impl State {
         self.revoke_flights(|_| true);
         self.selection.clear();
         self.menu = None;
+    }
+    pub(crate) fn has_current_quote(&self, model: &crate::model::Model, peer: PeerId) -> bool {
+        !self.blocked(peer)
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|q| q.current(model, peer).is_some())
     }
     pub(crate) fn has_pending(&self, peer: PeerId) -> bool {
         self.revoked.contains_key(&peer)
@@ -1088,4 +1097,4 @@ pub(super) struct RowInput {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
