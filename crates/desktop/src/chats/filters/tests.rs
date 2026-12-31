@@ -63,6 +63,51 @@ fn key(key: Key) -> Vec<Event> {
 }
 
 #[test]
+fn quick_chat_reorder_between_press_and_release_does_not_open_either_peer() {
+    use oblique_telegram::{Event as Update, MessageId};
+    for repaint_before_release in [false, true] {
+        let ctx = Context::default();
+        let mut m = model(3);
+        m.dialogs[1].title = "Чат 2".into();
+        m.dialogs[2].title = "Чат 3".into();
+        // Keep both labels out of the ordinary list.
+        m.set_dialog_filter(DialogFilter::Pinned);
+        let frame = |m: &mut Model, events| draw(&ctx, m, vec2(1080., 680.), events);
+        frame(&mut m, vec![]);
+        let pos = label(&frame(&mut m, vec![]), "Чат 2").center();
+        let click = |pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        frame(&mut m, click(true));
+        let mut row = m.timelines[&PeerId(1)].rows[0].clone();
+        row.peer = PeerId(3);
+        row.id = MessageId(7);
+        row.edited = false;
+        row.outgoing = false;
+        m.ingest(m.scope, Update::Message(row));
+        if repaint_before_release {
+            frame(&mut m, vec![]);
+        }
+        let out = frame(&mut m, click(false));
+        assert!(label(&out, "Чат 3").contains(pos));
+        assert_eq!(m.primary, Some(PeerId(1)));
+        assert!(m.commands.is_empty());
+
+        frame(&mut m, click(true));
+        frame(&mut m, click(false));
+        assert_eq!(m.primary, Some(PeerId(3)));
+    }
+}
+
+#[test]
 fn keyboard_filter_preserves_split_and_query_and_returns_focus_without_reading() {
     let ctx = Context::default();
     let mut m = model(10);
