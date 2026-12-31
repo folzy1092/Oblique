@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::model::fixture;
 use oblique_telegram::{AccountId, Dialog, Event, PeerId, Scope};

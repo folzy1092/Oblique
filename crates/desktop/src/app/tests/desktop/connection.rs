@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! What the tray tells about the connection, and the number beside it.
 use super::*;
 use tg::Failure;

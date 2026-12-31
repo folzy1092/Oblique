@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Which messages reach the person, and how: from the event of the worker to
 //! what the system shows.
 use super::*;
