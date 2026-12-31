@@ -504,40 +504,4 @@ mod tests {
             assert!(!a.is(other), "{other}");
         }
     }
-
-    /// Every sign which the name of a site may have without a question, in each
-    /// alphabet, put between two parts of a name below a country of its own.
-    #[test]
-    fn rl_every_sign_in_a_name() {
-        use std::fmt::Write;
-        let mut out = String::new();
-        let sites = [
-            ("latin", "https://google.com", "login.example.рф/"),
-            ("cyrillic", "https://банк.рф", "вход.пример.рф/"),
-            ("greek", "https://τραπεζα.ελ", "εισοδος.παραδειγμα.ελ/"),
-            ("armenian", "https://բանկ.հայ", "մուտք.օրինակ.հայ/"),
-            ("hebrew", "https://בנק.קום", "כניסה.דוגמה.קום/"),
-            ("arabic", "https://بنك.مصر", "دخول.مثال.مصر/"),
-            ("hindi", "https://बैंक.भारत", "लॉगिन.उदाहरण.भारत/"),
-            ("thai", "https://ธนาคาร.ไทย", "เข้า.ตัวอย่าง.ไทย/"),
-            ("georgian", "https://ბანკი.გე", "შესვლა.მაგალითი.გე/"),
-            ("hangul", "https://은행.한국", "로그인.예시.한국/"),
-            ("han", "https://银行.中国", "登录.例子.中国/"),
-            ("ascii", "https://google.com", "login.example.org/"),
-        ];
-        for (name, before, after) in sites {
-            for c in '\0'..=char::MAX {
-                let text = format!("{before}{c}{after}");
-                if let Some(page) = Address::page(&text)
-                    && !page.doubtful
-                    // Such a sign really ends the name.
-                    && page.url.host_str().is_some_and(|h| h.len() > before.len() || !h.contains(&before[8..]))
-                    && !matches!(c, '/' | '?' | '#' | '\\')
-                {
-                    writeln!(out, "{name} {:x}", c as u32).unwrap();
-                }
-            }
-        }
-        std::fs::write(std::env::var("RL_OUT").unwrap(), out).unwrap();
-    }
 }
