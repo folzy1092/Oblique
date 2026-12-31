@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! When a chat of the list has got its last message, and who has written it.
 //! MawGram 005e8da8, Ui::FormatDialogsDate and HistoryItem::toPreview.
-use crate::{model::Model, theme::Palette};
+use crate::theme::Palette;
 use eframe::egui::{Align2, FontId, Painter, Pos2, pos2};
 use jiff::{Timestamp, tz::TimeZone};
 use oblique_telegram::Head;
@@ -17,12 +17,8 @@ pub(super) struct Times {
 }
 
 impl Times {
-    pub fn new(m: &Model, now: Option<i64>) -> Self {
-        let zone = if cfg!(feature = "lab") && m.offline_fixture {
-            TimeZone::UTC
-        } else {
-            TimeZone::system()
-        };
+    pub fn new(now: Option<i64>) -> Self {
+        let zone = TimeZone::system();
         Self { now, zone }
     }
 

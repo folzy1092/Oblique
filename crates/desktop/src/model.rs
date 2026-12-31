@@ -2428,6 +2428,8 @@ pub mod fixture {
             "Саша и Лена тоже придут.",
             "Тогда до встречи!",
         ];
+        #[cfg(feature = "lab")]
+        let clock = model.clock.clone();
         let (archive, inbox): (Vec<_>, Vec<_>) = (0..dialogs)
             .map(|i| Dialog {
                 head: Default::default(),
@@ -2456,6 +2458,8 @@ pub mod fixture {
             .map(|mut row| {
                 use oblique_telegram::{GroupDetails, GroupInfo, GroupKind, GroupRole};
                 if demo {
+                    #[cfg(feature = "lab")]
+                    content::stand::written(&mut row, &clock);
                     let kind = match row.peer.0 {
                         3 => GroupKind::Group,
                         5 => GroupKind::Supergroup,

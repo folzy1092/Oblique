@@ -676,7 +676,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     let mut menu: Option<(PeerId, egui::Popup<'static>)> = None;
     let n = m.filtered.len();
     let mut mutes = dialog_mute::Badges::new(&m.clock);
-    let times = when::Times::new(m, mutes.now());
+    let times = when::Times::new(mutes.now());
     let rows = n + usize::from(page != DialogPage::End);
     let salt = crate::folder_view::ScrollSalt {
         scope: m.scope,

@@ -64,7 +64,8 @@ fn model() -> Model {
     (d.title, d.preview) = ("Очень длинное название группы".into(), "Кто идёт?".into());
     d.head = Head {
         id: Some(MessageId(5)),
-        date: 1_600_000_000,
+        // The same day in every zone.
+        date: 1_599_994_800,
         who: Who::Person("Анна Мария Петрова".into(), "Анна Мария".len() as u16),
         ..Default::default()
     };

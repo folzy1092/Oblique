@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The rows of one group of the offline stand, one for most kinds.
 use oblique_telegram::{
-    Author, Headers,
+    Author, Dialog, Headers,
     Kind::{self, *},
     LoadedPicture, Mark, Marks, Message, MessageId, PeerId, Picture, PictureFile, Reply,
-    ServerClock, Style, Target, TextKind, WantedPicture,
+    ServerClock, Style, Target, TextKind, WantedPicture, Who,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -167,8 +167,22 @@ fn headed(rows: &mut [Message]) {
     forward(post, "Новости гор (Мария)", 4);
 }
 
+/// When and by whom the last message of a chat was written.
+pub(in crate::model) fn written(row: &mut Dialog, clock: &ServerClock) {
+    let now = clock.now().map_or(0, |now| now.as_secs() as i32);
+    let hours = [1, 3, 14, 26, 49, 75, 170, 400, 2, 9000];
+    row.head.date = now - 3600 * hours[(row.peer.0 as usize - 1) % hours.len()];
+    let person = |name: &str, first: &str| Who::Person(name.into(), first.len() as u16);
+    row.head.who = match row.peer.0 {
+        5 => person("Анна Мария Ильина", "Анна Мария"),
+        9 => Who::You,
+        _ => Who::Nobody,
+    };
+}
+
 fn named(row: &mut Message, name: &str, color: u8) {
     row.byline = oblique_telegram::Byline {
+        brief: oblique_telegram::Brief::Speaker(name.len() as u16),
         author: author(name, color),
         speaker: author(name, color),
         group: 10 + u64::from(color),
@@ -242,9 +256,10 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
         }
         row.extra.kind = kind;
     }
-    let [.., rich, closed, timed, _] = rows else {
+    let [.., rich, closed, timed, last] = rows else {
         return;
     };
+    named(last, "Вера", 6);
     formatted(rich);
     closed
         .text
