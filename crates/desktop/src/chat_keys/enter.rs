@@ -136,6 +136,7 @@ pub fn controls(ui: &mut Ui, enter_sends: &mut bool) -> bool {
     let second = ui
         .radio_value(enter_sends, false, format!("Отправлять по {chord}"))
         .on_hover_text("Enter начинает новую строку");
+    ui.weak("В окне правки сообщения Enter всегда начинает новую строку.");
     first.changed() || second.changed()
 }
 
