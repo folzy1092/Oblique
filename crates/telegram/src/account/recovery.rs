@@ -4,7 +4,7 @@
 use super::*;
 use grammers_client::tl::types as t;
 use grammers_session::updates::MessageBox;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const WAIT: Duration = Duration::from_millis(500);
 // Promote between batches, in addition to the per-packet protocol bound.
@@ -132,8 +132,65 @@ struct Gap {
     held: usize,
 }
 
+// Keep a single record per channel, not a series of stale heap entries.
+// The cursor stays in Grammers so contiguous updates can still advance it.
+#[derive(Default)]
+struct ChannelRetries {
+    channels: HashMap<i64, Retry>,
+    deadlines: BTreeSet<(Instant, i64)>,
+}
+
+#[derive(Default)]
+struct Retry {
+    failures: u8,
+    // None between promotion and the result, including a method FloodWait.
+    due: Option<Instant>,
+}
+
+impl ChannelRetries {
+    fn schedule(&mut self, id: i64, now: Instant) -> Result<(), Failure> {
+        if self.channels.len() >= MAX_STREAMS - 1 && !self.channels.contains_key(&id) {
+            return Err(Failure::Protocol);
+        }
+        let retry = self.channels.entry(id).or_default();
+        if let Some(old) = retry.due {
+            self.deadlines.remove(&(old, id));
+        }
+        let seconds = (5u64 << retry.failures.min(6)).min(300);
+        let due = now + Duration::from_secs(seconds);
+        retry.failures = retry.failures.saturating_add(1);
+        retry.due = Some(due);
+        self.deadlines.insert((due, id));
+        Ok(())
+    }
+
+    fn remove(&mut self, id: i64) {
+        if let Some(retry) = self.channels.remove(&id)
+            && let Some(due) = retry.due
+        {
+            self.deadlines.remove(&(due, id));
+        }
+    }
+
+    fn suppress_hint(&self, update: &e::Update) -> bool {
+        matches!(update, e::Update::ChannelTooLong(u)
+            if u.pts.is_none_or(|pts| pts >= 0)
+                && self.channels.get(&u.channel_id).is_some_and(|retry| retry.due.is_some()))
+    }
+
+    // Only the hint reopens a request unconditionally. Leave all messages,
+    // receipts, peers and the enclosing seq intact for normal gap handling.
+    fn filter(&self, updates: &mut Vec<e::Update>, rows: usize) {
+        // Never shrink an oversized page past a later validation check.
+        if !self.deadlines.is_empty() && updates.len().saturating_add(rows) <= 10_000 {
+            updates.retain(|u| !self.suppress_hint(u));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Recovery {
+    retries: ChannelRetries,
     gaps: BTreeMap<Stream, Gap>,
     held: usize,
     // Grammers forwards new socket rows unconditionally while fetching.
@@ -175,6 +232,49 @@ fn position(update: &e::Update) -> Option<(Stream, i32)> {
 }
 
 impl Recovery {
+    pub(super) fn retry_channel(
+        &mut self,
+        boxes: &mut MessageBoxes,
+        id: i64,
+        now: Instant,
+    ) -> Result<(), Failure> {
+        self.retries.schedule(id, now)?;
+        self.release_channel(boxes, id);
+        Ok(())
+    }
+
+    fn release_channel(&mut self, boxes: &mut MessageBoxes, id: i64) {
+        boxes.end_channel_difference(PrematureEndReason::TemporaryServerIssues);
+        self.fetching.remove(&Stream::Channel(id));
+        self.clear(Stream::Channel(id));
+    }
+
+    pub(super) fn channel_succeeded(&mut self, id: i64) {
+        self.retries.remove(id);
+    }
+
+    // A native gap timer can reopen a request before our retry. Grammers
+    // exposes only the first channel; release just the early heads so a
+    // different channel behind them remains immediately available.
+    pub(super) fn defer_early(&mut self, boxes: &mut MessageBoxes, now: Instant) {
+        while !self.retries.deadlines.is_empty() {
+            let Some(request) = boxes.get_channel_difference() else {
+                break;
+            };
+            let e::InputChannel::Channel(channel) = request.channel else {
+                break;
+            };
+            let id = channel.channel_id;
+            let Some(due) = self.retries.channels.get(&id).and_then(|r| r.due) else {
+                break;
+            };
+            if due <= now {
+                break;
+            }
+            self.release_channel(boxes, id);
+        }
+    }
+
     fn note(&mut self, stream: Stream, pts: i32, now: Instant) {
         if pts <= 0 || self.fetching.contains(&stream) {
             return;
@@ -222,12 +322,23 @@ impl Recovery {
 
     // Grammers also feeds channel updates from a common difference into
     // process_updates. A subsequent slice may be delayed independently.
-    pub(super) fn observe_difference(&mut self, page: &e::updates::Difference) {
-        let updates = match page {
-            e::updates::Difference::Difference(d) => &d.other_updates,
-            e::updates::Difference::Slice(d) => &d.other_updates,
+    pub(super) fn observe_difference(&mut self, page: &mut e::updates::Difference) {
+        let (updates, rows) = match page {
+            e::updates::Difference::Difference(d) => (
+                &mut d.other_updates,
+                d.new_messages
+                    .len()
+                    .saturating_add(d.new_encrypted_messages.len()),
+            ),
+            e::updates::Difference::Slice(d) => (
+                &mut d.other_updates,
+                d.new_messages
+                    .len()
+                    .saturating_add(d.new_encrypted_messages.len()),
+            ),
             _ => return,
         };
+        self.retries.filter(updates, rows);
         let now = Instant::now();
         for (stream, pts) in updates.iter().filter_map(position) {
             if matches!(stream, Stream::Channel(_)) {
@@ -238,10 +349,12 @@ impl Recovery {
 
     // A non-final channel page can also reveal a gap in private chats.
     // Keep its deadline independent of the next channel request.
-    pub(super) fn observe_channel_difference(&mut self, page: &e::updates::ChannelDifference) {
+    pub(super) fn observe_channel_difference(&mut self, page: &mut e::updates::ChannelDifference) {
         let e::updates::ChannelDifference::Difference(d) = page else {
             return;
         };
+        self.retries
+            .filter(&mut d.other_updates, d.new_messages.len());
         let now = Instant::now();
         for (stream, pts) in d.other_updates.iter().filter_map(position) {
             if matches!(stream, Stream::Common) {
@@ -257,6 +370,9 @@ impl Recovery {
     }
 
     pub(super) fn finish(&mut self, channel: Option<i64>) {
+        if let Some(id) = channel {
+            self.retries.remove(id);
+        }
         let stream = channel.map_or(Stream::Common, Stream::Channel);
         self.fetching.remove(&stream);
         self.clear(stream);
@@ -265,9 +381,25 @@ impl Recovery {
     pub(super) fn process(
         &mut self,
         boxes: &mut MessageBoxes,
-        input: UpdatesLike,
+        mut input: UpdatesLike,
     ) -> Result<Option<UpdateAndPeers>, Failure> {
         let now = Instant::now();
+        if !self.retries.deadlines.is_empty() {
+            let packet = match &mut input {
+                UpdatesLike::Updates(u) => Some(u),
+                UpdatesLike::InvitedUsers(u) => Some(&mut u.updates),
+                UpdatesLike::ChatInviteJoinResult(u) => Some(&mut u.updates),
+                _ => None,
+            };
+            match packet {
+                Some(e::Updates::UpdateShort(u)) if self.retries.suppress_hint(&u.update) => {
+                    return Ok(None);
+                }
+                Some(e::Updates::Updates(u)) => self.retries.filter(&mut u.updates, 0),
+                Some(e::Updates::Combined(u)) => self.retries.filter(&mut u.updates, 0),
+                _ => {}
+            }
+        }
         let sequenced = matches!(&input, UpdatesLike::Updates(e::Updates::Updates(u)) if u.seq > 0)
             || matches!(&input, UpdatesLike::Updates(e::Updates::Combined(u)) if u.seq_start > 0);
         self.observe(&input, now);
@@ -296,6 +428,26 @@ impl Recovery {
     }
 
     pub(super) fn promote(&mut self, boxes: &mut MessageBoxes, now: Instant) -> Option<Instant> {
+        let gap = self.promote_gaps(boxes, now);
+        let Some(&(due, id)) = self.retries.deadlines.first() else {
+            return gap;
+        };
+        if due > now {
+            return Some(gap.map_or(due, |at| at.min(due)));
+        }
+        // Move at most one channel into the normal scheduler per pass. Do
+        // not return an expired deadline: the method may have a FloodWait.
+        self.retries.deadlines.pop_first();
+        if let Some(retry) = self.retries.channels.get_mut(&id) {
+            retry.due = None;
+        }
+        self.clear(Stream::Channel(id));
+        self.fetching.insert(Stream::Channel(id));
+        let _ = boxes.process_updates(channel_hint(id));
+        gap
+    }
+
+    fn promote_gaps(&mut self, boxes: &mut MessageBoxes, now: Instant) -> Option<Instant> {
         let full = self.held >= MAX_HELD;
         let first = self.gaps.values().map(|g| g.until).min()?;
         if first > now && !full {
@@ -319,14 +471,7 @@ impl Recovery {
                 Stream::Channel(channel_id)
                     if channels.get(&channel_id).is_some_and(|&pts| pts < gap.high) =>
                 {
-                    UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort {
-                        update: t::UpdateChannelTooLong {
-                            channel_id,
-                            pts: None,
-                        }
-                        .into(),
-                        date: 0,
-                    }))
+                    channel_hint(channel_id)
                 }
                 _ => return false,
             };
@@ -335,5 +480,137 @@ impl Recovery {
             false
         });
         self.gaps.values().map(|g| g.until).min()
+    }
+}
+
+fn channel_hint(channel_id: i64) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort {
+        update: t::UpdateChannelTooLong {
+            channel_id,
+            pts: None,
+        }
+        .into(),
+        date: 0,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(boxes: &MessageBoxes) -> Option<(i64, i32)> {
+        let request = boxes.get_channel_difference()?;
+        let e::InputChannel::Channel(peer) = request.channel else {
+            panic!()
+        };
+        Some((peer.channel_id, request.pts))
+    }
+
+    #[test]
+    fn channel_retry_delays_grow_to_five_minutes_then_reset() {
+        let mut now = Instant::now();
+        let mut recovery = Recovery::default();
+        let mut boxes = MessageBoxes::new();
+        boxes.try_set_channel_state(42, 500);
+        boxes.process_updates(channel_hint(42)).unwrap();
+        for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+            let due = now + Duration::from_secs(seconds);
+            recovery.retry_channel(&mut boxes, 42, now).unwrap();
+            assert_eq!(recovery.promote(&mut boxes, now), Some(due));
+            let before = due - Duration::from_nanos(1);
+            assert_eq!(recovery.promote(&mut boxes, before), Some(due));
+            assert_eq!(pending(&boxes), None);
+            assert_eq!(recovery.promote(&mut boxes, due), None);
+            // Once due, a method wait must not encounter an expired deadline.
+            assert_eq!(recovery.promote(&mut boxes, due), None);
+            recovery.defer_early(&mut boxes, now);
+            assert_eq!(pending(&boxes), Some((42, 500)));
+            now = due;
+        }
+        recovery.channel_succeeded(42);
+        recovery.retry_channel(&mut boxes, 42, now).unwrap();
+        assert_eq!(
+            recovery.promote(&mut boxes, now),
+            Some(now + Duration::from_secs(5))
+        );
+        recovery.finish(Some(42));
+        assert_eq!(
+            recovery.promote(&mut boxes, now + Duration::from_secs(6)),
+            None
+        );
+        assert_eq!(pending(&boxes), None);
+        assert!(recovery.retries.channels.is_empty());
+    }
+
+    #[test]
+    fn early_native_gap_yields_the_queue_and_preserves_a_later_contiguous_update() {
+        let now = Instant::now();
+        let mut recovery = Recovery::default();
+        let mut boxes = MessageBoxes::new();
+        boxes.try_set_channel_state(42, 500);
+        boxes.try_set_channel_state(43, 700);
+        boxes.process_updates(channel_hint(42)).unwrap();
+        recovery.retry_channel(&mut boxes, 42, now).unwrap();
+        recovery.process(&mut boxes, channel_hint(42)).unwrap();
+        assert_eq!(pending(&boxes), None);
+        // Simulate Grammers reopening the deferred key ahead of a neighbour.
+        boxes.process_updates(channel_hint(42)).unwrap();
+        boxes.process_updates(channel_hint(43)).unwrap();
+        recovery.defer_early(&mut boxes, now);
+        assert_eq!(pending(&boxes), Some((43, 700)));
+        recovery.retry_channel(&mut boxes, 43, now).unwrap();
+        let next = t::UpdateDeleteChannelMessages {
+            channel_id: 42,
+            messages: vec![8],
+            pts: 501,
+            pts_count: 1,
+        };
+        let packet = UpdatesLike::Updates(
+            t::Updates {
+                updates: vec![
+                    t::UpdateChannelTooLong {
+                        channel_id: 42,
+                        pts: None,
+                    }
+                    .into(),
+                    next.into(),
+                ],
+                users: vec![],
+                chats: vec![],
+                date: 6,
+                seq: 0,
+            }
+            .into(),
+        );
+        let batch = recovery.process(&mut boxes, packet).unwrap().unwrap();
+        assert_eq!(batch.0.len(), 1);
+        let due = now + Duration::from_secs(5);
+        assert_eq!(recovery.promote(&mut boxes, now), Some(due));
+        assert_eq!(recovery.promote(&mut boxes, due), None);
+        assert_eq!(pending(&boxes), Some((42, 501)));
+        recovery.retry_channel(&mut boxes, 42, due).unwrap();
+        assert_eq!(recovery.promote(&mut boxes, due), None);
+        assert_eq!(pending(&boxes), Some((43, 700)));
+        assert_eq!(
+            recovery.promote(&mut boxes, due),
+            Some(due + Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn replacement_and_cancellation_never_accumulate_stale_deadlines() {
+        let mut retries = ChannelRetries::default();
+        let now = Instant::now();
+        for _ in 0..300 {
+            retries.schedule(42, now).unwrap();
+        }
+        assert_eq!(retries.channels.len(), 1);
+        assert_eq!(retries.deadlines.len(), 1);
+        assert_eq!(
+            retries.deadlines.first().copied(),
+            Some((now + Duration::from_secs(300), 42))
+        );
+        retries.remove(42);
+        assert!(retries.deadlines.is_empty());
     }
 }
