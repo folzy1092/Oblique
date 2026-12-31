@@ -3,9 +3,13 @@ use crate::model::fixture;
 use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 use oblique_telegram::{AccountId, Command, Event as Telegram, Failure, Scope};
 
+mod people;
+
 struct Page {
     ctx: Context,
     m: Model,
+    size: egui::Vec2,
+    streamer: crate::streamer::Streamer,
 }
 
 impl Page {
@@ -18,29 +22,14 @@ impl Page {
         Self {
             ctx: Context::default(),
             m,
+            size: vec2(520., 700.),
+            streamer: Default::default(),
         }
     }
 
     /// Visible texts with their centers, and the choice made in this frame.
     fn frame(&mut self, events: Vec<Event>) -> (Vec<(String, Pos2)>, Option<Choice>) {
-        let mut choice = None;
-        let p = crate::theme::Theme::default().palette(true);
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 700.))),
-            events,
-            ..Default::default()
-        };
-        let mut out = self.ctx.run_ui(input, |ui| {
-            // App::ui draws every page inside a scrolling card.
-            ScrollArea::vertical().show(ui, |ui| {
-                let layout = egui::Layout::top_down(egui::Align::Min);
-                ui.allocate_ui_with_layout(vec2(486., 0.), layout, |ui| {
-                    ui.set_width(434.);
-                    choice = show(ui, &mut self.m, p);
-                });
-            });
-        });
-        out.textures_delta.clear();
+        let (out, choice) = self.output(events);
         let texts = out
             .shapes
             .into_iter()
@@ -53,6 +42,33 @@ impl Page {
             })
             .collect();
         (texts, choice)
+    }
+
+    fn output(&mut self, events: Vec<Event>) -> (egui::FullOutput, Option<Choice>) {
+        let mut choice = None;
+        let theme = crate::theme::Theme {
+            streamer: self.streamer,
+            ..Default::default()
+        };
+        let p = theme.palette(true);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            ..Default::default()
+        };
+        let mut out = self.ctx.run_ui(input, |ui| {
+            // App::ui draws every page inside a scrolling card.
+            ScrollArea::vertical().show(ui, |ui| {
+                let layout = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(vec2(self.size.x - 34., 0.), layout, |ui| {
+                    ui.set_width(self.size.x - 86.);
+                    choice = show(ui, &mut self.m, p);
+                });
+            });
+            window::show(ui.ctx(), &mut self.m, p);
+        });
+        out.textures_delta.clear();
+        (out, choice)
     }
 
     fn answer(&mut self) {

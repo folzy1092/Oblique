@@ -660,8 +660,11 @@ impl Model {
         let start = self.dialogs.len();
         let mut pinned = !found.is_empty();
         for dialog in dialogs {
-            if self.dialogs.len() + found.len() == MAX_DIALOGS {
-                break;
+            // A waiting row has its place already, even in a full list.
+            if self.dialogs.len() + found.len() == MAX_DIALOGS
+                && !found.iter().any(|row| row.peer == dialog.peer)
+            {
+                continue;
             }
             // Overlapping pages must not undo a later live pin, move or edit.
             if dialog.archived != archived || self.indices.contains_key(&dialog.peer) {
@@ -749,18 +752,47 @@ impl Model {
         crate::chats::forward::cancel(self);
         self.shot = None;
         self.save_document = None;
+        self.warn(message);
+    }
+    /// Worker loss can arrive as Offline followed by a generic failure. Keep
+    /// the advice about an unknown result visible until the user dismisses it.
+    pub(crate) fn warn(&mut self, message: impl Into<String>) {
         self.error = true;
-        // Worker loss can arrive as Offline followed by a generic failure.
-        // Keep the advice visible until the user dismisses the notice.
-        let mut message = message.into();
-        let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning))
-            && !message.ends_with(warning)
-        {
-            message.push(' ');
-            message.push_str(warning);
+        self.notice = Some(self.with_advice(message.into()));
+    }
+    /// Good news keeps the advice as well.
+    pub(crate) fn say(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let notice = self.with_advice(message.clone());
+        self.error = notice != message;
+        self.notice = Some(notice);
+    }
+    /// The result is known by now, so nothing is left to check.
+    pub(crate) fn drop_advice(&mut self, advice: &str) {
+        let Some(shown) = self
+            .notice
+            .as_deref()
+            .filter(|shown| shown.contains(advice))
+        else {
+            return;
+        };
+        let rest: Vec<_> = shown.split(advice).map(str::trim).collect();
+        let rest = rest.join(" ").trim().to_owned();
+        self.error &= !rest.is_empty();
+        self.notice = (!rest.is_empty()).then_some(rest);
+    }
+    fn with_advice(&self, mut message: String) -> String {
+        let shown = self.notice.as_deref().unwrap_or_default();
+        for advice in [
+            crate::chats::forward::UNCERTAIN,
+            contacts::people::UNCERTAIN,
+        ] {
+            if shown.contains(advice) && !message.contains(advice) {
+                message.push(' ');
+                message.push_str(advice);
+            }
         }
-        self.notice = Some(message);
+        message
     }
     pub(crate) fn change_mute(&mut self, peer: PeerId, change: oblique_telegram::MuteChange) {
         self.next_request += 1;
@@ -1097,8 +1129,7 @@ impl Model {
     }
 
     pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
-        self.error = true;
-        self.notice = Some(crate::errors::network(error));
+        self.warn(crate::errors::network(error));
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1138,7 +1169,7 @@ impl Model {
                     }
                 } else {
                     self.pages = Default::default();
-                    self.contacts.suspend();
+                    self.suspend_contacts();
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1205,7 +1236,7 @@ impl Model {
                 "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
                 crate::errors::network(err)
             )),
-            Event::Contacts { request, contacts } => self.contacts.loaded(request, &contacts),
+            Event::Contacts { request, contacts } => self.contacts_loaded(request, &contacts),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
@@ -1223,6 +1254,10 @@ impl Model {
             | Event::Muted {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
+            Event::Person {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => self.fail_action(crate::errors::network(error)),
+            Event::Person { request, result } => self.person_answered(request, result),
             // Without this the account would go offline and never say why.
             Event::NotifyDefaultsFailed(
                 error @ (Failure::Revoked
@@ -1461,11 +1496,9 @@ impl Model {
                 let mute = match result {
                     Ok(mute) => mute,
                     Err(Failure::Unconfirmed) => {
-                        self.error = true;
-                        self.notice = Some(
+                        self.warn(
                             "Telegram не подтвердил изменение уведомлений. \
-                             Выберите нужное в меню чата ещё раз."
-                                .into(),
+                             Выберите нужное в меню чата ещё раз.",
                         );
                         oblique_telegram::dialog_mute::DialogMute::Unknown
                     }
@@ -1575,8 +1608,7 @@ impl Model {
                 }) {
                     self.pending.remove(idx);
                     let time = crate::chats::schedule::label(schedule_date);
-                    self.error = false;
-                    self.notice = Some(format!("Запрос на отправку {time} принят."));
+                    self.say(format!("Запрос на отправку {time} принят."));
                 }
             }
             Event::Sent {

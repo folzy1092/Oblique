@@ -215,7 +215,12 @@ async fn every_category_follows_its_own_updates_and_a_new_answer() {
 /// The loop which decides about the connection, not only the command.
 #[tokio::test]
 async fn only_the_end_of_a_session_takes_the_account_offline() {
-    for (error, offline) in [
+    // Both are sent without a wish of the user.
+    let requests = [
+        || Command::NotifyDefaults,
+        || Command::Contacts { request: 7 },
+    ];
+    for ((error, offline), request) in [
         (Failure::Server, false),
         (Failure::Timeout, false),
         (Failure::Protocol, false),
@@ -225,7 +230,10 @@ async fn only_the_end_of_a_session_takes_the_account_offline() {
         (Failure::Denied, false),
         (Failure::Revoked, true),
         (Failure::ConflictingSession, true),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| requests.map(|request| (case, request)))
+    {
         let (a, mut events) = account(Arc::new(TestVault::default()));
         drop(authorized_fixture(&a, scripted(vec![])).await);
         let (tx, commands) = mpsc::channel(4);
@@ -247,7 +255,7 @@ async fn only_the_end_of_a_session_takes_the_account_offline() {
         let ui = async {
             tx.send(disconnected(Command::Connect)).await.unwrap();
             while !matches!(events.recv().await, Some(Event::Auth(Auth::Authorized))) {}
-            let command = Command::NotifyDefaults;
+            let command = request();
             let dispatch = Dispatch {
                 observed: 1,
                 history_seen: 0,
@@ -259,7 +267,8 @@ async fn only_the_end_of_a_session_takes_the_account_offline() {
                 match events.recv().await.unwrap() {
                     Event::Auth(auth) => went_offline |= auth == Auth::Offline,
                     Event::Failed(_) => panic!("{error:?}: an error for the user"),
-                    Event::NotifyDefaultsFailed(seen) => {
+                    Event::NotifyDefaultsFailed(seen)
+                    | Event::ContactsFailed { error: seen, .. } => {
                         assert_eq!(seen, error);
                         break;
                     }

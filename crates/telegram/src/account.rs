@@ -633,6 +633,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Contacts(..)
                     | crate::FailureScope::Mute(..)
                     | crate::FailureScope::PeerDialog(..)
+                    | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..) => {
                         self.account.emit(scope.failed(Failure::Stale)).await
                     }
@@ -879,10 +880,28 @@ impl<'a> Connected<'a> {
                     messages,
                 }
             }
-            Command::Contacts { request } => {
-                let (contacts, references) = crate::contacts::load(&self.wire).await?;
-                self.contacts = references;
-                Event::Contacts { request, contacts }
+            Command::Contacts { request } => match crate::contacts::load(&self.wire).await {
+                Ok((contacts, references)) => {
+                    self.contacts.refresh(references);
+                    Event::Contacts { request, contacts }
+                }
+                // The details of a person ask for the list by themselves. Its
+                // trouble must not take the account offline each time.
+                Err(
+                    error @ (Failure::Server
+                    | Failure::Timeout
+                    | Failure::Protocol
+                    | Failure::Offline
+                    | Failure::Proxy),
+                ) => Event::ContactsFailed { request, error },
+                Err(error) => return Err(error),
+            },
+            Command::Person { request, ref ask } => {
+                let answer = crate::people_search::answer(&self.wire, &mut self.contacts, ask);
+                Event::Person {
+                    request,
+                    result: Ok(answer.await?),
+                }
             }
             Command::PeerDialog { request, peer } => {
                 let mut dialog = crate::peer_dialog::load(&self.wire, &self.contacts, peer).await?;
