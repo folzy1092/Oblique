@@ -1033,6 +1033,7 @@ mod preflight;
 mod profile;
 mod qr_time;
 mod reaction_counts;
+mod reaction_send;
 mod receipts;
 mod recovery_backoff;
 mod recovery_isolation;

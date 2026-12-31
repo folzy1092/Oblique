@@ -1,0 +1,122 @@
+//! Actual account command and scripted transport path, no real Telegram action.
+use super::*;
+
+const DIRECT: PeerId = PeerId(6);
+const ID: MessageId = MessageId(8);
+
+fn scope() -> crate::Scope { crate::Scope { account: AccountId(2), generation: 1 } }
+
+fn open_fact(closed: bool) -> e::Update {
+    t::UpdateNewMessage {
+        message: t::MessageService {
+            out: false, mentioned: false, media_unread: false, reactions_are_possible: false,
+            silent: true, post: false, legacy: false, id: 2, from_id: None,
+            peer_id: peer(), saved_peer_id: None, reply_to: None, date: 123,
+            action: t::MessageActionNoForwardsToggle { prev_value: !closed, new_value: closed }.into(),
+            reactions: None, ttl_period: None,
+        }.into(),
+        pts: 11, pts_count: 1,
+    }.into()
+}
+
+fn rows() -> Vec<u8> {
+    let reply: e::messages::Messages = t::messages::Messages {
+        messages: vec![text(ID.0).into()], users: vec![user(6, false)], chats: vec![], topics: vec![]
+    }.into();
+    reply.to_bytes()
+}
+
+fn answer() -> Vec<u8> {
+    let reply: e::Updates = t::Updates {
+        updates: vec![t::UpdateMessageReactions {
+            peer: peer(), msg_id: ID.0, top_msg_id: None, saved_peer_id: None,
+            reactions: t::MessageReactions {
+                min: false, can_see_list: false, reactions_as_tags: false,
+                results: vec![t::ReactionCount {
+                    chosen_order: Some(0), reaction: t::ReactionEmoji { emoticon: "👍".into() }.into(), count: 1,
+                }.into()],
+                recent_reactions: None, top_reactors: None,
+            }.into(),
+        }.into()],
+        users: vec![], chats: vec![], date: 123, seq: 0,
+    }.into();
+    reply.to_bytes()
+}
+
+async fn ready(c: &mut Connected<'_>, events: &mut mpsc::Receiver<Event>) {
+    c.account.shown.send_replace([Some(DIRECT), None]);
+    c.account.sharing.changes([&open_fact(false)].into_iter(), true);
+    c.command(Command::History { request: 1, peer: DIRECT, before: None }).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::History{peer:DIRECT,..})));
+    assert!(events.try_recv().is_err());
+}
+
+fn inspect(lease: &Arc<()>, request: u64) -> Command {
+    Command::InspectReaction { request, scope: scope(), peer: DIRECT, id: ID, ticket: Arc::downgrade(lease) }
+}
+
+fn react(lease: &Arc<()>, request: u64) -> Command {
+    Command::React { request, scope: scope(), peer: DIRECT, id: ID,
+        intent: crate::ReactionIntent::new(&[], "👍").unwrap(), ticket: Arc::downgrade(lease) }
+}
+
+#[tokio::test]
+async fn reaction_actual_worker_put_and_lease_is_single_use() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![
+        (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+        (f::messages::SendReaction::CONSTRUCTOR_ID, Ok(answer())),
+    ])).await;
+    ready(&mut c, &mut events).await;
+    let lease = Arc::new(());
+    c.command(inspect(&lease, 2)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::ReactionOpened{request:2,result:Ok(snapshot),..}) if snapshot.editable && snapshot.own().is_empty()));
+    c.command(react(&lease, 3)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::ReactionCounts{peer:DIRECT,id:ID,counts}) if counts == [("👍",1)]));
+    assert!(matches!(events.try_recv(), Ok(Event::Reacted{request:3,result:Ok(crate::ReactionOutcome::Confirmed{..}),..})));
+    c.command(react(&lease, 4)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Reacted{request:4,result:Err(Failure::Stale),..})));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn reaction_unknown_result_cannot_retry_and_new_inspection_is_explicit() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![
+        (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+        (f::messages::SendReaction::CONSTRUCTOR_ID, Err(RpcFailure::Other(Failure::Timeout))),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+    ])).await;
+    ready(&mut c, &mut events).await;
+    let lease = Arc::new(());
+    c.command(inspect(&lease, 2)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::ReactionOpened{result:Ok(_),..})));
+    c.command(react(&lease, 3)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Reacted{result:Ok(crate::ReactionOutcome::Unconfirmed),..})));
+    c.command(react(&lease, 4)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Reacted{result:Err(Failure::Stale),..})));
+    assert_eq!(c.auth, Auth::Authorized);
+    let next = Arc::new(());
+    c.command(inspect(&next, 5)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::ReactionOpened{request:5,result:Ok(_),..})));
+}
+
+#[tokio::test]
+async fn reaction_revoked_sharing_never_dispatches_even_with_current_lease() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![
+        (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+        (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+    ])).await;
+    ready(&mut c, &mut events).await;
+    let lease = Arc::new(());
+    c.command(inspect(&lease, 2)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::ReactionOpened{result:Ok(_),..})));
+    c.account.sharing.changes([&open_fact(true)].into_iter(), true);
+    c.command(react(&lease, 3)).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(Event::Reacted{result:Err(Failure::Stale),..})));
+}

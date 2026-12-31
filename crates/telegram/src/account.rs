@@ -856,6 +856,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Download(..)
                     | crate::FailureScope::Poll(..)
+                    | crate::FailureScope::ReactionOpen(..)
+                    | crate::FailureScope::Reaction(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
@@ -889,9 +891,12 @@ impl<'a> Connected<'a> {
                 self.renew_qr().await
             }
             Input::Update(_) => Ok(()),
-            Input::Shown => match self.presence.unseen() {
-                Some(event) => self.account.emit(event).await,
-                None => Ok(()),
+            Input::Shown => {
+                self.reactions.revoke();
+                match self.presence.unseen() {
+                    Some(event) => self.account.emit(event).await,
+                    None => Ok(()),
+                }
             },
             Input::Record(peer) => self.record(peer).await,
             Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
@@ -1089,6 +1094,52 @@ impl<'a> Connected<'a> {
                 return self.authorize(Proof::Password).await;
             }
             _ if self.auth != Auth::Authorized => return Err(Failure::State),
+            Command::InspectReaction { request, scope, peer, id, ref ticket } => {
+                self.reactions.revoke();
+                let current = || scope.account == self.account.id
+                    && self.account.shown.borrow().contains(&Some(peer))
+                    && self.account.sharing.search_allowed(peer)
+                    && self.typing.allows(peer.0)
+                    && self.reactions.target(peer, id);
+                let result = if current() {
+                    crate::reaction_send::inspect(&self.wire, peer, id, ticket, current).await
+                } else { Err(Failure::Stale) };
+                if let Err(Failure::FloodWait(seconds)) = result {
+                    self.scoped_wait(seconds, None)?;
+                }
+                if let Ok(ref snapshot) = result {
+                    self.reactions.grant(scope, peer, id, ticket.clone(), snapshot.clone());
+                }
+                Event::ReactionOpened { request, peer, id, result }
+            }
+            Command::React { request, scope, peer, id, ref intent, ref ticket } => {
+                let allowed = self.reactions.consume(scope, peer, id, ticket, intent);
+                let current = || scope.account == self.account.id
+                    && self.account.shown.borrow().contains(&Some(peer))
+                    && self.account.sharing.search_allowed(peer)
+                    && self.typing.allows(peer.0)
+                    && self.reactions.target(peer, id);
+                let result = if allowed && current() {
+                    crate::reaction_send::send(&self.wire, peer, id, intent, ticket, current).await
+                } else { Err(Failure::Stale) };
+                if let Err(Failure::FloodWait(seconds)) = result {
+                    self.scoped_wait(seconds, None)?;
+                }
+                // Do not publish a positive snapshot across an unprocessed
+                // packet which may revoke its row or permissions. A new
+                // explicit inspection can reconcile this uncertain result.
+                let result = if self.wire.waiting() != 0
+                    && matches!(result, Ok(crate::ReactionOutcome::Confirmed { .. } | crate::ReactionOutcome::AlreadySet | crate::ReactionOutcome::Changed(_))) {
+                    Ok(crate::ReactionOutcome::Unconfirmed)
+                } else { result };
+                if let Ok(crate::ReactionOutcome::Confirmed { ref snapshot, date }) = result {
+                    let values = snapshot.chips.iter().map(|&(emoji,count,_)| (emoji,count)).collect();
+                    if let Some(changes) = self.reactions.confirm(peer, id, date, values) {
+                        for event in changes.events(false) { self.account.emit(event).await?; }
+                    }
+                }
+                Event::Reacted { request, peer, id, result }
+            }
             Command::OpenPoll {
                 request,
                 scope,
