@@ -241,6 +241,44 @@ async fn another_revision_can_still_be_the_same_file() {
     }
 }
 
+/// The other posts in the window have the names of their authors, too.
+#[tokio::test]
+async fn a_channel_which_hides_its_authors_now_is_told_with_the_check() {
+    let answer = |shows| {
+        let mut post = own(CHANNEL, 43);
+        (post.out, post.post) = (false, true);
+        post.from_id = Some(peer_of(PERSON));
+        post.edit_date = Some(SERVER - 60);
+        let news = channel(|c| {
+            (c.megagroup, c.broadcast, c.creator) = (false, true, true);
+            (c.signatures, c.signature_profiles) = (shows, shows);
+        });
+        described(CHANNEL, vec![post.into()], vec![user(6, false)], vec![news])
+    };
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let script = vec![config(), answer(true), answer(false), answer(false)];
+    let (script, _, ticket) = recorded(script, usize::MAX);
+    let mut c = connected(&a, script).await;
+    for (author, stops) in [
+        ("Local fixture", false),
+        ("Synthetic channel", true),
+        ("Synthetic channel", false),
+    ] {
+        c.command(check(CHANNEL, &[43], &ticket)).await.unwrap();
+        let mut told = drain(&mut events);
+        if stops {
+            let Some(Event::Unsigned(news)) = told.pop() else {
+                panic!("the other posts keep their authors")
+            };
+            assert_eq!(news.len(), 1);
+            assert_eq!((news[0].0, &*news[0].1.name), (CHANNEL, author));
+        }
+        offered(&mut told, CHANNEL);
+        let row = &rows(told)[0];
+        assert_eq!(&*row.byline.speaker.as_ref().unwrap().name, author);
+    }
+}
+
 /// Nobody could say what the question would be about.
 #[tokio::test]
 async fn an_edited_message_without_a_row_is_not_offered() {
