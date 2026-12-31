@@ -27,6 +27,7 @@ pub(crate) enum RpcFailure {
     Migrate(i32),
     Password,
     SlowMode(u32),
+    NotModified,
     Other(Failure),
 }
 
@@ -35,13 +36,16 @@ impl From<RpcFailure> for Failure {
         match value {
             RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
             RpcFailure::SlowMode(seconds) => Self::FloodWait(seconds),
+            RpcFailure::NotModified => Self::Denied,
             RpcFailure::Other(err) => err,
         }
     }
 }
 
-fn redact(err: InvocationError, proxy: bool) -> RpcFailure {
+fn redact(err: InvocationError, proxy: bool, method: Option<u32>) -> RpcFailure {
     use InvocationError::*;
+    use tl::Identifiable;
+    use tl::functions::{channels, messages};
     RpcFailure::Other(match err {
         Rpc(e)
             if e.code == 303
@@ -71,6 +75,28 @@ fn redact(err: InvocationError, proxy: bool) -> RpcFailure {
         Rpc(e) if e.is("USERNAME_NOT_OCCUPIED") || e.is("USERNAME_INVALID") => Failure::UnknownPeer,
         Rpc(e) if e.is("RANDOM_ID_DUPLICATE") => Failure::Unconfirmed,
         Rpc(e) if e.is("AUTH_KEY_DUPLICATED") => Failure::ConflictingSession,
+        Rpc(e)
+            if e.code == 400
+                && e.value.is_none()
+                && matches!(
+                    (method, e.name.as_str()),
+                    (
+                        Some(
+                            messages::EditChatTitle::CONSTRUCTOR_ID
+                                | channels::EditTitle::CONSTRUCTOR_ID
+                        ),
+                        "CHAT_NOT_MODIFIED" | "CHAT_TITLE_NOT_MODIFIED"
+                    ) | (
+                        Some(messages::EditChatAbout::CONSTRUCTOR_ID),
+                        "CHAT_ABOUT_NOT_MODIFIED" | "CHAT_NOT_MODIFIED"
+                    ) | (
+                        Some(messages::EditChatDefaultBannedRights::CONSTRUCTOR_ID),
+                        "CHAT_NOT_MODIFIED"
+                    )
+                ) =>
+        {
+            return RpcFailure::NotModified;
+        }
         Rpc(e) if e.code == 401 => Failure::Revoked,
         Rpc(e) if e.code == 403 || e.code == 400 || e.code == 406 => Failure::Denied,
         Rpc(_) => Failure::Server,
@@ -362,7 +388,7 @@ impl Wire {
                     timeout(RPC_TIMEOUT, handle.raw_invoke_in_dc(dc, request))
                         .await
                         .map_err(|_| RpcFailure::Other(Failure::Timeout))?
-                        .map_err(|err| redact(err, proxy))
+                        .map_err(|err| redact(err, proxy, Some(R::CONSTRUCTOR_ID)))
                 })
             }
             #[cfg(test)]
@@ -463,7 +489,7 @@ impl Wire {
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(SignInError::InvalidPassword(_))) => Err(Failure::InvalidPassword),
-            Ok(Err(SignInError::Other(err))) => Err(redact(err, live.proxy).into()),
+            Ok(Err(SignInError::Other(err))) => Err(redact(err, live.proxy, None).into()),
             Ok(Err(_)) => Err(Failure::Unsupported),
             Err(_) => Err(Failure::Timeout),
         }
@@ -486,6 +512,7 @@ mod tests {
                     caused_by: None,
                 }),
                 false,
+                None,
             )
         };
         assert_eq!(
@@ -529,6 +556,66 @@ mod tests {
         );
         let err: Failure = rpc(403, "private-error-detail", None).into();
         assert!(!err.to_string().contains("private-error-detail"));
+    }
+
+    #[test]
+    fn chat_not_modified_is_typed_without_changing_public_failures() {
+        use tl::Identifiable;
+        use tl::functions::{channels, messages, updates};
+
+        let rpc = |method, code, name: &str, value| {
+            redact(
+                InvocationError::Rpc(RpcError {
+                    code,
+                    name: name.to_owned(),
+                    value,
+                    caused_by: None,
+                }),
+                false,
+                Some(method),
+            )
+        };
+        for (method, name) in [
+            (messages::EditChatTitle::CONSTRUCTOR_ID, "CHAT_NOT_MODIFIED"),
+            (
+                channels::EditTitle::CONSTRUCTOR_ID,
+                "CHAT_TITLE_NOT_MODIFIED",
+            ),
+            (
+                messages::EditChatAbout::CONSTRUCTOR_ID,
+                "CHAT_ABOUT_NOT_MODIFIED",
+            ),
+            (messages::EditChatAbout::CONSTRUCTOR_ID, "CHAT_NOT_MODIFIED"),
+            (
+                messages::EditChatDefaultBannedRights::CONSTRUCTOR_ID,
+                "CHAT_NOT_MODIFIED",
+            ),
+        ] {
+            let result = rpc(method, 400, name, None);
+            assert_eq!(result, RpcFailure::NotModified);
+            assert_eq!(Failure::from(result), Failure::Denied);
+            assert_eq!(
+                rpc(method, 403, name, None),
+                RpcFailure::Other(Failure::Denied)
+            );
+            assert_eq!(
+                rpc(method, 400, name, Some(1)),
+                RpcFailure::Other(Failure::Denied)
+            );
+            assert_eq!(
+                rpc(updates::GetState::CONSTRUCTOR_ID, 400, name, None),
+                RpcFailure::Other(Failure::Denied)
+            );
+        }
+        assert_eq!(
+            rpc(
+                messages::EditChatTitle::CONSTRUCTOR_ID,
+                400,
+                "CHAT_ABOUT_NOT_MODIFIED",
+                None
+            ),
+            RpcFailure::Other(Failure::Denied)
+        );
     }
 
     #[test]
