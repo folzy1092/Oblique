@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T00:21:51Z | ACTIVE | 6 / 6 / 0 / 0 | #58 review, #57 recovery review, #48 folders adoption, #60/#64 CI, free NET-06 upload planning, NET-07 media vertical; exact six active + lead, cloud only |
-| claude-review | 2026-12-31T03:37:42Z | ACTIVE | 33 / 5 / 28 / 0 | #72, #73, #74 в main. #75 (приглашения) ждёт CI. Меню чата готово, стоит на #75. Папки: исправляются находки ревью. Подагенты: папки, порядок чатов, создание канала, ссылка на сообщение. Дальше: #75, меню чата, папки |
+| claude-review | 2026-12-31T03:37:52Z | ACTIVE | 33 / 4 / 29 / 0 | #72, #73, #74 в main. #75 (приглашения) ждёт CI. Меню чата готово, стоит на #75. Папки: исправляются находки ревью. Подагенты: папки, порядок чатов, создание канала, ссылка на сообщение. Дальше: #75, меню чата, папки |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
