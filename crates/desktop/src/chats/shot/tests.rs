@@ -416,9 +416,12 @@ fn a_copy_ends_with_one_exact_notice_that_keeps_the_forward_warning() {
         assert_eq!(m.error, case != 0, "{text}");
 
         let mut m = model();
-        m.notice = Some(forward::UNCERTAIN.into());
+        m.notice = Some(crate::chats::forward::UNCERTAIN.into());
         end(case, &mut m);
-        assert_eq!(m.notice, Some(format!("{text} {}", forward::UNCERTAIN)));
+        assert_eq!(
+            m.notice,
+            Some(format!("{text} {}", crate::chats::forward::UNCERTAIN))
+        );
         assert!(m.error, "{text}");
     }
 }

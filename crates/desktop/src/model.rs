@@ -113,6 +113,10 @@ pub struct Timeline {
     pub anchor: Option<(MessageId, f32)>,
     pub at_bottom: bool,
     pub restore: bool,
+    // Keep the user's saved target distinct from resize and search anchors
+    // until the history view actually consumes it.
+    pub(crate) restoring_saved: bool,
+    pub(crate) visible_while_restoring: Option<(MessageId, f32)>,
     pub loading: bool,
     // A different scroll area after a gap must not inherit egui's old offset.
     pub(crate) history_epoch: u64,
@@ -373,6 +377,7 @@ pub struct Model {
     pub pending: Vec<Pending>,
     pub sync_delayed: bool,
     pub notice: Option<String>,
+    connection_failure: Option<oblique_telegram::Failure>,
     pub error: bool,
     pub pages: [DialogPage; 2],
     pub commands: Vec<Command>,
@@ -435,6 +440,7 @@ impl Model {
             pending: vec![],
             sync_delayed: false,
             notice: None,
+            connection_failure: None,
             error: false,
             pages: Default::default(),
             commands: vec![],
@@ -660,8 +666,11 @@ impl Model {
         let start = self.dialogs.len();
         let mut pinned = !found.is_empty();
         for dialog in dialogs {
-            if self.dialogs.len() + found.len() == MAX_DIALOGS {
-                break;
+            // A waiting row has its place already, even in a full list.
+            if self.dialogs.len() + found.len() == MAX_DIALOGS
+                && !found.iter().any(|row| row.peer == dialog.peer)
+            {
+                continue;
             }
             // Overlapping pages must not undo a later live pin, move or edit.
             if dialog.archived != archived || self.indices.contains_key(&dialog.peer) {
@@ -729,7 +738,7 @@ impl Model {
                 ..Default::default()
             }
         });
-        t.passive = false;
+        t.activate_history();
         if !unavailable && (t.rows.is_empty() || t.refreshing_head) {
             self.request_history(peer);
         }
@@ -746,24 +755,61 @@ impl Model {
         self.fail_action(message);
     }
     fn fail_action(&mut self, message: impl Into<String>) {
+        self.connection_failure = None;
         crate::chats::forward::cancel(self);
         crate::chats::shot::cancel(self);
         self.save_document = None;
-        self.fail_notice(message.into());
+        self.fail_notice(message);
+    }
+    /// The same failure often follows the event that has lost a copy.
+    fn fail_notice(&mut self, message: impl Into<String>) {
+        let mut message = message.into();
+        let lost = crate::chats::shot::NOT_COPIED;
+        if self.notice.as_deref().is_some_and(|s| s.contains(lost)) {
+            message.push(' ');
+            message.push_str(lost);
+        }
+        self.warn(message);
     }
     /// Worker loss can arrive as Offline followed by a generic failure. Keep
-    /// the outcome of a user's action visible until the notice is dismissed.
-    fn fail_notice(&mut self, mut message: String) {
-        use crate::chats::{forward::UNCERTAIN, shot::NOT_COPIED};
-        let shown = self.notice.take().unwrap_or_default();
-        for outcome in [NOT_COPIED, UNCERTAIN] {
-            if shown.contains(outcome) {
+    /// the advice about an unknown result visible until the user dismisses it.
+    pub(crate) fn warn(&mut self, message: impl Into<String>) {
+        self.error = true;
+        self.notice = Some(self.with_advice(message.into()));
+    }
+    /// Good news keeps the advice as well.
+    pub(crate) fn say(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        let notice = self.with_advice(message.clone());
+        self.error = notice != message;
+        self.notice = Some(notice);
+    }
+    /// The result is known by now, so nothing is left to check.
+    pub(crate) fn drop_advice(&mut self, advice: &str) {
+        let Some(shown) = self
+            .notice
+            .as_deref()
+            .filter(|shown| shown.contains(advice))
+        else {
+            return;
+        };
+        let rest: Vec<_> = shown.split(advice).map(str::trim).collect();
+        let rest = rest.join(" ").trim().to_owned();
+        self.error &= !rest.is_empty();
+        self.notice = (!rest.is_empty()).then_some(rest);
+    }
+    fn with_advice(&self, mut message: String) -> String {
+        let shown = self.notice.as_deref().unwrap_or_default();
+        for advice in [
+            crate::chats::forward::UNCERTAIN,
+            contacts::people::UNCERTAIN,
+        ] {
+            if shown.contains(advice) && !message.contains(advice) {
                 message.push(' ');
-                message.push_str(outcome);
+                message.push_str(advice);
             }
         }
-        self.error = true;
-        self.notice = Some(message);
+        message
     }
     pub(crate) fn change_mute(&mut self, peer: PeerId, change: oblique_telegram::MuteChange) {
         self.next_request += 1;
@@ -1100,8 +1146,50 @@ impl Model {
     }
 
     pub(crate) fn network_error(&mut self, error: oblique_telegram::Failure) {
-        self.error = true;
-        self.notice = Some(crate::errors::network(error));
+        self.connection_failure = None;
+        self.warn(crate::errors::network(error));
+    }
+
+    // Distinguish a worker outage from a failed user action with the same
+    // error. Some independent UI notices replace the banner directly.
+    fn showing_connection_failure(&self) -> bool {
+        self.connection_failure
+            .is_some_and(|error| self.notice.as_ref() == Some(&crate::errors::network(error)))
+    }
+
+    fn has_action_warning(&self) -> bool {
+        self.error && self.notice.is_some() && !self.showing_connection_failure()
+    }
+
+    fn late_page_failure(&mut self, error: oblique_telegram::Failure) {
+        if !self.has_action_warning() {
+            self.worker_failure(error);
+        }
+    }
+
+    fn worker_failure(&mut self, error: oblique_telegram::Failure) {
+        use oblique_telegram::Failure;
+        if self.auth == Auth::Offline
+            && matches!(
+                error,
+                Failure::Offline
+                    | Failure::FloodWait(_)
+                    | Failure::Proxy
+                    | Failure::Server
+                    | Failure::Timeout
+                    | Failure::Stopped
+            )
+        {
+            // A retry can fail after a local write error or an uncertain
+            // send. Never replace that warning with a connection status.
+            if self.has_action_warning() {
+                return;
+            }
+            self.network_error(error);
+            self.connection_failure = Some(error);
+        } else {
+            self.fail_action(crate::errors::network(error));
+        }
     }
 
     pub fn ingest(&mut self, scope: Scope, event: Event) {
@@ -1131,6 +1219,13 @@ impl Model {
                     self.suspend_choices(auth);
                     self.suspend_view();
                 } else if self.auth != Auth::Authorized {
+                    if self.connection_failure.is_some()
+                        && (self.notice.is_none() || self.showing_connection_failure())
+                    {
+                        self.notice = None;
+                        self.error = false;
+                    }
+                    self.connection_failure = None;
                     self.restore_choices();
                 }
                 self.auth = auth;
@@ -1141,7 +1236,7 @@ impl Model {
                     }
                 } else {
                     self.pages = Default::default();
-                    self.contacts.suspend();
+                    self.suspend_contacts();
                     self.change = None;
                     self.details = None;
                     self.guard = Default::default();
@@ -1203,29 +1298,42 @@ impl Model {
             Event::SyncDelayed(delayed) => {
                 self.sync_delayed = delayed && self.auth == Auth::Authorized;
             }
-            Event::Failed(err) => self.fail_action(crate::errors::network(err)),
+            Event::Failed(err) => self.worker_failure(err),
+            Event::ActionFailed(err) => self.fail_action(crate::errors::network(err)),
             Event::LoginFailed(err) => self.fail_action(format!(
                 "{} Вход не подтверждён в Oblique. Проверьте «Устройства» в Telegram.",
                 crate::errors::network(err)
             )),
-            Event::Contacts { request, contacts } => self.contacts.loaded(request, &contacts),
+            Event::Contacts { request, contacts } => self.contacts_loaded(request, &contacts),
             Event::DialogsFailed { archived, error } => {
                 let page = &mut self.pages[usize::from(archived)];
                 if *page == DialogPage::Loading {
                     *page = DialogPage::Retry;
                 }
-                self.network_error(error);
+                if self.auth == Auth::Offline {
+                    self.late_page_failure(error);
+                } else {
+                    self.network_error(error);
+                }
+            }
+            // Offline has dropped the timelines. A late background page or
+            // read receipt must not replace a failed action's warning.
+            Event::HistoryFailed { error, .. } | Event::ReadFailed { error, .. }
+                if self.auth == Auth::Offline =>
+            {
+                self.late_page_failure(error);
             }
             // A fatal failure may follow the worker's offline transition.
             Event::SendFailed { error, .. }
             | Event::EditFailed { error, .. }
-            | Event::ReadFailed { error, .. }
-            | Event::HistoryFailed { error, .. }
-            | Event::ContactsFailed { error, .. }
             | Event::PeerDialogFailed { error, .. }
             | Event::Muted {
                 result: Err(error), ..
             } if self.auth == Auth::Offline => self.network_error(error),
+            Event::Person {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => self.fail_action(crate::errors::network(error)),
+            Event::Person { request, result } => self.person_answered(request, result),
             // Without this the account would go offline and never say why.
             Event::NotifyDefaultsFailed(
                 error @ (Failure::Revoked
@@ -1233,7 +1341,14 @@ impl Model {
                 | Failure::Credentials
                 | Failure::Vault(_)),
             ) if self.auth == Auth::Offline => self.network_error(error),
-            Event::ContactsFailed { request, error } => self.contacts.failed(request, error),
+            Event::ContactsFailed { request, error } => {
+                // The scoped contact projection still receives its result.
+                // Offline suspension has already revoked old request keys.
+                self.contacts.failed(request, error);
+                if self.auth == Auth::Offline {
+                    self.late_page_failure(error);
+                }
+            }
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
             _ if self.auth != Auth::Authorized => (),
@@ -1464,11 +1579,9 @@ impl Model {
                 let mute = match result {
                     Ok(mute) => mute,
                     Err(Failure::Unconfirmed) => {
-                        self.error = true;
-                        self.notice = Some(
+                        self.warn(
                             "Telegram не подтвердил изменение уведомлений. \
-                             Выберите нужное в меню чата ещё раз."
-                                .into(),
+                             Выберите нужное в меню чата ещё раз.",
                         );
                         oblique_telegram::dialog_mute::DialogMute::Unknown
                     }
@@ -1578,8 +1691,7 @@ impl Model {
                 }) {
                     self.pending.remove(idx);
                     let time = crate::chats::schedule::label(schedule_date);
-                    self.error = false;
-                    self.notice = Some(format!("Запрос на отправку {time} принят."));
+                    self.say(format!("Запрос на отправку {time} принят."));
                 }
             }
             Event::Sent {
@@ -1898,6 +2010,247 @@ mod tests {
         fixture::load(&mut m, 10, 100);
         m
     }
+    #[test]
+    fn background_auth_clears_only_the_current_connections_failure() {
+        use oblique_telegram::Failure;
+        for error in [
+            Failure::Offline,
+            Failure::FloodWait(2),
+            Failure::Proxy,
+            Failure::Server,
+            Failure::Timeout,
+            Failure::Stopped,
+        ] {
+            let mut m = setup();
+            m.ingest(scope(), Event::Auth(Auth::Offline));
+            m.ingest(scope(), Event::Failed(error));
+            assert!(m.error && m.notice.is_some());
+            m.ingest(
+                Scope {
+                    generation: 7,
+                    ..scope()
+                },
+                Event::Auth(Auth::Authorized),
+            );
+            assert!(m.error && m.notice.is_some());
+            m.ingest(scope(), Event::Auth(Auth::Authorized));
+            assert!(!m.error && m.notice.is_none());
+            assert!(matches!(m.commands.as_slice(), [Command::Dialogs { .. }]));
+        }
+    }
+
+    #[test]
+    fn background_auth_clears_transient_history_errors_only() {
+        use oblique_telegram::Failure;
+        for error in [Failure::Offline, Failure::Timeout, Failure::Protocol] {
+            let mut m = setup();
+            m.ingest(scope(), Event::Auth(Auth::Offline));
+            m.ingest(
+                scope(),
+                Event::HistoryFailed {
+                    peer: PeerId(1),
+                    request: 1,
+                    error,
+                },
+            );
+            assert!(m.error && m.notice.is_some());
+            m.ingest(scope(), Event::Auth(Auth::Authorized));
+            let retained = error == Failure::Protocol;
+            assert_eq!(m.error, retained);
+            assert_eq!(m.notice, retained.then(|| crate::errors::network(error)));
+        }
+    }
+
+    #[test]
+    fn late_background_failures_do_not_replace_offline_action_warnings() {
+        use oblique_telegram::Failure;
+        for warning in [None, Some(Failure::Unconfirmed), Some(Failure::Timeout)] {
+            let error = Failure::Protocol;
+            for event in [
+                Event::HistoryFailed {
+                    peer: PeerId(1),
+                    request: 1,
+                    error,
+                },
+                Event::ReadFailed {
+                    peer: PeerId(1),
+                    request: 2,
+                    through: MessageId(3),
+                    error,
+                },
+                Event::DialogsFailed {
+                    archived: false,
+                    error: Failure::Denied,
+                },
+            ] {
+                let expected = warning.unwrap_or(match &event {
+                    Event::DialogsFailed { error, .. } => *error,
+                    _ => error,
+                });
+                let mut m = setup();
+                m.ingest(scope(), Event::Auth(Auth::Offline));
+                if let Some(failure) = warning {
+                    let action = if failure == Failure::Unconfirmed {
+                        Event::SendFailed {
+                            peer: PeerId(1),
+                            request: 1,
+                            error: failure,
+                        }
+                    } else {
+                        Command::Retry(17).failure_scope().failed(failure)
+                    };
+                    m.ingest(scope(), action);
+                }
+                m.ingest(scope(), event);
+                assert_eq!(m.notice, Some(crate::errors::network(expected)));
+                m.ingest(scope(), Event::Auth(Auth::Authorized));
+                assert_eq!(m.notice, Some(crate::errors::network(expected)));
+                assert!(m.error);
+            }
+        }
+    }
+
+    #[test]
+    fn late_contact_failure_preserves_action_warning_and_fresh_scoped_failure() {
+        use oblique_telegram::Failure;
+        let mut m = setup();
+        m.request_contacts();
+        let Some(Command::Contacts { request: old }) = m.commands.pop() else {
+            panic!("contact request missing");
+        };
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        m.ingest(
+            scope(),
+            Event::SendFailed {
+                peer: PeerId(1),
+                request: 1,
+                error: Failure::Unconfirmed,
+            },
+        );
+        let warning = Some(crate::errors::network(Failure::Unconfirmed));
+        m.ingest(
+            scope(),
+            Event::ContactsFailed {
+                request: old,
+                error: Failure::Protocol,
+            },
+        );
+        assert_eq!(m.notice, warning);
+        assert_eq!(m.contacts.state(), contacts::State::Idle);
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        assert_eq!(m.notice, warning);
+        m.open_contacts();
+        let Some(Command::Contacts { request: fresh }) = m.commands.pop() else {
+            panic!("fresh contact request missing");
+        };
+        assert_ne!(fresh, old);
+        m.ingest(
+            scope(),
+            Event::ContactsFailed {
+                request: old,
+                error: Failure::Protocol,
+            },
+        );
+        assert_eq!(m.contacts.state(), contacts::State::Loading);
+        m.ingest(
+            scope(),
+            Event::ContactsFailed {
+                request: fresh,
+                error: Failure::Denied,
+            },
+        );
+        assert_eq!(m.contacts.state(), contacts::State::Failed(Failure::Denied));
+        assert_eq!(m.notice, warning);
+        assert!(m.error);
+    }
+
+    #[test]
+    fn background_auth_keeps_a_failed_retry_despite_later_history_and_reconnect() {
+        use oblique_telegram::Failure;
+        let mut m = setup();
+        m.ingest(scope(), Event::Auth(Auth::Offline));
+        m.ingest(
+            scope(),
+            Command::Retry(17).failure_scope().failed(Failure::Timeout),
+        );
+        let warning = Some(crate::errors::network(Failure::Timeout));
+        assert_eq!(m.notice, warning);
+        m.ingest(scope(), Event::Failed(Failure::FloodWait(2)));
+        assert_eq!(m.notice, warning);
+        m.ingest(
+            scope(),
+            Event::HistoryFailed {
+                peer: PeerId(1),
+                request: 1,
+                error: Failure::Offline,
+            },
+        );
+        assert_eq!(m.notice, warning);
+        m.ingest(
+            scope(),
+            Event::ReadFailed {
+                peer: PeerId(1),
+                request: 2,
+                through: MessageId(3),
+                error: Failure::Offline,
+            },
+        );
+        assert_eq!(m.notice, warning);
+        m.ingest(scope(), Event::Auth(Auth::Authorized));
+        assert_eq!(m.notice, warning);
+        assert!(m.error);
+        assert!(matches!(m.commands.as_slice(), [Command::Dialogs { .. }]));
+    }
+
+    #[test]
+    fn background_auth_keeps_user_errors_even_when_text_matches_the_worker_failure() {
+        use oblique_telegram::Failure;
+        for same_text in [false, true] {
+            let mut m = setup();
+            m.ingest(scope(), Event::Auth(Auth::Offline));
+            m.ingest(scope(), Event::Failed(Failure::Timeout));
+            if same_text {
+                m.ingest(
+                    scope(),
+                    Event::SendFailed {
+                        peer: PeerId(1),
+                        request: 1,
+                        error: Failure::Timeout,
+                    },
+                );
+            } else {
+                m.fail("Не удалось записать профиль.");
+            }
+            let current = m.notice.clone();
+            assert!(current.is_some());
+            m.ingest(scope(), Event::Failed(Failure::Offline));
+            m.ingest(scope(), Event::Auth(Auth::Authorized));
+            assert_eq!(m.notice, current);
+            assert!(m.error);
+        }
+    }
+
+    #[test]
+    fn background_auth_keeps_newer_notices_and_clears_a_dismissed_failure() {
+        use oblique_telegram::Failure;
+        for dismissed in [true, false] {
+            let mut m = setup();
+            m.ingest(scope(), Event::Auth(Auth::Offline));
+            m.ingest(
+                scope(),
+                Event::DialogsFailed {
+                    archived: false,
+                    error: Failure::Offline,
+                },
+            );
+            let latest = (!dismissed).then(|| crate::chats::forward::UNCERTAIN.to_owned());
+            m.notice.clone_from(&latest);
+            m.ingest(scope(), Event::Auth(Auth::Authorized));
+            assert_eq!(m.notice, latest);
+            assert_eq!(m.error, !dismissed);
+        }
+    }
+
     #[test]
     fn sync_warning_survives_other_notices_but_not_disconnection() {
         let mut m = setup();

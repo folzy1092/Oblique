@@ -9,6 +9,7 @@ mod auth;
 mod authors;
 mod calls;
 mod chats;
+pub mod contact_edit;
 pub mod contact_projection;
 mod contacts;
 pub mod dialog_mute;
@@ -26,6 +27,7 @@ pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
 mod peer_dialog;
+pub mod people_search;
 // The independently tested contract includes unsupported types and future
 // adapters; this first vertical deliberately admits only ordinary polls.
 #[allow(dead_code)]
@@ -226,6 +228,11 @@ pub enum Command {
     Contacts {
         request: u64,
     },
+    /// Find somebody by an exact public name, or add or remove one contact.
+    Person {
+        request: u64,
+        ask: people_search::Ask,
+    },
     /// Find one private chat which no loaded page contains.
     PeerDialog {
         request: u64,
@@ -391,6 +398,11 @@ pub enum Event {
     ContactsFailed {
         request: u64,
         error: Failure,
+    },
+    /// The only answer to this request about a person.
+    Person {
+        request: u64,
+        result: Result<people_search::Answer, Failure>,
     },
     /// One row outside the pages. It never moves their continuation points.
     PeerDialog {
@@ -571,6 +583,8 @@ pub enum Event {
         byline: Byline,
     },
     Aborted(i64),
+    /// An explicit mutation failed. Reconnecting does not retry the action.
+    ActionFailed(Failure),
     Failed(Failure),
 }
 
@@ -961,6 +975,7 @@ fn valid_text(text: &str) -> bool {
 #[derive(Clone, Copy)]
 pub enum FailureScope {
     General,
+    Action,
     Forward(u64),
     Shot(u64),
     Poll(u64),
@@ -969,6 +984,7 @@ pub enum FailureScope {
     Mute(u64, PeerId),
     Contacts(u64),
     PeerDialog(u64),
+    Person(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -980,6 +996,7 @@ impl FailureScope {
     pub fn failed(self, error: Failure) -> Event {
         match self {
             Self::General => Event::Failed(error),
+            Self::Action => Event::ActionFailed(error),
             Self::Forward(request) => Event::Forwarded {
                 request,
                 result: Err(error),
@@ -1017,6 +1034,10 @@ impl FailureScope {
             },
             Self::Contacts(request) => Event::ContactsFailed { request, error },
             Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
+            Self::Person(request) => Event::Person {
+                request,
+                result: Err(error),
+            },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
@@ -1040,6 +1061,12 @@ impl Command {
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
+            Self::Person { request, .. } => FailureScope::Person(request),
+            Self::Retry(_)
+            | Self::Abort(_)
+            | Self::Archive { .. }
+            | Self::PinDialog { .. }
+            | Self::DeleteForMe { .. } => FailureScope::Action,
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -1073,6 +1100,7 @@ impl Command {
             }
             Self::SubmitCode(code) => (1..=128).contains(&code.len()) && !code.trim().is_empty(),
             Self::PeerDialog { request, peer } => *request > 0 && peer.0 > 0,
+            Self::Person { request, ask } => *request > 0 && ask.valid(),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()

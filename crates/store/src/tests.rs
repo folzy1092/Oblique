@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     Record, Store, directory,
-    tests::{PASS, fixture},
+    tests::{PASS, fixture, spawn_fixture},
 };
 use std::{fs, path::Path};
 
@@ -32,7 +32,10 @@ fn crash_before_publication_is_cleaned_on_next_open() {
         unreachable!();
     }
 
-    let tmp = fixture();
+    // This parent is the only unit test that spawns a process. The child
+    // branch above uses its own process-local state and never reacquires this
+    // fence. Wait until all other unit fixtures have released their files.
+    let tmp = spawn_fixture();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -195,6 +198,29 @@ fn held_directory_must_still_be_private_before_publication_discard_and_recovery(
     assert!(!root.join(&name).exists() && !root.join(MARKER).exists());
     assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn duplicate_open_description_prevents_recovery_until_last_close() {
+    let tmp = fixture();
+    let root = tmp.path().join("new");
+    let (stage, marker) = pending(&root);
+    // A forked child would retain this same open file description until
+    // exec or exit. A duplicate lets us reproduce the contention safely
+    // and deterministically without introducing another subprocess race.
+    let inherited = marker.file.try_clone().unwrap();
+    drop((stage, marker));
+    let dir = directory(&root, false).unwrap();
+    assert_eq!(
+        recover_locked(&dir).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read(root.join(stage_name(TOKEN))).unwrap(), DATA);
+    assert!(root.join(MARKER).exists());
+    drop(inherited);
+    recover_locked(&dir).unwrap();
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }
 
 #[cfg(unix)]

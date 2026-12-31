@@ -2,7 +2,7 @@
 //! Bind the image to a single active chat and the exact loaded revisions.
 //! Copy requires a separate short-lived authorization and a fresh render.
 mod raster;
-use super::{active_window, forward, markers, may_copy, message_clock};
+use super::{active_window, markers, may_copy, message_clock};
 use crate::{
     message_shot as core,
     model::Model,
@@ -357,23 +357,11 @@ impl Shot {
 
 pub(crate) const NOT_COPIED: &str = "Изображение не скопировано.";
 
-/// Replace the notice, but keep the advice to check an unconfirmed forward.
-fn report(m: &mut Model, text: &str, error: bool) {
-    let warning = forward::UNCERTAIN;
-    let keep = m.notice.as_deref().is_some_and(|s| s.ends_with(warning));
-    m.error = error || keep;
-    m.notice = Some(if keep {
-        format!("{text} {warning}")
-    } else {
-        text.into()
-    });
-}
-
 /// The clipboard keeps its old content until a copy passes its own check. Say
 /// so if there will be no copy, or the user may paste something else.
 fn dropped(m: &mut Model, shot: Shot) {
     if let Stage::Checking { copy: true, .. } | Stage::Approved { copy: true } = shot.stage {
-        report(m, NOT_COPIED, true);
+        m.warn(NOT_COPIED);
     }
 }
 
@@ -407,7 +395,7 @@ pub(crate) fn checked(m: &mut Model, request: u64, result: Result<(), Failure>) 
     if result.is_err() || shot.started.elapsed() >= Duration::from_secs(15) {
         m.shot = None;
         let text = "Права или текст не удалось подтвердить. Снимок отменён.";
-        report(m, text, true);
+        m.warn(text);
     } else {
         shot.stage = Stage::Approved { copy };
     }
@@ -510,7 +498,7 @@ pub(super) fn show(
         let Ok(image) = shot.image(ctx, m, *prefs, look) else {
             let text =
                 "Не удалось отрисовать снимок. Проверьте длину текста и доступность символов.";
-            report(m, text, true);
+            m.warn(text);
             return save;
         };
         if !shot.current(m) || shot.started.elapsed() >= Duration::from_secs(15) {
@@ -520,12 +508,12 @@ pub(super) fn show(
         let limit = ctx.input(|i| i.max_texture_side);
         if image.resolution().iter().any(|side| *side > limit) {
             let text = "Снимок слишком большой для устройства. Выберите меньше текста.";
-            report(m, text, true);
+            m.warn(text);
             return save;
         }
         if copy {
             ctx.copy_image(image);
-            report(m, "Изображение скопировано.", false);
+            m.say("Изображение скопировано.");
             return save;
         }
         shot.stage =

@@ -120,12 +120,11 @@ impl Model {
                 requested = true;
             }
         }
-        let notice = if requested {
-            String::from("Часть обновлений пропущена. Загружаем историю заново.")
+        self.fail_notice(if requested {
+            "Часть обновлений пропущена. Загружаем историю заново."
         } else {
-            String::from("Часть обновлений пропущена. История обновится при открытии чата.")
-        };
-        self.fail_notice(notice);
+            "Часть обновлений пропущена. История обновится при открытии чата."
+        });
     }
 
     // A snapshot is not a new incoming message. Update the preview and the
