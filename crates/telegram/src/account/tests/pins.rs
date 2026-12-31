@@ -139,7 +139,7 @@ async fn pinned_failed_refresh_revokes_previous_ids_and_never_retries() {
         let mut script = read(&[9, 7]);
         script.extend([
             (USER, Ok(documents::full(false))),
-            (SEARCH, Err(RpcFailure::Other(failure.clone()))),
+            (SEARCH, Err(RpcFailure::Other(failure))),
         ]);
         let mut c = authorized_fixture(&a, scripted(script)).await;
         let lease = Arc::new(());

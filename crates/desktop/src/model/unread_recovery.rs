@@ -164,7 +164,7 @@ impl Model {
         let dialog = &self.dialogs[index];
         let through = dialog.read_inbox_max_id;
         let unread = dialog.unread as usize;
-        if t.refreshing_head || unread == 0 {
+        if t.refreshing_head || t.renewal.is_some() || unread == 0 {
             return;
         }
         let mut missing = unread - self.recent.known_count(peer, through, unread);
@@ -248,6 +248,8 @@ impl Model {
                     // delivery after eviction could reuse the same Inbox count.
                     if recovered {
                         self.recent.record((peer.0, id), Delivery::Incoming(top));
+                        // Only Telegram knows the number now.
+                        self.folders.order.outdated.insert(peer);
                     }
                     return;
                 }

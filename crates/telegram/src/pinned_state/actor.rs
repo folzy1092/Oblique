@@ -674,10 +674,10 @@ mod tests {
             Failure::Server,
             Failure::Offline,
         ] {
-            assert_eq!(read_error(CheckedReadError::Transport(e.clone())), e);
+            assert_eq!(read_error(CheckedReadError::Transport(e)), e);
         }
         for e in [Failure::Timeout, Failure::Slow, Failure::FloodWait(4)] {
-            assert_eq!(read_error(CheckedReadError::Transport(e.clone())), e);
+            assert_eq!(read_error(CheckedReadError::Transport(e)), e);
         }
         assert_eq!(
             read_error(CheckedReadError::Payload(Failure::Protocol)),

@@ -311,6 +311,23 @@ impl Notices {
         }
     }
 
+    /// The posts of this channel do not say any more who has written them. As
+    /// an edit, it corrects without calling again.
+    pub fn unsigned(&mut self, channel: PeerId, author: Option<&str>) {
+        let Some(entry) = self.chats.get_mut(&channel.0) else {
+            return;
+        };
+        for row in entry.rows.values_mut() {
+            if let Some(content) = &mut row.content
+                && content.author.is_some()
+                && content.author.as_deref() != author
+            {
+                content.author = author.map(str::to_owned);
+                entry.stale |= row.state == State::Shown;
+            }
+        }
+    }
+
     /// Without a chat the numbers belong to people and ordinary groups.
     pub fn deleted(&mut self, peer: Option<PeerId>, ids: &[MessageId]) {
         for (&chat, entry) in &mut self.chats {

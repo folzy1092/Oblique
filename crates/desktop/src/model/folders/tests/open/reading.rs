@@ -2,7 +2,7 @@
 //! Chats which are read by themselves: those with news which no page has
 //! brought, those which only Telegram can describe again, and closed ones.
 use super::*;
-use oblique_telegram::Message;
+use oblique_telegram::{Author, Brief, Byline, Message};
 use std::cell::Cell;
 
 const CHANNEL: PeerId = PeerId(-1_000_000_000_070);
@@ -257,6 +257,41 @@ fn a_message_which_the_answer_does_not_know_wins_unless_it_is_gone() {
             .or_else(|| asked_chats(&mut m, now + REVISIT * 2))
             .unzip();
         assert_eq!(peers, deleted.is_none().then(|| vec![peer]));
+    }
+}
+
+/// The channel stops to show who writes while the answer is on its way.
+#[test]
+fn a_message_which_waits_for_its_chat_loses_the_hidden_author() {
+    let named = |name: &str| Author {
+        name: name.into(),
+        color: 1,
+    };
+    for hidden in [false, true] {
+        let mut m = people(2);
+        all_chats(&mut m);
+        m.ingest(SCOPE, text(CHANNEL, 500, 950_000));
+        let (ticket, _) = asked_chats(&mut m, Instant::now()).unwrap();
+        let mut news = text(CHANNEL, 501, 950_001);
+        let Event::Message(post) = &mut news else {
+            panic!()
+        };
+        post.byline = Byline {
+            speaker: Some(named("Анна")),
+            author: Some(named("Анна")),
+            brief: Brief::Speaker(8),
+            ..Default::default()
+        };
+        m.ingest(SCOPE, news);
+        if hidden {
+            let news = vec![(CHANNEL, named("Канал"))];
+            m.ingest(SCOPE, Event::Unsigned(news));
+        }
+        let (row, facts) = told(CHANNEL, 500, 950_000, 1);
+        answer_chats(&mut m, ticket, Ok((vec![row], vec![facts])));
+        assert_eq!(state(&m, CHANNEL), (501, "сообщение 501", 2));
+        let who = m.dialog(CHANNEL).unwrap().head.who.name();
+        assert_eq!(who, (!hidden).then_some("Анна"));
     }
 }
 
@@ -852,6 +887,7 @@ fn the_timer_of_the_last_message_comes_with_the_answer() {
             expires: ends.then_some(END),
             people: false,
             counts: true,
+            outgoing: false,
             ..Default::default()
         };
         answer_chats(&mut m, ticket, Ok((vec![row.clone()], vec![facts])));

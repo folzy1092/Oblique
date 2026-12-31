@@ -35,6 +35,9 @@ impl Timeline {
     }
 
     fn trim_prefix(&mut self, unread_after: Option<MessageId>, reply: Option<MessageId>) {
+        if self.renewal.is_some() {
+            return;
+        }
         let mut count = self.rows.len().saturating_sub(KEEP_ROWS);
         if let Some((id, _)) = self.anchor {
             let index = self.rows.partition_point(|m| m.id.0 < id.0);

@@ -2,7 +2,7 @@
 //! Limits of single messages: the date on which a row has to be gone, stricter
 //! copies of a loaded row, and what counts as unread. MawGram 005e8da8,
 //! Data::Session::checkTTLs and History::inboxRead.
-use super::{Dialog, Event, Message, MessageId, Model, PeerId, Timeline};
+use super::{Dialog, Message, MessageId, Model, PeerId, Timeline};
 use oblique_telegram::{GroupInfo, Head};
 use std::time::{Duration, SystemTime};
 
@@ -157,10 +157,11 @@ impl Model {
     /// It does not tell: each client watches the timers by itself. Returns the
     /// wait for the next one.
     pub(crate) fn expire(&mut self) -> Option<Duration> {
-        // Until the server has named its time, this computer has to do. A wrong
-        // clock can hide a message until the history is read again.
+        // Until the server has named its time, this computer has to do, and it
+        // knows how long it has slept. A wrong clock can hide a message until
+        // the history is read again.
         let local = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let now = self.clock.now().or_else(|| local().ok())?;
+        let now = self.clock.after_sleep().or_else(|| local().ok())?;
         let date = i32::try_from(now.as_secs()).unwrap_or(i32::MAX);
         let due = |next: Option<i32>| next.is_some_and(|next| next <= date);
 
@@ -189,8 +190,8 @@ impl Model {
             self.stale_passes = 2;
         }
         for (peer, ids) in gone {
-            let peer = Some(peer);
-            self.ingest(self.scope, Event::Deleted { peer, ids });
+            // Not as an event: without a connection those are dropped.
+            self.remove_messages(Some(peer), ids);
         }
         let waiting = self.folders.plan.expire(date);
         let next = self.timelines.values().map(|t| t.next_expiry);

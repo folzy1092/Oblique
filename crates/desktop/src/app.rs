@@ -56,6 +56,15 @@ impl Page {
             _ => self,
         }
     }
+
+    /// The chats wait for the worker to repair the connection.
+    fn after_break(self) -> Self {
+        match self {
+            // These can do nothing without it.
+            Self::Contacts | Self::SignOut => Self::Chats,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,7 +341,7 @@ impl App {
         {
             return;
         }
-        let page = if self.model.auth == Auth::Authorized {
+        let page = if self.model.shows_chats() {
             Page::Chats
         } else if self.local.is_some() {
             Page::Login
@@ -520,11 +529,7 @@ impl App {
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
         if action.leaves() && !self.model.send_requested.is_empty() {
-            self.model.fail(if action == AfterSave::Import {
-                "Дождитесь подтверждения отправки и откройте перенос ещё раз."
-            } else {
-                "Дождитесь подтверждения отправки и выберите аккаунт ещё раз."
-            });
+            self.model.fail("Сначала дождитесь подтверждения отправки.");
             return;
         }
         // The answer would find neither its account nor its screen.
@@ -791,21 +796,38 @@ impl App {
         }
         ctx.request_repaint();
     }
-    /// Only visits of people on the screen may wake the window.
-    /// The photographs on the screen are loaded, and no others.
-    fn tell_drawn(&mut self, ctx: &egui::Context) {
-        let pictures = if self.unseen(ctx) {
+    /// What the worker may ask Telegram about because it is on the screen.
+    fn on_screen(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> ([Option<tg::PeerId>; 2], Vec<tg::WantedPicture>) {
+        let mut pictures = if self.unseen(ctx) {
             Vec::new()
         } else {
             self.model.loads.wanted(ctx)
         };
+        // Without a connection nothing, and the next one is asked anew.
+        if self.model.held.is_some() {
+            return Default::default();
+        }
+        // An old address of a file may be refused, so its message comes first.
+        // That of a face does not grow old.
+        let model = &self.model;
+        pictures.retain(|p| p.file.is_face() || model.confirmed(p.peer, p.message));
+        let told = |peer: &tg::PeerId| !model.untold.contains(peer);
+        (model.drawn.map(|peer| peer.filter(told)), pictures)
+    }
+    /// Only visits of people on the screen may wake the window.
+    /// The photographs on the screen are loaded, and no others.
+    fn tell_drawn(&mut self, ctx: &egui::Context) {
+        let (drawn, pictures) = self.on_screen(ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab && !pictures.is_empty() {
             self.model.stand_loads(&pictures);
             ctx.request_repaint();
         }
         if let Some(client) = &self.client {
-            client.show(self.model.scope, self.model.drawn);
+            client.show(self.model.scope, drawn);
             client.want(self.model.scope, pictures);
         }
     }
@@ -862,6 +884,22 @@ impl App {
         });
     }
     fn submit(&mut self, command: Command) {
+        // Every command of the chats comes through here. While they are only
+        // held on the screen none may wait anywhere for the next connection.
+        if self.model.held.is_some()
+            && !matches!(
+                command,
+                Command::Connect | Command::Disconnect | Command::CancelLogin
+            )
+        {
+            let refused = command.failure_scope().failed(tg::Failure::Offline);
+            self.desk.deliver(&mut self.model, refused);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.start.let_through += 1;
+        }
         #[cfg(feature = "lab")]
         if self.startup.lab {
             let scope = self.model.scope;
@@ -1343,13 +1381,53 @@ impl App {
         self.model.forget_facts();
         self.player = Default::default();
         self.login_form = Default::default();
-        self.entry.zeroize();
         forget_inputs(ctx);
-        let offline = tg::Event::Auth(Auth::Offline);
-        self.desk.deliver(&mut self.model, offline);
-        self.overview.refresh();
-        self.page = self.page.after_auth(Auth::Offline);
+        self.change_auth(ctx, Auth::Offline);
         self.desk.deliver(&mut self.model, tg::Event::Failed(error));
+    }
+
+    fn receive(&mut self, ctx: &egui::Context, event: tg::Event) {
+        let event = match event {
+            // Without chats there is nothing to keep.
+            tg::Event::Repairing if !self.model.shows_chats() => tg::Event::Auth(Auth::Offline),
+            event => event,
+        };
+        self.login_form.observe(&event);
+        match event {
+            tg::Event::Auth(auth) => self.change_auth(ctx, auth),
+            tg::Event::Repairing => self.keep_chats(),
+            event => self.desk.deliver(&mut self.model, event),
+        }
+    }
+
+    /// Whatever ends the chats goes through here, so that nothing of them
+    /// stays beside an empty page.
+    fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
+        if auth != Auth::Authorized {
+            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+            crate::chats::pinned_bar::close_all(&mut self.model);
+        }
+        // Refresh slot status without discarding a reorder in progress.
+        self.overview.refresh();
+        if self.model.shows_chats() && auth != Auth::Authorized {
+            self.player = Default::default();
+            forget_inputs(ctx);
+        }
+        self.entry.zeroize();
+        self.page = self.page.after_auth(auth);
+        self.desk.deliver(&mut self.model, tg::Event::Auth(auth));
+    }
+
+    /// The worker repairs the connection by itself. Whoever writes, reads or
+    /// listens to music goes on.
+    fn keep_chats(&mut self) {
+        let signing_out = self.desk.signs_out();
+        self.overview.refresh();
+        self.page = self.page.after_break();
+        self.desk.deliver(&mut self.model, tg::Event::Repairing);
+        if signing_out {
+            self.model.warn(start::NOT_SIGNED_OUT);
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1481,35 +1559,23 @@ impl App {
             if self.model.auth == Auth::Qr {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
-            for event_number in 0..64 {
-                let event = match client.poll_scoped(self.model.scope) {
-                    Ok(Some(e)) => e,
-                    Ok(None) => break,
-                    Err(e) => {
-                        self.worker_lost(ctx, e);
-                        break;
-                    }
-                };
-                self.diagnostics.received(event_number == 63);
-                self.login_form.observe(&event);
-                if let tg::Event::Auth(auth) = &event {
-                    if *auth != Auth::Authorized {
-                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
-                        crate::chats::pinned_bar::close_all(&mut self.model);
-                    }
-                    // Refresh slot status without discarding a reorder in progress.
-                    self.overview.refresh();
-                    if self.model.auth == Auth::Authorized && *auth != Auth::Authorized {
-                        self.player = Default::default();
-                        forget_inputs(ctx);
-                    }
-                    self.entry.zeroize();
-                    self.page = self.page.after_auth(*auth);
+        }
+        for event_number in 0..64 {
+            let Some(client) = &mut self.client else {
+                break;
+            };
+            let event = match client.poll_scoped(self.model.scope) {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(e) => {
+                    self.worker_lost(ctx, e);
+                    break;
                 }
-                self.desk.deliver(&mut self.model, event);
-                if event_number == 63 {
-                    ctx.request_repaint();
-                }
+            };
+            self.diagnostics.received(event_number == 63);
+            self.receive(ctx, event);
+            if event_number == 63 {
+                ctx.request_repaint();
             }
         }
         // Auth transitions can redirect to Login or Chats without going
@@ -1887,13 +1953,20 @@ impl App {
         if self.local.is_some() && p.action(ui, "Заблокировать", false).clicked() {
             self.lock(ui.ctx());
         }
-        if self.client.is_some() && self.model.auth == Auth::Authorized {
+        if self.client.is_some() && self.model.shows_chats() {
+            let held = self.model.held.is_some();
             if p.action(ui, "Отключиться от сети", false).clicked() {
-                crate::chats::removal::withdraw(&mut self.model);
-                self.start.hold();
-                self.submit(Command::Disconnect);
+                if held && self.job.is_none() {
+                    // The worker answers only between two attempts.
+                    self.stop_connection(ui.ctx());
+                } else {
+                    crate::chats::removal::withdraw(&mut self.model);
+                    self.start.hold();
+                    self.submit(Command::Disconnect);
+                }
                 self.back();
-            } else if p.action(ui, "Завершить этот сеанс…", false).clicked() {
+            } else if !held && p.action(ui, "Завершить этот сеанс…", false).clicked()
+            {
                 self.go(Page::SignOut);
             }
         }
@@ -2471,6 +2544,8 @@ impl eframe::App for App {
             self.tell_drawn(&ctx);
             return;
         }
+        // Not under an open photograph, so that the list behind it stays ready.
+        self.model.previews.begin();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
             self.tell_drawn(&ctx);
             // A panicking worker may not get to issue a repaint.
@@ -2613,6 +2688,7 @@ impl eframe::App for App {
         if self.page != Page::Chats {
             self.model.tell_invite();
         }
+        self.leave_wait_to_page();
         if let Some(notice) = self.model.notice.clone().or_else(|| {
             (self.save_error || self.read_error).then(|| "Хранилище недоступно.".to_owned())
         }) {
@@ -2670,7 +2746,13 @@ impl eframe::App for App {
                     }
                 });
         }
-        if self.page == Page::Chats && self.model.auth == Auth::Authorized {
+        let chats = self.page == Page::Chats && self.model.shows_chats();
+        if chats {
+            self.line_link();
+        } else {
+            self.model.line.begin_frame();
+        }
+        if chats {
             let action = chats::render(
                 ui,
                 &mut self.model,
@@ -2678,6 +2760,7 @@ impl eframe::App for App {
                 p,
                 &mut self.wallpaper,
             );
+            self.line_pressed(&ctx);
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
             crate::chats::links::show(&ctx, &mut self.model, p);
@@ -2691,6 +2774,10 @@ impl eframe::App for App {
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
+                // They are asked for, so without a connection the page is bare.
+                Some(chats::Route::Contacts) if self.model.held.is_some() => {
+                    self.model.not_yet(crate::model::held::Waits::Connection);
+                }
                 Some(chats::Route::Contacts) => self.go(Page::Contacts),
                 Some(chats::Route::Settings) => self.go(Page::Settings),
                 Some(chats::Route::Save) => self.dirty(&ctx),
@@ -2809,6 +2896,7 @@ mod tests {
     mod dialog_order;
     mod enter;
     mod expiry;
+    mod held;
     mod idle_lock;
     mod invite;
     mod login;

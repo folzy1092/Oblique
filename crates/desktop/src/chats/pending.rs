@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    model::{Model, short_line},
+    model::{Model, held::Waits, short_line},
     theme::Palette,
 };
 use eframe::egui::{Button, Frame, Label, Margin, Panel, RichText, ScrollArea, TextStyle, Ui};
@@ -17,6 +17,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     let count = items().count();
     let preparing = m.send_requested.get(&peer);
     let follows = m.sends_next(peer);
+    let waits = m.offline();
     if count == 0 && preparing.is_none() {
         return;
     }
@@ -122,13 +123,14 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 .selectable(false),
                             );
                             ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(!unavailable && can_retry, Button::new("Повторить").small())
-                                    .clicked()
-                                {
+                                let retry = Button::new("Повторить").small();
+                                let ready = waits.is_none() && !unavailable && can_retry;
+                                let retry = ui.add_enabled(ready, retry);
+                                if Waits::over(waits, retry).clicked() {
                                     command = Some(Command::Retry(item.id));
                                 }
-                                if ui.small_button("Отменить повтор")
+                                let abort = Button::new("Отменить повтор").small();
+                                if Waits::over(waits, ui.add_enabled(waits.is_none(), abort))
                                     .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.")
                                     .clicked() {
                                     command = Some(Command::Abort(item.id));

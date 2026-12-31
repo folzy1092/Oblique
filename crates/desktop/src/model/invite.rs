@@ -24,10 +24,10 @@ pub(super) const ADDED: &str = "Все выбранные люди добавл�
 pub(super) const UNREAD: &str =
     "Добавление людей в группу закончено. Результат ждёт на странице чатов.";
 
-/// Another account cannot be opened before these are settled.
-const WAIT: &str =
-    "Добавление людей в группу остановлено. Дождитесь ответа Telegram и выберите аккаунт ещё раз.";
-const READ: &str = "Сначала посмотрите на странице чатов, кого Telegram не добавил в группу. Потом выберите аккаунт ещё раз.";
+/// Said to whoever wants another account or the import before these are
+/// settled.
+const WAIT: &str = "Добавление людей в группу остановлено. Сначала дождитесь ответа Telegram.";
+const READ: &str = "Сначала посмотрите на странице чатов, кого Telegram не добавил в группу.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
@@ -536,7 +536,7 @@ impl Model {
 
     /// Another page is open. Its line leads to the names, once.
     pub fn tell_invite(&mut self) {
-        if self.auth != Auth::Authorized || self.invite.step != Step::Closed {
+        if !self.shows_chats() || self.invite.step != Step::Closed {
             return;
         }
         let mut news = false;
@@ -561,7 +561,7 @@ impl Model {
     /// Why the account cannot be changed yet. The answer to the last request
     /// comes within the time limit of the worker.
     pub fn invite_unsettled(&self) -> Option<&'static str> {
-        if self.auth != Auth::Authorized {
+        if !self.shows_chats() {
             None
         } else if self.invite.running.is_some() {
             Some(WAIT)

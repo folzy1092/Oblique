@@ -817,6 +817,25 @@ mod tests {
         );
     }
 
+    /// The worker forgets a running search, and the chats stay on the screen.
+    #[test]
+    fn a_break_closes_the_search_and_none_begins_until_the_return() {
+        let mut model = model();
+        let v = view(&model);
+        assert!(model.global_search.open(v, true));
+        model.global_search.query_mut().push_str("needle");
+        for demand in model.global_search.start(v, true) {
+            dispatch(&mut model, Streamer::default(), demand);
+        }
+        let Some(Command::StartGlobalSearch { ref ticket, .. }) = model.commands.pop() else {
+            panic!("no worker command")
+        };
+        model.hold();
+        assert!(!model.global_search.is_open() && !model.dialogs.is_empty());
+        assert_eq!(ticket.strong_count(), 0);
+        assert!(!allowed(&model, Streamer::default()));
+    }
+
     #[test]
     fn raw_focus_loss_is_sticky_and_query_cannot_undo_after_reopen() {
         let model = model();

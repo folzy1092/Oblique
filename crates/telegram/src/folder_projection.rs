@@ -536,6 +536,17 @@ impl FolderBook {
         }
     }
 
+    /// The answer of a lost connection never comes, but the folders stay on
+    /// the screen until the next one.
+    pub fn interrupt(&mut self, scope: Scope) {
+        if self.active == Some(scope) {
+            self.pending = None;
+            if self.status == LoadStatus::Loading {
+                self.status = LoadStatus::Idle;
+            }
+        }
+    }
+
     /// The open folder. None for the ordinary list.
     fn folder(&self, scope: Scope) -> Option<&Folder> {
         let id = self.selected(scope)?;

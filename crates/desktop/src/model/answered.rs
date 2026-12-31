@@ -2,10 +2,10 @@
 //! Answered messages which are not in the loaded history. The headers of their
 //! answers show one line of each. They live in the timeline, so they go with it
 //! after a gap, a lock, a sign-out or a change of the account.
-use super::{Auth, Command, Message, MessageId, Model, PeerId, Timeline, content};
-use oblique_telegram::{ANSWERED, Answered, Failure};
+use super::{Command, Message, MessageId, Model, PeerId, Timeline, content};
+use oblique_telegram::{ANSWERED, Answered, Author, Failure};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -20,6 +20,9 @@ pub(super) struct Answers {
     known: HashMap<MessageId, Result<Answered, Gone>>,
     /// The oldest first.
     order: VecDeque<MessageId>,
+    /// From before a break. Their words stay on the screen until this
+    /// connection has told them again.
+    stale: HashSet<MessageId>,
     request: Option<u64>,
     /// After a failure.
     later: Option<Instant>,
@@ -44,12 +47,28 @@ pub(crate) enum Gone {
 }
 
 impl Answers {
+    /// No answer comes any more, and what is known can have changed meanwhile.
+    pub(super) fn interrupt(&mut self) {
+        self.request = None;
+        self.later = None;
+        self.failures = 0;
+        let deleted = Err(Gone::Removed);
+        let open = self.known.iter().filter(|(_, known)| **known != deleted);
+        self.stale = open.map(|(id, _)| *id).collect();
+    }
+
+    /// Nobody has to ask for it.
+    fn settled(&self, id: MessageId) -> bool {
+        self.known.contains_key(&id) && !self.stale.contains(&id)
+    }
+
     fn put(&mut self, id: MessageId, answered: Result<Answered, Gone>) {
         // A deleted number never comes back. The answer to an older question can
         // still describe the message, or say only that it is missing.
         if let Some(Err(Gone::Removed)) = self.known.get(&id) {
             return;
         }
+        self.stale.remove(&id);
         if self.known.insert(id, answered).is_some() {
             return;
         }
@@ -58,6 +77,7 @@ impl Answers {
             && let Some(oldest) = self.order.pop_front()
         {
             self.known.remove(&oldest);
+            self.stale.remove(&oldest);
         }
     }
 
@@ -85,6 +105,14 @@ impl Timeline {
         }
     }
 
+    /// The same, but only as this connection has told it.
+    pub(super) fn told_original(&self, id: MessageId) -> Original {
+        if self.has(id) && !self.confirmed(id) || self.answers.stale.contains(&id) {
+            return Original::Unknown;
+        }
+        self.original(id)
+    }
+
     /// Somebody has deleted it, whatever an older answer still says.
     pub(super) fn removed(&self, id: MessageId) -> bool {
         matches!(self.answers.known.get(&id), Some(Err(Gone::Removed)))
@@ -100,6 +128,15 @@ impl Timeline {
     pub(super) fn renew_answered(&mut self, row: &Message) {
         if self.answers.known.contains_key(&row.id) {
             self.note_answered(row.id, Ok(row.answered()));
+        }
+    }
+
+    /// The posts of this channel do not say any more who has written them.
+    pub(super) fn hide_answered(&mut self, channel: &Author) {
+        for answered in self.answers.known.values_mut().flatten() {
+            if answered.author.is_some() {
+                answered.author = Some(channel.clone());
+            }
         }
     }
 
@@ -127,15 +164,16 @@ impl Model {
         peer: PeerId,
         ids: impl Iterator<Item = MessageId>,
     ) -> Option<Duration> {
-        if self.auth != Auth::Authorized || self.group_unavailable(peer) {
+        if self.waits(peer).is_some() || self.group_unavailable(peer) {
             return None;
         }
         let t = self.timelines.get_mut(&peer)?;
         if t.answers.request.is_some() {
             return None;
         }
-        let known = |id: &MessageId| t.has(*id) || t.answers.known.contains_key(id);
-        let mut ids: Vec<_> = ids.filter(|id| !known(id)).collect();
+        let mut ids: Vec<_> = ids
+            .filter(|id| !t.has(*id) && !t.answers.settled(*id))
+            .collect();
         ids.sort_unstable_by_key(|id| id.0);
         ids.dedup();
         ids.truncate(ANSWERED);
@@ -153,6 +191,14 @@ impl Model {
         t.answers.request = Some(request);
         self.commands.push(Command::Answered { request, peer, ids });
         None
+    }
+
+    /// The panel with an answered message of this chat has closed.
+    pub(super) fn say_gone(&mut self, peer: PeerId) {
+        // A warning is more important.
+        if self.is_open(peer) && !(self.error && self.notice.is_some()) {
+            self.say(GONE);
+        }
     }
 
     /// A failure stays quiet: the headers go on waiting, and nobody has asked
@@ -174,8 +220,13 @@ impl Model {
             Ok(found) => {
                 t.answers.later = None;
                 t.answers.failures = 0;
+                let mut closed = false;
                 for (id, answered) in found.into_iter().take(ANSWERED) {
+                    closed |= answered.is_none() && t.remove_matches(|hit| hit.id == id);
                     t.note_answered(id, answered.ok_or(Gone::Missing));
+                }
+                if closed {
+                    self.say_gone(peer);
                 }
             }
             Err(error) => {

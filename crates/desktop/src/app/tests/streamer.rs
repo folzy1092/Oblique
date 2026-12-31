@@ -9,6 +9,8 @@ fn the_contact_page_hides_names_and_letters() {
     lab.ctx.enable_accesskit();
     lab.app.model.notice = None;
     lab.app.go(Page::Contacts);
+    // The letter stands there only without a photograph.
+    lab.app.model.faces.clear();
     let default = u32::from(Streamer::default());
     // The mode alone covers the chat list, "everywhere" this page as well.
     for (bits, hidden) in [(0, false), (1, false), (1 | 1 << 2, true)] {

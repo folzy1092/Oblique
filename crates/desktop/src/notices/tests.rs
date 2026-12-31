@@ -307,6 +307,34 @@ fn an_edit_corrects_without_calling_again() {
 }
 
 #[test]
+fn the_author_of_a_post_goes_from_what_waits_and_from_what_is_shown() {
+    let signed = |peer, id| Arrival {
+        content: Content {
+            author: Some("Анна".into()),
+            ..say("Новость")
+        },
+        ..message(peer, id, "")
+    };
+    let mut s = Stand::new();
+    s.bring(signed(CHANNEL, 1));
+    s.notices.unsigned(CHANNEL, Some("Канал"));
+    let acts = s.ripe();
+    assert_eq!(told(&acts[0]).1, "Канал: Новость");
+    s.bring(signed(CHANNEL, 2));
+    let acts = s.ripe();
+    assert_eq!(told(&acts[0]).1, "Анна: Новость");
+    s.notices.unsigned(CHANNEL, Some("Канал"));
+    let acts = s.after(QUIET);
+    assert_eq!(acts.len(), 1);
+    let (_, text, _, popup, sound) = told(&acts[0]);
+    assert_eq!((text, popup, sound), ("Канал: Новость", false, false));
+    // Once is enough, and nobody else loses anything.
+    s.notices.unsigned(CHANNEL, Some("Канал"));
+    s.notices.unsigned(BORIS, None);
+    assert_eq!(s.after(QUIET), []);
+}
+
+#[test]
 fn an_unknown_mute_setting_waits_until_it_is_known() {
     let mut s = Stand::new();
     for peer in [ANNA, BORIS] {

@@ -9,7 +9,11 @@ fn an_idle_window_wakes_up_for_the_date_of_a_deleted_message() {
     let mut lab = Lab::new(crate::lab_dir(&temp).unwrap().join("order"), true);
     let idle = |lab: &mut Lab| {
         let mut delay = Duration::ZERO;
-        for _ in 0..20 {
+        // A photograph which has just been decoded wakes the window up as well.
+        for frame in 0..200 {
+            if frame >= 20 && delay > Duration::ZERO {
+                break;
+            }
             let out = lab.draw(vec![]);
             delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         }

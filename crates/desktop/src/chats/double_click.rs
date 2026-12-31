@@ -47,7 +47,10 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
     let Some(row) = m.timelines.get(&peer).and_then(|t| t.rows.get(index)) else {
         return;
     };
+    // While chats are held a reply can be chosen. It is checked before sending.
+    let known = m.held.is_some() || m.confirmed(peer, row.id);
     if row.peer != peer
+        || !known
         || row.id.0 <= 0
         || !row.text_kind.ordinary()
         || row.document.is_some()
@@ -83,6 +86,13 @@ pub(super) fn handle(m: &mut Model, peer: PeerId, index: usize, response: &Respo
             && click.revision == revision(&click.hasher)
     }) {
         return;
+    }
+    let waits = match action {
+        DoubleClick::Edit | DoubleClick::Forward => m.waits_for(peer, row.id),
+        _ => None,
+    };
+    if let Some(waits) = waits {
+        return m.not_yet(waits);
     }
     match action {
         DoubleClick::Reply if m.drafts_ready => {

@@ -36,7 +36,8 @@ pub(crate) fn current_key(
         Pane::Primary => model.primary,
         Pane::Secondary => model.secondary,
     }?;
-    if !model.pin_peer_supported(peer)
+    if model.waits(peer).is_some()
+        || !model.pin_peer_supported(peer)
         || model.group_unavailable(peer)
         || model.removing(peer)
         || model.closed_sharing.contains(&peer)
@@ -116,7 +117,8 @@ fn preview(model: &Model, streamer: Streamer, key: Key, message: MessageId) -> O
         .binary_search_by_key(&message.0, |row| row.id.0)
         .ok()?;
     let row = timeline.rows.get(index)?;
-    if row.peer != key.peer
+    if model.waits_for(key.peer, message).is_some()
+        || row.peer != key.peer
         || row.id != message
         || row.extra.protected
         || row.extra.expires.is_some()
@@ -898,6 +900,106 @@ mod tests {
                 .all(|label| !label.contains("synthetic pinned preview") && label != "Перейти")
         );
     }
+    #[test]
+    fn repaired_chat_does_not_expose_unconfirmed_loaded_pin_text_or_navigation() {
+        let mut m = model();
+        let peer = PeerId(1);
+        let streamer = Streamer::default();
+        m.drawn = [Some(peer), None];
+        m.offline_fixture = false;
+        let mut row = m.timelines[&peer].rows.back().unwrap().clone();
+        let id = row.id;
+        let stale_text = "synthetic stale pin text";
+        m.timelines
+            .get_mut(&peer)
+            .unwrap()
+            .rows
+            .back_mut()
+            .unwrap()
+            .text = stale_text.into();
+        let dialog = m.dialog(peer).unwrap().clone();
+        m.ingest(m.scope, oblique_telegram::Event::Repairing);
+        m.ingest(m.scope, oblique_telegram::Event::Auth(Auth::Authorized));
+        assert!(m.waits(peer).is_some());
+        assert!(current_key(&m, streamer, Pane::Primary, true).is_none());
+        m.ingest(
+            m.scope,
+            oblique_telegram::Event::Dialogs {
+                archived: false,
+                dialogs: vec![dialog],
+                more: false,
+            },
+        );
+        assert!(m.waits(peer).is_none());
+        assert!(m.waits_for(peer, id).is_some());
+        let key = current_key(&m, streamer, Pane::Primary, true).unwrap();
+        let demands = m.pinned_bars.auto_open(key, true);
+        let [Demand::Read { request, .. }] = demands.as_slice() else {
+            panic!("expected a fresh read");
+        };
+        let request = *request;
+        m.ingest(
+            m.scope,
+            oblique_telegram::Event::Pins {
+                scope: key.scope,
+                pane: 0,
+                request,
+                peer,
+                ids: Some(vec![id]),
+                rows: vec![oblique_telegram::PinPreview {
+                    id,
+                    text: "fresh sanitized pin".into(),
+                }],
+                complete: true,
+                needs_refresh: false,
+                deferred: false,
+            },
+        );
+        assert!(m.pinned_bars.preview(key, id).is_some());
+        assert!(admitted_preview(&m, &m.pinned_bars, streamer, key, id).is_none());
+        assert!(!can_navigate(&m, streamer, key, id, true));
+        let mut bars = std::mem::take(&mut m.pinned_bars);
+        let (_, labels) = draw(
+            &egui::Context::default(),
+            &m,
+            Theme::default().palette(false),
+            &mut bars,
+        );
+        assert!(
+            labels
+                .iter()
+                .all(|label| !label.contains(stale_text) && label != "Перейти")
+        );
+        m.pinned_bars = bars;
+        let request = m
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                Command::History {
+                    peer: p, request, ..
+                } if *p == peer => Some(*request),
+                _ => None,
+            })
+            .expect("renewal history request");
+        row.text = "renewed pin text".into();
+        m.ingest(
+            m.scope,
+            oblique_telegram::Event::History {
+                peer,
+                request,
+                head: None,
+                next: None,
+                messages: vec![row],
+            },
+        );
+        assert!(m.waits_for(peer, id).is_none());
+        assert_eq!(
+            admitted_preview(&m, &m.pinned_bars, streamer, key, id).as_deref(),
+            Some("renewed pin text")
+        );
+        assert!(can_navigate(&m, streamer, key, id, true));
+    }
+
     #[test]
     fn unloaded_pin_uses_exact_admitted_read_neutral_context_and_loaded_denial_wins() {
         let mut m = model();

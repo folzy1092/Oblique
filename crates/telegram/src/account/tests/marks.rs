@@ -198,7 +198,7 @@ async fn a_forward_carries_only_the_look_that_was_shown() {
         let ticket = Arc::new(());
         let command = Command::Forward {
             request: 91,
-            source: row(seen.clone()),
+            source: Box::new(row(seen.clone())),
             destination: PeerId(7),
             silent: false,
             ticket: Arc::downgrade(&ticket),

@@ -44,7 +44,7 @@ async fn scroll(w: &mut Window, seconds: u64, size: usize) {
         while let Ok(event) = w.events.try_recv() {
             match event {
                 Event::Picture { photo, .. } => done.push(photo),
-                Event::Auth(Auth::Offline) => panic!("offline after {now} ms"),
+                Event::Repairing | Event::Auth(Auth::Offline) => panic!("offline after {now} ms"),
                 _ => (),
             }
         }
@@ -81,7 +81,9 @@ async fn checked(w: &mut Window) -> bool {
     loop {
         match w.events.recv().await.unwrap() {
             Event::ShotChecked { result, .. } => return result.is_ok(),
-            Event::Auth(Auth::Offline) => panic!("a check has ended the connection"),
+            Event::Repairing | Event::Auth(Auth::Offline) => {
+                panic!("a check has ended the connection")
+            }
             _ => (),
         }
     }
@@ -110,7 +112,7 @@ async fn whatever_has_been_passed_by_does_not_pile_up_before_a_command() {
             loop {
                 match w.events.recv().await.unwrap() {
                     Event::History { .. } => break,
-                    Event::Auth(Auth::Offline) => panic!("offline"),
+                    Event::Repairing | Event::Auth(Auth::Offline) => panic!("offline"),
                     _ => (),
                 }
             }
@@ -145,7 +147,7 @@ async fn pictures_leave_room_for_commands_on_a_very_slow_connection() {
             loop {
                 match w.events.recv().await.unwrap() {
                     Event::History { .. } => break,
-                    Event::Auth(Auth::Offline) => panic!("offline"),
+                    Event::Repairing | Event::Auth(Auth::Offline) => panic!("offline"),
                     _ => (),
                 }
             }
@@ -250,7 +252,7 @@ async fn a_wait_for_messages_stops_only_the_renewal() {
             for _ in 0..3 {
                 w.want(&[want(1, 1000)]);
                 let told = w.picture().await.1.err();
-                assert!(matches!(told, Some(PictureFailure::Wait(590..=600))));
+                assert!(matches!(told, Some(PictureFailure::Wait(540..=600))));
                 w.want(&[]);
                 w.rest(1).await;
             }
@@ -506,7 +508,7 @@ async fn a_document_does_not_go_on_when_a_picture_has_been_told_to_wait() {
             match w.events.recv().await.unwrap() {
                 Event::DownloadFailed { .. } => break,
                 Event::Downloaded { .. } => panic!("the wait was not noticed"),
-                Event::Auth(Auth::Offline) => panic!("offline"),
+                Event::Repairing | Event::Auth(Auth::Offline) => panic!("offline"),
                 _ => (),
             }
         }

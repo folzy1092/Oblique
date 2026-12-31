@@ -242,6 +242,8 @@ pub(crate) async fn cache(
     chats: &[e::Chat],
 ) -> Result<(), Failure> {
     wire.session.cache_peers(peer_infos(users, chats)?).await?;
+    wire.faces.learn(users, chats);
+    wire.signed.learn(chats);
     Ok(())
 }
 
@@ -249,6 +251,8 @@ struct Identity {
     title: String,
     group: Option<Arc<GroupInfo>>,
     kind: Kind,
+    /// Own messages need nobody who reads them.
+    seen: bool,
 }
 
 fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
@@ -285,6 +289,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
                     title: label,
                     group: None,
                     kind,
+                    seen: user.is_self || user.bot && !user.support,
                 },
             );
         }
@@ -326,6 +331,7 @@ fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> 
                 title: label,
                 group,
                 kind,
+                seen: false,
             },
         );
     }
@@ -498,6 +504,8 @@ pub(crate) fn project_dialogs(
     }
     let peers = peer_infos(&users, &chats)?;
     wire.session.validate_peers(&peers)?;
+    wire.faces.learn(&users, &chats);
+    wire.signed.learn(&chats);
     wire.keep_statuses(&users);
     let owner = wire.session.owner()?.unwrap_or_default();
     let mut people = Names::default();
@@ -551,7 +559,14 @@ pub(crate) fn project_dialogs(
         wire.sounds.learn(whose, &dialog.notify_settings);
         let mention =
             (dialog.unread_mentions_count >= 0).then_some(dialog.unread_mentions_count > 0);
-        let Some(Identity { title, group, kind }) = titles.remove(&peer) else {
+        wire.seen.learn(peer, dialog.read_outbox_max_id)?;
+        let Some(Identity {
+            title,
+            group,
+            kind,
+            seen,
+        }) = titles.remove(&peer)
+        else {
             // Keep the first row and pagination anchors. Conflicting copies
             // invalidate only the corresponding hint in this folder's page.
             if let Some(row) = result.iter_mut().find(|row| row.peer == peer) {
@@ -579,6 +594,9 @@ pub(crate) fn project_dialogs(
             && pts > 0
         {
             boxes.try_set_channel_state(c.channel_id, pts);
+        }
+        if seen {
+            wire.seen.always(peer);
         }
         folder_metadata.push(DialogMetadata {
             peer,
@@ -957,6 +975,11 @@ pub(crate) async fn send(
     let id = acknowledgement(&response, item.random_id)?;
     // The server has accepted the message. Nothing below may turn that into
     // a failure, which would leave the intent waiting for another attempt.
+    if let e::Updates::Updates(t::Updates { chats, .. })
+    | e::Updates::Combined(t::UpdatesCombined { chats, .. }) = &response
+    {
+        wire.signed.learn(chats);
+    }
     let owner = wire.session.owner().ok().flatten();
     let sent = owner.and_then(|owner| names.sent(&response, item.peer, id, owner));
     let sent = sent.map(|(date, byline)| Sent {

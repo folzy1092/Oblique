@@ -264,7 +264,7 @@ pub(crate) fn row(
                 peer: message.peer_id.clone(),
                 top_message: message.id,
                 read_inbox_max_id: message.id,
-                read_outbox_max_id: message.id,
+                read_outbox_max_id: 0,
                 unread_count: 0,
                 unread_mentions_count: 0,
                 unread_reactions_count: 0,

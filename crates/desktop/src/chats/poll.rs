@@ -15,6 +15,8 @@ pub(crate) struct Panel {
     id: MessageId,
     ticket: Arc<()>,
     pending: Option<u64>,
+    /// The last request was a vote.
+    voting: bool,
     view: Option<PollView>,
     selection: Vec<usize>,
     stale: bool,
@@ -70,7 +72,7 @@ impl Panel {
                 ticket,
             }
         };
-        self.pending = Some(request);
+        (self.pending, self.voting) = (Some(request), vote);
         self.error = None;
         commands.push(command);
     }
@@ -80,12 +82,16 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
     if m.poll.is_some() || m.forward.is_some() || m.shot.is_some() {
         return;
     }
+    if let Some(waits) = m.waits_for(peer, id) {
+        return m.not_yet(waits);
+    }
     let mut panel = Panel {
         scope: m.scope,
         peer,
         id,
         ticket: Arc::new(()),
         pending: None,
+        voting: false,
         view: None,
         selection: vec![],
         stale: false,
@@ -105,6 +111,22 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
 pub(crate) fn cancel(m: &mut Model) {
     m.poll = None;
 }
+
+pub(crate) const VOTE_UNKNOWN: &str =
+    "Голос в опросе не подтверждён. Откройте опрос ещё раз и проверьте его.";
+const CLOSED: &str = "Опрос закрыт: нет соединения. Откройте его ещё раз.";
+
+/// The connection is being repaired, and a vote on its way has no answer.
+/// Returns what the person has to know about it.
+pub(crate) fn interrupt(m: &mut Model) -> Option<&'static str> {
+    let poll = m.poll.take()?;
+    Some(if poll.voting && poll.pending.is_some() {
+        VOTE_UNKNOWN
+    } else {
+        CLOSED
+    })
+}
+
 pub(crate) fn revoke(m: &mut Model) {
     if m.poll.as_ref().is_some_and(|p| !p.current(m)) {
         cancel(m);
@@ -355,6 +377,19 @@ mod tests {
         revoke(&mut m);
         assert!(m.poll.is_none());
         assert_eq!(ticket.strong_count(), 0);
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn a_break_closes_the_poll_and_says_whether_a_vote_is_in_doubt() {
+        for voting in [false, true] {
+            let mut m = model();
+            begin(&mut m, PeerId(1), MessageId(6));
+            m.poll.as_mut().unwrap().voting = voting;
+            m.hold();
+            let told = if voting { VOTE_UNKNOWN } else { CLOSED };
+            assert!(m.poll.is_none() && m.notice.as_deref() == Some(told));
+        }
     }
 
     #[test]

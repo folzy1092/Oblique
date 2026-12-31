@@ -207,3 +207,58 @@ fn pinned_header_preserves_the_visible_scrolled_history_row() {
         after.y - before.y
     );
 }
+
+#[test]
+fn connection_repair_revokes_pending_pin_without_discarding_the_chat() {
+    use crate::chats::pinned_bar::{self, Demand, Pane};
+    let (_dir, mut lab) = fixture();
+    lab.draw(vec![]);
+    let streamer = lab.app.settings.theme.streamer;
+    let key = pinned_bar::current_key(&lab.app.model, streamer, Pane::Primary, true)
+        .expect("the actual current pane");
+    pinned_bar::close_all(&mut lab.app.model);
+    lab.app.model.commands.clear();
+    let demands = lab.app.model.pinned_bars.auto_open(key, true);
+    let [
+        Demand::Read {
+            request, ticket, ..
+        },
+    ] = demands.as_slice()
+    else {
+        panic!("expected a fresh read");
+    };
+    let (request, ticket) = (*request, ticket.clone());
+    for demand in demands {
+        pinned_bar::dispatch(&lab.ctx, &mut lab.app.model, streamer, demand, true);
+    }
+    assert_eq!(ticket.strong_count(), 1);
+    let before = lab.app.model.timelines[&key.peer].rows.len();
+    lab.app.receive(&lab.ctx, tg::Event::Repairing);
+    assert_eq!(ticket.strong_count(), 0);
+    assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
+    assert!(lab.app.model.shows_chats() && !lab.app.model.online());
+    assert_eq!(lab.app.model.primary, Some(key.peer));
+    assert_eq!(lab.app.model.timelines[&key.peer].rows.len(), before);
+    assert!(
+        !lab.app
+            .model
+            .commands
+            .iter()
+            .any(|c| matches!(c, tg::Command::ReadPins { .. }))
+    );
+    lab.app.receive(
+        &lab.ctx,
+        tg::Event::Pins {
+            scope: key.scope,
+            pane: key.pane.wire(),
+            request,
+            peer: key.peer,
+            ids: Some(vec![tg::MessageId(1)]),
+            rows: vec![],
+            complete: true,
+            needs_refresh: false,
+            deferred: false,
+        },
+    );
+    assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
+}

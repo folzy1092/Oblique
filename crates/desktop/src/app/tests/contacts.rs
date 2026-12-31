@@ -401,3 +401,69 @@ fn a_confirmed_change_is_void_after_a_lock_a_switch_or_another_account() {
         lab.app.pending = None;
     }
 }
+
+/// Those of the page, and the blurred previews in the memory. The sharp ones have
+/// a limit of their own.
+fn photographs(lab: &Lab, out: &egui::FullOutput) -> (usize, usize) {
+    let textures = lab.ctx.tex_manager();
+    let textures = textures.read();
+    let photo = |name: &str| name.starts_with("photo");
+    let drawn = out.shapes.iter().filter(|s| match &s.shape {
+        Shape::Mesh(mesh) => textures
+            .meta(mesh.texture_id)
+            .is_some_and(|meta| photo(&meta.name)),
+        _ => false,
+    });
+    let kept = textures
+        .allocated()
+        .filter(|(_, meta)| meta.name == "photo-preview");
+    (drawn.count(), kept.count())
+}
+
+#[test]
+fn photographs_of_contacts_stay_only_while_they_are_seen() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = lab(&temp, vec2(900., 700.));
+    fill_from(&mut lab, 100_000, 300);
+    lab.app.model.faces.clear();
+    let face = |n: i64| {
+        let peer = PeerId(100_000 + n);
+        (peer, crate::model::fixture::face(peer))
+    };
+    let scope = lab.app.model.scope;
+    let news = Telegram::Faces((0..300).map(face).collect());
+    lab.app.model.ingest(scope, news);
+    lab.draw(vec![]);
+    let out = lab.draw(vec![]);
+    let (drawn, kept) = photographs(&lab, &out);
+    // The page lays out a few rows beyond its edges. All 300 would be 225.
+    assert!(drawn > 4 && kept <= 3 * drawn, "{drawn} {kept}");
+    lab.draw(vec![Event::PointerMoved(Pos2::new(450., 400.))]);
+    for _ in 0..60 {
+        lab.draw(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -300.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: Default::default(),
+        }]);
+    }
+    for _ in 0..30 {
+        lab.draw(vec![]);
+    }
+    let out = lab.draw(vec![]);
+    let (drawn, kept) = photographs(&lab, &out);
+    assert!(drawn > 4 && kept <= 3 * drawn, "{drawn} {kept}");
+
+    // The mode for streamers covers them here as well.
+    let everywhere = u32::from(crate::streamer::Streamer::default()) | 1 | 1 << 2;
+    lab.app.settings.theme.streamer = everywhere.into();
+    for _ in 0..3 {
+        lab.draw(vec![]);
+        lab.app.model.loads.ahead += Duration::from_secs(1);
+    }
+    let out = lab.draw(vec![]);
+    assert_eq!(photographs(&lab, &out), (0, 0));
+    let ctx = lab.ctx.clone();
+    assert!(lab.app.model.loads.wanted(&ctx).is_empty());
+}
