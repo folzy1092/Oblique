@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What ends at the break, and what stays as the person has left it.
-use super::super::{CUT_OFF, NOT_YET};
+use super::super::CUT_OFF;
 use super::*;
 use crate::model::chat_menu::MARK_UNKNOWN;
 use oblique_telegram::profile::Presence;
@@ -332,24 +332,14 @@ fn a_link_which_was_asked_for_ends_with_a_word() {
 }
 
 #[test]
-fn nothing_is_sent_to_a_chat_before_it_is_described_again() {
+fn a_chat_takes_a_text_before_it_is_described_again() {
     let mut m = setup();
-    let dialogs = vec![m.dialog(A).unwrap().clone()];
     m.hold();
     tell(&mut m, Event::Auth(Auth::Authorized));
     m.commands.clear();
+    // Telegram may refuse to describe it for a long time.
+    assert!(m.untold.contains(&A));
     text(&mut m, A, "Привет");
-    m.request_send(A);
-    assert!(m.send_requested.is_empty() && m.commands.is_empty());
-    assert_eq!(m.composer(A), "Привет");
-    assert_eq!(m.notice.as_deref(), Some(NOT_YET));
-    let page = Event::Dialogs {
-        archived: false,
-        dialogs,
-        more: true,
-    };
-    tell(&mut m, page);
-    m.commands.clear();
     send(&mut m, A);
 }
 

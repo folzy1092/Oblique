@@ -2269,10 +2269,7 @@ fn pane(
                                     .map(|range| range.primary.index.0);
                                 m.draft_changed |= m.resume.view.set_cursor(peer, index);
                             }
-                            if response.changed()
-                                && m.waits(peer).is_none()
-                                && ui.input(active_window)
-                            {
+                            if response.changed() && m.online() && ui.input(active_window) {
                                 let id = ui.scope_id().with(("typing", m.scope, peer));
                                 let now = ui.input(|i| i.time);
                                 if ui.data(|d| d.get_temp::<f64>(id).is_none_or(|t| now - t > 4.)) {

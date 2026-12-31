@@ -17,7 +17,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
     let count = items().count();
     let preparing = m.send_requested.get(&peer);
     let follows = m.sends_next(peer);
-    let waits = m.waits(peer);
+    let waits = m.offline();
     if count == 0 && preparing.is_none() {
         return;
     }
@@ -129,8 +129,6 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 if Waits::over(waits, retry).clicked() {
                                     command = Some(Command::Retry(item.id));
                                 }
-                                // The queue is here, not in Telegram.
-                                let waits = waits.filter(|w| *w == Waits::Connection);
                                 let abort = Button::new("Отменить повтор").small();
                                 if Waits::over(waits, ui.add_enabled(waits.is_none(), abort))
                                     .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.")

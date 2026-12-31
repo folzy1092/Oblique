@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 pub(crate) const OFFLINE: &str = "Нет соединения";
 
 /// Why Telegram cannot be asked for something at the moment. Each control and
-/// each command of a person follows `Model::waits` or `Model::waits_for`.
+/// each command of a person follows one of `Model::offline`, `Model::waits` and
+/// `Model::waits_for`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Waits {
     Connection,
@@ -53,9 +54,6 @@ impl Waits {
 /// Told once, when the break has cut off a message on its way to the worker.
 pub(crate) const CUT_OFF: &str =
     "Сообщение не отправлено: нет соединения. Текст остался в поле ввода.";
-/// Told when somebody sends before the connection has described the chat.
-pub(crate) const NOT_YET: &str =
-    "Сообщение не отправлено: чат ещё не обновлён. Текст остался в поле ввода.";
 /// How long the answer to a press for sending stays on the screen.
 const REFUSED: Duration = Duration::from_secs(4);
 
@@ -92,14 +90,17 @@ impl Model {
         self.online() || self.held.is_some()
     }
 
-    /// Before this connection has described a chat, the worker knows neither
-    /// its address nor what is forbidden there, and the row can be out of date.
+    /// Sending to a chat, its settings and leaving it wait for nothing else.
+    /// Telegram decides then, so an old row does no harm.
+    pub(crate) fn offline(&self) -> Option<Waits> {
+        (!self.online()).then_some(Waits::Connection)
+    }
+
+    /// The messages of a chat have to wait until this connection has described
+    /// it. Before that nobody knows what is forbidden there.
     pub(crate) fn waits(&self, peer: PeerId) -> Option<Waits> {
-        if !self.online() {
-            Some(Waits::Connection)
-        } else {
-            self.untold.contains(&peer).then_some(Waits::Chat)
-        }
+        let chat = || self.untold.contains(&peer).then_some(Waits::Chat);
+        self.offline().or_else(chat)
     }
 
     /// The same for one message of an open chat. During the break it can have
@@ -190,15 +191,11 @@ impl Model {
         self.commands = Vec::new();
     }
 
-    /// Somebody wants to send and cannot yet. The text stays.
-    pub(super) fn refuse_send(&mut self, peer: PeerId, waits: Waits) {
-        if self.composer(peer).trim().is_empty() {
-            return;
-        }
-        if let Some(held) = &mut self.held {
+    /// Somebody wants to send while there is no connection. The text stays.
+    pub(super) fn refuse_send(&mut self, peer: PeerId) {
+        let empty = self.composer(peer).trim().is_empty();
+        if let Some(held) = self.held.as_mut().filter(|_| !empty) {
             held.refused = Some(Instant::now());
-        } else if waits == Waits::Chat {
-            self.warn(NOT_YET);
         }
     }
 

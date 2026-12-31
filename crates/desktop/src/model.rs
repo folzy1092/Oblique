@@ -1241,10 +1241,9 @@ impl Model {
     }
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
-        if let Some(waits) = self.waits(peer) {
-            return self.refuse_send(peer, waits);
-        }
-        if self.group_unavailable(peer)
+        self.refuse_send(peer);
+        if self.offline().is_some()
+            || self.group_unavailable(peer)
             || !self.drafts_ready
             || self.change.is_some()
             || self.guard.pending.is_some()

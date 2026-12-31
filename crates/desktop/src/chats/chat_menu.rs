@@ -57,7 +57,7 @@ impl Items {
             mark: markable(!unread).then_some(mark),
             can: [markable(false) && m.can_read(d), markable(true)],
             marking: m.marking(d.peer),
-            waits: m.waits(d.peer),
+            waits: m.offline(),
             removal: removal::offer(m, d),
             removing: m.removal.as_ref().map(|r| r.pending(d.peer)),
         }
