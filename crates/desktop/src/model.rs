@@ -2253,6 +2253,10 @@ impl Model {
                     p.id == random_id && p.peer == peer && p.options.schedule_date.is_none()
                 }) {
                     let sent = self.pending.remove(idx);
+                    // `SentAt` brings the rest of it.
+                    let group = self.dialog(peer).and_then(|d| d.group.as_deref());
+                    let post = matches!(group, Some(oblique_telegram::GroupInfo::Active(group))
+                        if group.kind == oblique_telegram::GroupKind::Broadcast);
                     let message = Message {
                         document: None,
                         peer,
@@ -2262,7 +2266,10 @@ impl Model {
                         date: 0,
                         text_kind: oblique_telegram::TextKind::Acknowledged,
                         edited: false,
-                        byline: Default::default(),
+                        byline: oblique_telegram::Byline {
+                            own: post.then_some(false),
+                            ..Default::default()
+                        },
                         extra: oblique_telegram::Extra {
                             above: sent.reply_to.map(oblique_telegram::Headers::answer),
                             ..Default::default()

@@ -349,7 +349,7 @@ impl Message {
             expires: self.extra.expires,
             people: self.extra.kind.names_people(),
             counts: self.counts(),
-            outgoing: self.outgoing,
+            outgoing: self.outgoing || self.byline.own == Some(true),
             date: self.date,
             who: Who::of(&self.byline),
         }

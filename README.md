@@ -310,7 +310,8 @@ Oblique сначала покажет адрес и спросит. Другие
 получил, и две, если его прочитали. То же видно в списке чатов, когда последнее
 сообщение ваше. В группе хватает одного читателя, а кто именно прочитал,
 пока не показывается. В «Избранном» и в чате с ботом всегда стоят две
-галочки. У публикаций канала их нет.
+галочки. У публикаций в самом канале их нет, а в списке чатов у своей
+публикации всегда две.
 
 Фотография занимает в чате своё место с верными пропорциями и показывает
 размытый предпросмотр, который приходит вместе с сообщением. Затем
@@ -874,8 +875,8 @@ time today, the weekday within a week, otherwise the date. In a group the name o
 the author stands before the text, and **Вы** before your own message. One tick
 beside the time of your message says that Telegram has it, and two that somebody
 has read it, in the chat and in the list. Who has read it in a group is not shown
-yet. Saved Messages and chats with bots always have two, and the posts of a
-channel have none. None of these kinds is downloaded or opened yet, except for the
+yet. Saved Messages and chats with bots always have two. Posts have none in the
+channel itself, and an own post always has two in the list. None of these kinds is downloaded or opened yet, except for the
 ordinary polls and small files that already worked. A photo takes its place in
 the right proportions and shows the blurred preview that comes inside the
 message. Then the photo itself is loaded, but only while it is on the screen.

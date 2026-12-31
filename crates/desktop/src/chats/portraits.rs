@@ -25,7 +25,7 @@ pub(super) fn left(row: &Message) -> f32 {
 /// Whether the bubble stands at the right in the colors of own messages.
 /// Message::hasOutLayout.
 pub(super) fn own(row: &Message) -> bool {
-    row.outgoing && !row.byline.aside
+    row.byline.own.unwrap_or(row.outgoing)
 }
 
 #[derive(Default)]

@@ -223,7 +223,7 @@ fn an_own_post_stands_among_the_others() {
     // The posts of a channel which shows the profiles, and an ordinary message.
     for row in rows.iter_mut().take(2) {
         row.outgoing = true;
-        row.byline.aside = true;
+        row.byline.own = Some(false);
     }
     stand.rest();
     stand.beside(2);

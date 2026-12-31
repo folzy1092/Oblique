@@ -87,8 +87,8 @@ impl Rows<'_> {
             .painter()
             .layout_no_wrap(suffix, FontId::proportional(11.5), colors.stamp);
         let ticks = ticks::of(message, self.peer, self.reached);
-        let wide = stamp.size().x + ticks.map_or(0., |_| ticks::ROOM);
-        let space = wide + 39.;
+        let clock = stamp.size().x + ticks.map_or(0., |_| ticks::ROOM);
+        let space = clock + 39.;
         let room = self.width - portraits::left(message) - portraits::RIGHT;
         let bubble_width = self.bubble_width.min(room.max(150.));
         let service = content::service(message);
@@ -127,7 +127,7 @@ impl Rows<'_> {
             };
             let headed = name.is_some() || message.extra.above.is_some();
             let bubble = (caption > 0. || headed).then_some(wide);
-            let area = photo::area(shown.size(), bubble_width, wide, bubble);
+            let area = photo::area(shown.size(), bubble_width, clock, bubble);
             header = above(area.x);
             let place = photo::place(message, area, below(&header), caption);
             (text_top, picture) = (place.text, Some(place.picture));

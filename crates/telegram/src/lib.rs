@@ -995,9 +995,10 @@ pub struct Byline {
     pub speaker: Option<Author>,
     /// The speaker's too.
     pub portrait: Portrait,
-    /// An outgoing message which stands among those of others: a post, or what
-    /// somebody else has written and the owner has saved.
-    pub aside: bool,
+    /// Whether it stands among the own messages, if [`Message::outgoing`] is
+    /// wrong about that. A post and the saved message of somebody else do not.
+    /// A note in Saved Messages does, and Telegram does not call it outgoing.
+    pub own: Option<bool>,
     pub brief: Brief,
     pub end: RowEnd,
 }

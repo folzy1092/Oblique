@@ -214,14 +214,10 @@ fn a_channel_reads_everything_and_its_posts_have_none() {
     // The worker says which rows are posts, and here is an ordinary one.
     assert_eq!(details(GroupKind::Broadcast), (2, 2));
     assert_eq!(details(GroupKind::Supergroup), (2, 1));
-    stand.m.timelines.get_mut(&PEER).unwrap().rows[0]
-        .byline
-        .aside = true;
+    stand.m.timelines.get_mut(&PEER).unwrap().rows[0].byline.own = Some(false);
     stand.rest();
     assert_eq!(stand.beside(1), 0);
-    stand.m.timelines.get_mut(&PEER).unwrap().rows[0]
-        .byline
-        .aside = false;
+    stand.m.timelines.get_mut(&PEER).unwrap().rows[0].byline.own = None;
     // This group goes on as another one.
     stand.dialog().group = Some(std::sync::Arc::new(GroupInfo::Migrated));
     stand.m.reached.clear();
@@ -284,4 +280,71 @@ fn another_account_begins_without_them() {
     assert_eq!(stand.m.reached.len(), 1);
     stand.m.ingest(scope, Event::Auth(Auth::Login));
     assert!(stand.m.reached.is_empty());
+}
+
+impl Stand {
+    /// Sends the row which `row` would make, as far as the answer without it.
+    fn send(&mut self, id: i32) {
+        let staged = Event::Pending {
+            options: Default::default(),
+            request: None,
+            peer: PEER,
+            random_id: 77,
+            text: format!("row {id}"),
+            reply_to: None,
+        };
+        let sent = Event::Sent {
+            peer: PEER,
+            random_id: 77,
+            id: MessageId(id),
+        };
+        for event in [staged, sent] {
+            self.m.ingest(self.m.scope, event);
+        }
+        self.rest();
+    }
+}
+
+/// Telegram does not call an own note in Saved Messages outgoing.
+#[test]
+fn a_note_keeps_its_side_and_its_ticks() {
+    let note = |id| {
+        let mut note = row(id, false);
+        note.byline.own = Some(true);
+        note
+    };
+    let mut stand = Stand::new(vec![note(1)]);
+    stand.tell(i32::MAX);
+    stand.dialog().top_message = MessageId(1);
+    stand.send(3);
+    let state = |stand: &Stand| (stand.beside(3), stand.list().len());
+    assert_eq!(state(&stand), (2, 2));
+    let right = stand.text("row 3").left();
+    stand.m.ingest(stand.m.scope, Event::Message(note(3)));
+    stand.rest();
+    assert_eq!(state(&stand), (2, 2));
+    assert!((stand.text("row 3").left() - right).abs() < 100.);
+    assert_eq!(stand.beside(1), 2);
+}
+
+#[test]
+fn a_post_which_has_just_been_sent_has_none() {
+    let mut post = row(1, true);
+    post.byline.own = Some(false);
+    let mut stand = Stand::new(vec![post]);
+    let group = GroupInfo::Active(GroupDetails {
+        kind: GroupKind::Broadcast,
+        members: None,
+        role: None,
+        protected: false,
+        admin: [].into(),
+        personal: None,
+        defaults: None,
+        community: false,
+    });
+    stand.dialog().group = Some(std::sync::Arc::new(group));
+    stand.dialog().top_message = MessageId(1);
+    stand.send(3);
+    assert_eq!((stand.beside(1), stand.beside(3)), (0, 0));
+    assert_eq!(stand.text("row 1").left(), stand.text("row 3").left());
 }
