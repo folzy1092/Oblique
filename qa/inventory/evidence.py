@@ -126,6 +126,8 @@ def progress(features, project):
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.contacts.resolveUsername", "crates/telegram/src/people_search.rs",
            "one exact name on request, people and bots can be opened, scripted replies, no live acceptance")
+    record("RPC.api.messages.searchGlobal", "crates/telegram/src/global_search.rs",
+           "messages of all chats in pages of 50 with titles and authors, denial, a demanded wait, cancellation and retry on scripted replies, no live acceptance")
     record("RPC.api.contacts.addContact RPC.api.contacts.deleteContacts",
            "crates/telegram/src/contact_edit.rs",
            "one confirmed person at a time, no note or phone number, scripted replies, no live acceptance")
