@@ -301,6 +301,11 @@ Oblique сначала покажет адрес и спросит. Другие
 Обычные опросы и небольшие файлы, которые можно было открыть раньше,
 работают как прежде.
 
+В строке чата в списке видно, когда пришло последнее сообщение: время за
+сегодня, день недели за последнюю неделю, иначе дата. В группе перед текстом
+стоит имя автора, а перед вашим сообщением слово «Вы». Режим стримера
+скрывает имя вместе с текстом.
+
 Фотография занимает в чате своё место с верными пропорциями и показывает
 размытый предпросмотр, который приходит вместе с сообщением. Затем
 загружается сама фотография, но только та, что видна на экране. Если снять
@@ -845,7 +850,10 @@ and texts of the chat. A snapshot of a message does not contain them.
 Every message has a row in the chat, a line in the chat list and, if it is
 incoming, a place in the unread count. A video, voice message, sticker, file,
 location, contact, link or poll shows the name of its kind, its length or name,
-and its caption. None of these is downloaded or opened yet, except for the
+and its caption. The line in the list also shows when the message has come: the
+time today, the weekday within a week, otherwise the date. In a group the name of
+the author stands before the text, and **Вы** before your own message. None of
+these kinds is downloaded or opened yet, except for the
 ordinary polls and small files that already worked. A photo takes its place in
 the right proportions and shows the blurred preview that comes inside the
 message. Then the photo itself is loaded, but only while it is on the screen.
