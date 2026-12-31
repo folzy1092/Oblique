@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T08:56:55Z | ACTIVE | 6 / 6 / 0 / 0 | New independent read receipts, pinned messages, folder badge, global search, upload plan and read-only forum recheck; exact scope registered below, cloud only |
-| claude-review | 2026-12-31T09:43:36Z | ACTIVE | 59 / 3 / 56 / 0 | #82 (прокрутка) с исправлениями ревью ждёт CI. Уведомления, фото и ссылки собраны в стопку, ревью закрыты, идут полные прогоны. Ответы и пересылки (OB-QUOTE-01) пишет подагент. План OB-RECONNECT-VIEW-01 готовится |
+| claude-review | 2026-12-31T10:18:47Z | ACTIVE | 61 / 5 / 56 / 0 | #82 влит. #83: исправляю находки ревью, затем слияние. Фото и ссылки проверены в ветках, идут следом. Подагенты: OB-QUOTE-01, OB-RECONNECT-VIEW-01, ревью ссылок. Дальше: PR фото, PR ссылок. |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
