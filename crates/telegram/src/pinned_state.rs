@@ -3,10 +3,13 @@
 //!
 //! The adapter must admit a current, ordinary readable peer; use the existing
 //! ordered TL recovery path for updatePinnedMessages/updatePinnedChannelMessages;
-//! on either update invalidate the current search result and requery only after
-//! an explicit visible-panel request. Do not infer the order or completeness of a
-//! pinned search from an update's IDs. On logout, loss of rights, HistoryReset,
-//! route change, or a stale/hidden view, revoke before any further use.
+//! and ordered deletion updates. Cancel stale searches while retaining only
+//! still-admitted known IDs. Never publish an unverified new pin. Requery on
+//! an explicit visible-panel request; a transient RPC failure retains known
+//! admitted IDs, but marks the snapshot for refresh. On logout, loss of rights,
+//! changed protection policy, HistoryReset, route change or stale/hidden view,
+//! revoke before further use. Adapters must revoke on newly known restrictions
+//! and recheck current admission before presentation.
 //! No RPC, text, media or persistent content is retained by this module.
 
 use std::{
@@ -15,6 +18,7 @@ use std::{
 };
 
 pub const MAX_PINS: usize = 128;
+const MAX_UPDATE_IDS: usize = 10_000;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +64,13 @@ pub enum UpdateKind {
     Channel,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delta {
+    Pin,
+    Unpin,
+    Delete,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct Snapshot {
     ids: Vec<i32>,
@@ -81,6 +92,7 @@ pub struct Pins {
     key: Key,
     pending: Option<Ticket>,
     snapshot: Option<Snapshot>,
+    needs_refresh: bool,
 }
 
 impl Pins {
@@ -89,6 +101,7 @@ impl Pins {
             key,
             pending: None,
             snapshot: None,
+            needs_refresh: true,
         }
     }
 
@@ -106,7 +119,8 @@ impl Pins {
             key: current,
             stamp,
         });
-        self.snapshot = None;
+        // A refresh is not a revocation. Keep previously admitted IDs until
+        // a fresh result, a known removal/restriction, or a rights loss.
         self.pending
     }
 
@@ -119,6 +133,7 @@ impl Pins {
         }
         self.pending = None;
         self.snapshot = None;
+        self.needs_refresh = true;
         if ids.len() > MAX_PINS {
             return false;
         }
@@ -130,19 +145,95 @@ impl Pins {
             ids: ids.to_vec(),
             complete,
         });
+        self.needs_refresh = false;
         true
+    }
+
+    /// The matching request failed transiently (e.g. timeout/flood wait).
+    /// Caller confirms current rights and protection policy before using this.
+    /// A malformed/contradictory response instead requires revoke().
+    pub fn fail(&mut self, ticket: Ticket) -> bool {
+        if self.pending != Some(ticket) {
+            return false;
+        }
+        self.pending = None;
+        self.needs_refresh = true;
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.complete = false;
+        }
+        true
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        self.needs_refresh
+    }
+
+    fn matches_kind(&self, current: Key, kind: UpdateKind) -> bool {
+        current == self.key
+            && matches!(
+                (self.key.kind, kind),
+                (Kind::User | Kind::BasicGroup, UpdateKind::Ordinary)
+                    | (Kind::Channel, UpdateKind::Channel)
+            )
+    }
+
+    /// Apply only an ordered TL event from the same authenticated scope.
+    /// Pin events cancel stale searches but do not add unverified IDs or
+    /// derive local ordering. Unpin and delete remove exactly the known IDs.
+    /// Ordinary deletion events carry no peer: the authenticated worker
+    /// supplies its current same-account/generation ordinary scope; their
+    /// message IDs are account-wide, never channel IDs.
+    pub fn apply_delta(
+        &mut self,
+        current: Key,
+        kind: UpdateKind,
+        delta: Delta,
+        ids: &[i32],
+    ) -> bool {
+        if !self.matches_kind(current, kind) {
+            return false;
+        }
+        let mut unique = BTreeSet::new();
+        if ids.is_empty()
+            || ids.len() > MAX_UPDATE_IDS
+            || ids.iter().any(|&id| id <= 0 || !unique.insert(id))
+        {
+            self.revoke();
+            return false;
+        }
+        self.pending = None;
+        self.needs_refresh = true;
+        if let Some(snapshot) = &mut self.snapshot {
+            if delta != Delta::Pin {
+                snapshot.ids.retain(|id| !unique.contains(id));
+            }
+            // No claim of completeness or updated order until a fresh scan.
+            snapshot.complete = false;
+        }
+        true
+    }
+
+    /// New restricted/hidden rows discovered during a valid refresh must
+    /// disappear immediately rather than survive until final pagination.
+    /// Ticket matching prevents a late page from redacting a newer snapshot.
+    fn redact_pending(&mut self, ticket: Ticket, ids: &BTreeSet<i32>) {
+        if self.pending == Some(ticket) {
+            if let Some(snapshot) = &mut self.snapshot {
+                let previous = snapshot.ids.len();
+                snapshot.ids.retain(|id| !ids.contains(id));
+                if snapshot.ids.len() != previous {
+                    snapshot.complete = false;
+                    self.needs_refresh = true;
+                }
+            }
+        }
     }
 
     /// The adapter must validate the update's peer and TL kind. A matching
     /// update invalidates even a currently pending request; a new request
     /// receives a fresh process-unique ticket, so late results cannot revive it.
     pub fn update(&mut self, current: Key, kind: UpdateKind) -> bool {
-        let correct = matches!(
-            (self.key.kind, kind),
-            (Kind::User | Kind::BasicGroup, UpdateKind::Ordinary)
-                | (Kind::Channel, UpdateKind::Channel)
-        );
-        if current != self.key || !correct {
+        if !self.matches_kind(current, kind) {
             return false;
         }
         self.revoke();
@@ -162,6 +253,7 @@ impl Pins {
     pub fn revoke(&mut self) {
         self.pending = None;
         self.snapshot = None;
+        self.needs_refresh = true;
     }
 }
 
@@ -256,5 +348,75 @@ mod tests {
         ] {
             assert!(Key::new(account, generation, peer, kind).is_none());
         }
+    }
+    #[test]
+    fn refresh_failure_preserves_admitted_snapshot_and_rejects_late_pages() {
+        let key = k(1, 42, Kind::User);
+        let mut p = Pins::new(key);
+        let first = p.begin(key, true).unwrap();
+        assert!(p.finish(first, &[9, 3], true));
+        assert!(!p.needs_refresh());
+        let next = p.begin(key, true).unwrap();
+        assert_eq!(p.shown(key, true).unwrap().ids(), &[9, 3]);
+        assert!(p.fail(next));
+        assert!(p.needs_refresh());
+        assert!(!p.finish(next, &[7], true));
+        assert_eq!(p.shown(key, true).unwrap().ids(), &[9, 3]);
+        let newest = p.begin(key, true).unwrap();
+        assert!(!p.fail(next));
+        assert!(p.finish(newest, &[7], true));
+        assert!(!p.needs_refresh());
+    }
+
+    #[test]
+    fn ordered_unpin_delete_and_pin_preserve_only_known_ids() {
+        let key = k(1, 42, Kind::User);
+        let mut p = Pins::new(key);
+        let t = p.begin(key, true).unwrap();
+        assert!(p.finish(t, &[9, 5, 3], true));
+        let old = p.begin(key, true).unwrap();
+        assert!(p.apply_delta(key, UpdateKind::Ordinary, Delta::Delete, &[5]));
+        assert!(!p.finish(old, &[9, 5, 3], true));
+        assert_eq!(p.shown(key, true).unwrap().ids(), &[9, 3]);
+        assert!(p.apply_delta(key, UpdateKind::Ordinary, Delta::Unpin, &[9]));
+        assert!(p.apply_delta(key, UpdateKind::Ordinary, Delta::Pin, &[7]));
+        let snapshot = p.shown(key, true).unwrap();
+        assert_eq!(snapshot.ids(), &[3]);
+        assert!(!snapshot.complete());
+        assert!(p.needs_refresh());
+        let t = p.begin(key, true).unwrap();
+        assert!(p.finish(t, &[7, 3], true));
+        assert_eq!(p.shown(key, true).unwrap().ids(), &[7, 3]);
+    }
+
+    #[test]
+    fn scope_kind_and_invalid_delta_fail_closed() {
+        let key = k(1, -1_000_000_000_004, Kind::Channel);
+        let other = k(2, key.peer, key.kind);
+        let mut p = Pins::new(key);
+        let t = p.begin(key, true).unwrap();
+        assert!(p.finish(t, &[9], true));
+        assert!(!p.apply_delta(other, UpdateKind::Channel, Delta::Delete, &[9]));
+        assert!(!p.apply_delta(key, UpdateKind::Ordinary, Delta::Delete, &[9]));
+        assert_eq!(p.shown(key, true).unwrap().ids(), &[9]);
+        let old = p.begin(key, true).unwrap();
+        assert!(!p.apply_delta(key, UpdateKind::Channel, Delta::Unpin, &[9, 9]));
+        assert!(!p.finish(old, &[9], true));
+        assert!(p.shown(key, true).is_none());
+    }
+
+    #[test]
+    fn newly_restricted_row_is_redacted_before_refresh_finishes() {
+        let key = k(1, 42, Kind::User);
+        let mut p = Pins::new(key);
+        let t = p.begin(key, true).unwrap();
+        assert!(p.finish(t, &[9, 3], true));
+        let refresh = p.begin(key, true).unwrap();
+        p.redact_pending(t, &BTreeSet::from([9]));
+        assert_eq!(p.shown(key, true).unwrap().ids(), &[9, 3]);
+        p.redact_pending(refresh, &BTreeSet::from([3]));
+        assert_eq!(p.shown(key, true).unwrap().ids(), &[9]);
+        assert!(p.fail(refresh));
+        assert_eq!(p.shown(key, true).unwrap().ids(), &[9]);
     }
 }
