@@ -128,8 +128,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 
 ## Когда собеседник печатает
 
-В заголовке личного чата рядом с именем появляется «печатает…», если
-в окне достаточно места.
+В заголовке личного чата под именем вместо времени посещения появляется
+«печатает…».
 Индикатор исчезает при отмене набора, получении нового входящего сообщения,
 потере фокуса окна или через шесть секунд после последнего события.
 В режиме двух чатов индикаторы независимы. Опоздавшие подсказки могут
@@ -138,6 +138,23 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 В автономном стенде откройте чат и нажмите F9, чтобы увидеть индикатор
 в основном чате. Повторное нажатие имитирует отмену. В обычной сборке
 эта клавиша не используется для имитации событий.
+
+## Сведения о чате и время посещения
+
+Под названием личного чата видно, когда собеседник был в сети: «в сети»,
+«был(а) 5 минут назад» или приблизительно, если он скрывает точное время.
+Под названием группы или канала указано число участников. Нажмите
+на название или на кнопку «Сведения», чтобы увидеть описание, имена
+пользователя, телефон, если Telegram его сообщает, и число общих групп
+или участников. Чего Telegram не сообщил, то названо неизвестным.
+
+Сведения запрашиваются один раз, когда чат остаётся открытым дольше
+мгновения, и ещё раз по кнопке «Обновить». Они хранятся только в памяти:
+пока открыты и ещё несколько секунд на случай возврата. Время посещения
+отсчитывается по часам Telegram, а пока они неизвестны, по часам компьютера.
+В режиме стримера описание, имена пользователя и телефон скрыты вместе
+с именем чата. Изменить профиль, посмотреть его фотографии и список
+участников пока нельзя.
 
 ## Счётчики реакций
 
@@ -190,8 +207,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 Oblique не читает адресную книгу компьютера и не сохраняет список контактов на
 диск. Если вы запросили чат с человеком, его ID и ключ доступа без имени
 останутся в файле сеанса, как для любого загруженного чата, даже если вы затем
-выбрали другой. Время последнего посещения и добавление по номеру телефона
-пока недоступны.
+выбрали другой. Время последнего посещения видно только в открытом чате.
+Добавление по номеру телефона пока недоступно.
 
 Кнопка «Новая группа» на этой странице создаёт обычную группу. Отметьте до
 199 контактов, введите название до 128 символов и нажмите «Создать». После
@@ -434,10 +451,20 @@ your phone number from this person, it offers to show the number, and this choic
 is off at first. The cross in a contact's row or the Delete key removes one
 contact after a confirmation, and the chat stays. An unconfirmed change is never
 repeated by itself: Oblique calls the result unknown and offers to load the list
-again. If the list cannot be loaded, the details of the chat can check this person. Oblique never reads the computer's address book and keeps the contact list
+again. If the list cannot be loaded, the details of the chat can check this person.
+Oblique never reads the computer's address book and keeps the contact list
 in memory only. Once you ask for a person's chat, that person's ID and access key,
 without the name, stay in the session file as for any loaded chat, even if you then
-choose another one. Last seen times and adding by phone number are not available.
+choose another one. Last seen times appear only in an open chat. Adding
+by phone number is not available.
+
+The line under an open chat's title shows when the person was last seen, or
+the number of members. Select the title or the information button for the
+description, usernames, the phone number if Telegram gives one, and counts.
+Oblique asks for these once a chat stays open for a moment and again on
+**Обновить**, keeps them in memory only, until a few seconds after they close,
+and calls missing values unknown. Profile editing, photos and member lists are
+not available.
 
 Choose **Все** next to search to show all, unread or pinned chats.
 The query matches titles and previews in the current folder's loaded

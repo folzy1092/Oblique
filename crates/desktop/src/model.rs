@@ -20,6 +20,7 @@ mod history;
 mod history_reset;
 pub(crate) mod new_group;
 mod paired_drafts;
+pub(crate) mod profile;
 mod reaction_counts;
 mod reconnect;
 mod retention;
@@ -358,6 +359,9 @@ pub struct Model {
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
+    /// The chats drawn in this frame.
+    pub drawn: [Option<PeerId>; 2],
+    pub profile: profile::Profiles,
     pub new_group: new_group::NewGroup,
     pub filter: String,
     filter_lower: String,
@@ -422,6 +426,8 @@ impl Model {
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
+            drawn: [None; 2],
+            profile: Default::default(),
             new_group: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
@@ -1273,6 +1279,7 @@ impl Model {
                 } else {
                     self.pages = Default::default();
                     self.suspend_contacts();
+                    self.profile.suspend();
                     self.suspend_group(auth);
                     self.change = None;
                     self.details = None;
@@ -1359,9 +1366,11 @@ impl Model {
             }
             // Offline has dropped the timelines. A late background page or
             // read receipt must not replace a failed action's warning.
-            Event::HistoryFailed { error, .. } | Event::ReadFailed { error, .. }
-                if self.auth == Auth::Offline =>
-            {
+            Event::HistoryFailed { error, .. }
+            | Event::ReadFailed { error, .. }
+            | Event::Profile {
+                result: Err(error), ..
+            } if self.auth == Auth::Offline => {
                 self.late_page_failure(error);
             }
             // A fatal failure may follow the worker's offline transition.
@@ -1394,6 +1403,12 @@ impl Model {
             Event::PeerDialog { request, dialog } => self.found_dialog(request, dialog),
             Event::PeerDialogFailed { request, error } => self.lookup_failed(request, error),
             _ if self.auth != Auth::Authorized => (),
+            Event::Presence(changes) => return self.profile.told(changes),
+            Event::Profile {
+                request,
+                peer,
+                result,
+            } => return self.profile_answered(peer, request, result),
             Event::EditChecked { peer, id, request } => {
                 crate::actions::edit_checked(self, peer, id, request)
             }
@@ -1533,7 +1548,7 @@ impl Model {
                             self.change = None;
                         }
                     }
-                    dialog.group = Some(info);
+                    dialog.group = Some(profile::keep_size(dialog.group.as_deref(), info));
                     if dialog.archived == self.archived
                         && (included != self.dialog_filter.includes(dialog)
                             || (clear_preview && !self.filter_lower.is_empty()))
@@ -2155,6 +2170,11 @@ mod tests {
                     request: 2,
                     through: MessageId(3),
                     error,
+                },
+                Event::Profile {
+                    request: 4,
+                    peer: PeerId(1),
+                    result: Err(error),
                 },
                 Event::DialogsFailed {
                     archived: false,

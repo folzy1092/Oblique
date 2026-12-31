@@ -249,6 +249,7 @@ impl App {
         }
         if page != Page::Chats {
             self.model.typing.clear();
+            self.model.profile.forget();
             crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
@@ -368,6 +369,9 @@ impl App {
             crate::model::fixture::load_at(&mut self.model, 10_000, 100_000, peer);
         } else {
             crate::model::fixture::demo(&mut self.model, 10_000, 100_000);
+        }
+        crate::model::profile::stand::load(&mut self.model, jiff::Timestamp::now().as_second());
+        if view.is_none() {
             self.model.ingest(
                 self.model.scope,
                 tg::Event::DialogUnreadMark {
@@ -613,6 +617,7 @@ impl App {
         self.model.change = None;
         self.model.save_document = None;
         self.model.typing.clear();
+        self.model.profile.forget();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
         self.model.revoke_contact_change();
@@ -673,6 +678,12 @@ impl App {
             self.defer(AfterSave::ConfirmProfile);
         }
         ctx.request_repaint();
+    }
+    /// Only visits of people on the screen may wake the window.
+    fn tell_drawn(&self) {
+        if let Some(client) = &self.client {
+            client.show(self.model.scope, self.model.drawn);
+        }
     }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
         egui::CentralPanel::default().show(ui,|ui| {
@@ -786,6 +797,17 @@ impl App {
                     let contacts = crate::contacts::lab::contacts(&self.model);
                     self.model
                         .ingest(scope, tg::Event::Contacts { request, contacts });
+                }
+                Command::Profile { request, peer, .. } => {
+                    let result = crate::model::profile::stand::answer(peer);
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Profile {
+                            request,
+                            peer,
+                            result,
+                        },
+                    );
                 }
                 Command::Person { request, ref ask } => {
                     let result = Ok(crate::contacts::lab::answer(&mut self.model, ask));
@@ -2000,7 +2022,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         crate::streamer::Streamer::cover(&ctx);
+        self.model.drawn = [None; 2];
         if self.pending.is_some() || self.protection.is_some() || self.joining {
+            self.tell_drawn();
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
             egui::CentralPanel::default().show(ui, |ui| {
@@ -2009,6 +2033,7 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
+            self.tell_drawn();
             self.shield_ui(ui, action);
             return;
         }
@@ -2256,6 +2281,7 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.model.request_notify_defaults();
+        self.tell_drawn();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);
@@ -2293,6 +2319,7 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
 
     mod account_keys;
+    mod chat_details;
     mod contacts;
     mod login;
     mod migration_layout;
