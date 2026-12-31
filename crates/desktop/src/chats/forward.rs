@@ -582,7 +582,7 @@ fn question(
                 let accept = ui.button("Переслать");
                 // The clicks before this one were meant for something else.
                 let repeated = accept.double_clicked() || accept.triple_clicked();
-                match question::click(&accept) {
+                match question::click(&accept, question::Control::Accept) {
                     question::Click::Own => *confirm |= !repeated,
                     question::Click::Unclear => f.pause.again(),
                     question::Click::No => (),

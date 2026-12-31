@@ -2,8 +2,8 @@
 //! The question before one message is deleted (OB-DELETE-BOTH-01). MawGram
 //! 005e8da8, boxes/delete_messages_box.cpp. Telegram first says who can lose
 //! it. One answer belongs to one message of one connection and is used once.
-use super::question::{Pause, Reply, Sent, buttons, dialog, name, tick, waiting};
-use super::{active_window, content};
+use super::question::{Click, Pause, Reply, Sent, buttons, dialog, name, tick, waiting};
+use super::{content, global_search::privacy_lost};
 use crate::{
     errors::network,
     model::{Model, short_line},
@@ -76,14 +76,24 @@ impl Deletion {
             && m.is_open(self.peer)
             && m.confirmed(self.peer, self.id)
             && row(m, self.peer, self.id).is_some_and(|row| {
-                row.text == *self.text
-                    && row.extra.kind == self.kind
-                    && row.edited == self.edited
-                    && picture(row) == self.picture
-                    && row.document == self.document
+                self.shows(row)
                     && (!self.admin || admin(m, self.peer))
                     && Rights::of(m, self.peer).cover(row)
             })
+    }
+
+    /// The person would see the same in it as when the question was opened.
+    fn shows(&self, row: &Message) -> bool {
+        let file = match (&row.document, &self.document) {
+            // A reaction can already give it another revision.
+            (Some(now), Some(then)) => now.same_file(then),
+            (now, then) => now.is_none() && then.is_none(),
+        };
+        row.text == *self.text
+            && row.extra.kind == self.kind
+            && row.edited == self.edited
+            && picture(row) == self.picture
+            && file
     }
 
     fn sent(&self) -> Option<u64> {
@@ -375,9 +385,14 @@ pub(super) fn revoke(m: &mut Model) {
     let stale = |d: &&Deletion| !d.busy() && !d.current(m);
     if let Some(d) = m.deletion.as_ref().filter(stale) {
         let gone = gone(m, d.peer, d.id);
+        // Nothing on the screen would explain why the question never came.
+        let checked = matches!(d.state, State::Checking { .. });
+        let changed = checked && row(m, d.peer, d.id).is_some_and(|row| !d.shows(row));
         m.deletion = None;
         if gone {
             m.say(GONE);
+        } else if changed {
+            m.warn(network(Failure::Changed));
         }
     }
 }
@@ -418,7 +433,7 @@ fn consequences(
 
 pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     revoke(m);
-    if !ctx.input(active_window) {
+    if privacy_lost(ctx) {
         close(m);
     }
     let Some(mut d) = m.deletion.take_if(|d| d.visible()) else {
@@ -461,10 +476,10 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         ui.separator();
         // Nobody could tell which message it would be.
         let hidden = hide.name || hide.text;
-        let mut unclear = false;
+        let mut ticked = Click::No;
         let asking = if let State::Asking { offer, others, .. } = &mut d.state {
             if let Some(label) = choice(d.peer, *offer) {
-                unclear = tick(ui, others, label);
+                ticked = tick(ui, others, label);
             }
             ui.label(consequences(d.peer, *offer, *others, broadcast, own));
             if offer.album {
@@ -483,9 +498,16 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             false
         };
         let accept = (asking && !hidden).then_some(("Удалить", ready));
-        reply = buttons(ui, p, first, accept);
-        if unclear {
-            reply = Reply::Unclear;
+        reply = buttons(ui, id, p, first, accept);
+        match (ticked, reply) {
+            (_, Reply::Cancels) | (Click::No, _) | (Click::Own, Reply::Waits) => (),
+            // Nobody can say which of the two came first.
+            _ => {
+                if let State::Asking { others, .. } = &mut d.state {
+                    *others = false;
+                }
+                reply = Reply::Unclear;
+            }
         }
     });
     let escape = ctx.input(|i| i.key_pressed(Key::Escape));

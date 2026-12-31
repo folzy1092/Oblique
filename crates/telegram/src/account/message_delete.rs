@@ -286,6 +286,9 @@ impl Connected<'_> {
     async fn tell_edited(&mut self, look: &Look) -> Result<(), Failure> {
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         self.targets.names.learn(&look.users, &look.chats);
+        // The row below may already have lost its author. The other posts of the
+        // channel hear of it at the end of the command.
+        self.wire.signed.learn(&look.chats);
         let date = Some(reaction_counts::now());
         let mut counts = Changes::default();
         for raw in &look.messages {

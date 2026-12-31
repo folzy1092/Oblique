@@ -2,7 +2,7 @@
 //! The question before a chat is left or deleted (OB-CHAT-MENU-01). MawGram
 //! 005e8da8, boxes/moderate_messages_box.cpp. One answer belongs to one chat of
 //! one connection and is used once. Nothing is ever repeated by itself.
-use super::active_window;
+use super::global_search::privacy_lost;
 use super::question::{Pause, Reply, Sent, buttons, dialog, name, waiting};
 use crate::{model::Model, streamer::Hide, theme::Palette};
 use eframe::egui::{Context, Id, Key};
@@ -363,7 +363,7 @@ pub(crate) fn finished(m: &mut Model, request: u64, peer: PeerId, result: Result
 
 pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     revoke(m);
-    if !ctx.input(active_window) {
+    if privacy_lost(ctx) {
         close(m);
     }
     let draft = m
@@ -409,7 +409,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             ui.label(HIDDEN);
         }
         let accept = (!hide.name).then_some((r.kind.accept(), ready));
-        reply = buttons(ui, p, first, accept);
+        reply = buttons(ui, id, p, first, accept);
     });
     match &mut r.state {
         State::Asking(pause) => {

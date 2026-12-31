@@ -454,6 +454,34 @@ fn the_click_which_opens_a_window_never_confirms_it() {
     assert_eq!(page.m.commands.len(), 1);
 }
 
+/// The window was busy, and egui gives the click to the place where the pointer
+/// has gone in the meantime.
+#[test]
+fn a_click_on_another_button_never_removes_the_contact() {
+    let mut page = Page::listed();
+    let (row, field) = (page.row(PeerId(2)), page.field());
+    page.m.begin_removing(PeerId(2), row, field);
+    let texts = page.texts();
+    let (cancel, remove) = (at(&texts, "Отмена"), at(&texts, "Удалить"));
+    page.later();
+    let press = |pressed| Event::PointerButton {
+        pos: cancel,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    page.frame(vec![
+        Event::PointerMoved(cancel),
+        press(true),
+        press(false),
+        Event::PointerMoved(remove),
+    ]);
+    assert!(page.m.commands.is_empty());
+    assert!(has(&page.texts(), "Удалить из контактов?"));
+    page.click(remove);
+    assert_eq!(page.m.commands.len(), 1);
+}
+
 #[test]
 fn the_second_click_of_a_pair_does_not_close_the_window() {
     let mut page = Page::listed();

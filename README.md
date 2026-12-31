@@ -234,7 +234,8 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 нажали, Oblique ничего не удаляет и ждёт нового ответа. Флажок он при этом может
 снять, чтобы не удалить лишнего. Вопрос закрывается, если сообщение изменилось
 или уже удалено, окно стало неактивным, экран заблокирован или связь пропала.
-Если имя чата или текст скрыты режимом стримера, подтвердить удаление нельзя.
+Если сообщение изменилось ещё до вопроса, Oblique скажет об этом. Если имя чата
+или текст скрыты режимом стримера, подтвердить удаление нельзя.
 
 Сообщение остаётся на экране, пока Telegram не ответит. До ответа нельзя удалить
 другое сообщение или сменить аккаунт, а блокировка и закрытие программы ждут его.
@@ -928,9 +929,10 @@ right after the question has opened means no. If the window was stuck and it is
 unclear which button a click was meant for, nothing is deleted, the box may be
 unticked, and the question waits for a new answer. The question closes when the
 message changes, the window loses the focus, the screen is locked or the
-connection breaks. It cannot be confirmed while streamer mode hides the chat or
-the text. The message stays on the screen until Telegram answers. Until then no
-other message can be deleted, the account cannot be changed, and a lock waits.
+connection breaks. If the message has changed before the question could come,
+Oblique says so. It cannot be confirmed while streamer mode hides the chat or the
+text. The message stays on the screen until Telegram answers. Until then no other
+message can be deleted, the account cannot be changed, and a lock waits.
 Telegram does not tell whether the other side has really lost its copy, so
 Oblique warns if it may have stayed. After a break in the middle of the request
 the result is unknown. Oblique says so and does not repeat it. Several messages

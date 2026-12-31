@@ -43,6 +43,8 @@ pub struct Extra {
     pub more: bool,
     /// The message is a page of its own, and every copy says whose it is.
     pub rich: bool,
+    /// Bounded passive descriptions of ordinary inline bot buttons only.
+    pub inline: Option<Arc<crate::inline_buttons::Keyboard>>,
 }
 
 /// What the chat list has to know about the message which its preview shows.
@@ -318,7 +320,8 @@ impl Extra {
     pub fn heap_bytes(&self) -> usize {
         let picture = self.picture.as_ref().map_or(0, |p| p.heap_bytes());
         let above = self.above.as_ref().map_or(0, |a| a.heap_bytes());
-        self.kind.details().len() + picture + self.marks.heap_bytes() + above
+        let inline = self.inline.as_ref().map_or(0, |k| k.heap_bytes());
+        self.kind.details().len() + picture + self.marks.heap_bytes() + above + inline
     }
 }
 
@@ -671,6 +674,11 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         album: m.grouped_id,
         more: buttons || m.rich_message.is_some() || actions::hides_page(m),
         rich: m.rich_message.is_some(),
+        inline: if text {
+            crate::inline_buttons::project(m)
+        } else {
+            None
+        },
     };
     extra.mark = forward::source::mark(m, &extra);
     (extra, text)
