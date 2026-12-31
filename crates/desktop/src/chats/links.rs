@@ -64,6 +64,8 @@ fn apart(c: char) -> bool {
     match c {
         // Slashes, bars, dots, dashes and letters in other forms.
         '\u{1f650}'..='\u{1f67f}' | '\u{1f780}'..='\u{1f7d8}' => false,
+        // Whole words in a box, such as NEW.
+        '\u{1f191}'..='\u{1f19a}' => true,
         '\u{1f100}'..='\u{1f1ff}' | '\u{268a}' | '\u{268b}' | '\u{26aa}'..='\u{26ac}' => false,
         '\u{2758}'..='\u{275a}' | '\u{2796}' => false,
         '\u{1f000}'..='\u{1faff}' | '\u{2600}'..='\u{27bf}' | '\u{2b05}'..='\u{2b07}' => true,
@@ -104,8 +106,9 @@ fn stands_alone(before: &str, words: &str, after: &str) -> bool {
                 || ".,;!…)]}>»”‘–—־=*+_~#&@%№₽$€£¥|·‹›°×¡¿。ℹ➖⏸⏹⏺⬛⬜".contains(c)
         };
         // The words before it can be an address which goes on behind them.
+        let dot = |c: char| ".·。".contains(c) || BULLETS.contains(c);
         let later = |c: char| "?？#=&@%".contains(c);
-        word.chars().all(known) && !(word.contains('.') && word.contains(later))
+        word.chars().all(known) && !(word.contains(dot) && word.contains(later))
     } else {
         // The first ones can belong to the name of a mailbox.
         let mail = words.contains('@');
@@ -116,8 +119,6 @@ fn stands_alone(before: &str, words: &str, after: &str) -> bool {
         let number = word.trim_end_matches(ends);
         let numbered = number.len() + 1 == word.len() && number.parse::<u16>().is_ok();
         numbered
-            // As a sign. Without the second letter it is drawn like an i.
-            || word == "ℹ\u{fe0f}"
             || word.chars().all(|c| opens(c) || lone(c) || joins(c))
             || word.trim_end_matches(joins).ends_with(opens)
                 && word.chars().all(|c| inside(c) || opens(c) || joins(c))
