@@ -505,22 +505,45 @@ Telegram, соблюдается полностью, его нельзя сок�
 ответ и место в переписке сохраняются, а Oblique сам восстанавливает соединение
 с такими же паузами, как при запуске. Если связи нет дольше секунды, внизу
 списка чатов видно, что происходит. В узком окне с открытым чатом эта строка
-стоит над полем сообщения. «Подключиться сейчас» сокращает паузу, если её
-не назначил Telegram. «Остановить подключение» закрывает чаты.
+стоит над полем сообщения. У неё своё место, поэтому она ничего не закрывает.
+«Подключиться сейчас» сокращает паузу, если её не назначил Telegram.
+«Остановить подключение» закрывает чаты. Новая кнопка начинает работать через
+секунду, чтобы её не нажали вместо того, что было на этом месте раньше.
 
-Без связи можно читать загруженные сообщения и писать тексты. Отправить,
-изменить, удалить или переслать сообщение нельзя. Если нажать Enter, текст
-останется в поле и сам потом не отправится: нажмите ещё раз, когда связь
-вернётся. Сообщения с таймером исчезают вовремя и без связи, автоблокировка
-тоже работает.
+Без связи можно читать загруженные сообщения, открывать ссылки в них и писать
+тексты. Отправить, изменить, удалить или переслать сообщение нельзя. Если нажать
+Enter, текст останется в поле и сам потом не отправится: нажмите ещё раз, когда
+связь вернётся. Oblique скажет, если связь прервала действие и неизвестно, чем
+оно закончилось, например голос в опросе. Сам он такое действие не повторяет.
+Сообщения с таймером исчезают вовремя без связи и после сна компьютера,
+автоблокировка тоже работает.
 
 Когда связь вернулась, список и открытые чаты обновляются на месте. Сообщение,
 которое вы читали, не сдвигается. Если вы были в конце чата, а новые сообщения
-не помещаются на экран, вверху окажется первое пропущенное. Если пропущено очень
-много сообщений, на их месте стоит надпись, а остальные загружаются при
-прокрутке или по кнопке. Пока Oblique не узнал о чате заново, в нём нельзя
-ничего сделать, а из группы нельзя копировать. Закрытые чаты загружаются снова,
-когда вы их откроете.
+не помещаются на экран, вверху окажется первое пропущенное. Найденные сообщения
+и открытый ответ Oblique запрашивает снова.
+
+Если пропущено очень много сообщений, на их месте стоит надпись. Она остаётся,
+пока они не загружены, даже если связь прервётся ещё раз. Остальные сообщения
+загружаются, когда вы прокручиваете к ним, или по кнопке. Вернуться к надписи
+можно кнопкой «К пропущенным сообщениям» над перепиской. Круглая кнопка внизу
+сначала ведёт к первому пропущенному, а ещё одно нажатие ведёт в конец. Пока вы
+не дошли до пропущенных сообщений и не прошли мимо них этой кнопкой, чат
+остаётся непрочитанным.
+
+Пока Oblique не узнал о чате заново, с его сообщениями нельзя ничего сделать,
+а из группы нельзя копировать. Наведите указатель на пункт меню сообщения,
+и Oblique скажет, чего он ждёт. Начатая правка сообщения тоже ждёт. Если
+сообщение за это время изменилось или удалено, Oblique скажет, что правка
+не сохранилась. Написать в чат, закрепить его, отключить уведомления или выйти
+из него можно сразу.
+
+Если Telegram не отвечает о группе, над её сообщениями появится кнопка «Обновить
+сообщения». Oblique и сам спрашивает о таких чатах снова, но только раз в десять
+минут или после нового сообщения в них. Чат, который вы отключили до потери
+связи, остаётся отключённым. Закрытые чаты загружаются снова, когда вы их
+откроете. Число непрочитанных в закрытом чате может несколько секунд быть
+неточным.
 
 Oblique закрывает чаты и ждёт вас, если Telegram отклонил сеанс или попытки
 закончились. Черновики остаются. Выход из аккаунта, который прервала потеря
@@ -1016,20 +1039,42 @@ A lost connection leaves the chats on the screen. Texts, the chosen reply and
 the place in a chat stay while Oblique repairs the connection by itself, with
 the pauses described above. After a second a line at the foot of the chat list
 tells about it. In a narrow window with an open chat it is above the message
-field. **Подключиться сейчас** shortens a pause unless Telegram demands it, and
-**Остановить подключение** closes the chats.
+field. The line has room of its own and covers nothing.
+**Подключиться сейчас** shortens a pause unless Telegram demands it, and
+**Остановить подключение** closes the chats. A button which has just come works
+after a second, so nobody presses it instead of what was there before.
 
-Without a connection you can read what is loaded and write texts. Nothing can
-be sent, edited, deleted or forwarded. A text for which you pressed Enter stays
-in the field and is not sent later by itself. Timers of messages and the
-automatic lock go on.
+Without a connection you can read what is loaded, open its links and write
+texts. Nothing can be sent, edited, deleted or forwarded. A text for which you
+pressed Enter stays in the field and is not sent later by itself. If the break
+cut off an action and nobody knows how it ended, for example a vote, Oblique
+tells you and does not repeat it. Timers of messages go on, also after the
+computer has slept, and so does the automatic lock.
 
 After the return the list and the open chats are renewed in place, and the
 message you were reading does not move. If you were at the end and the missed
-messages do not fit, the first of them is at the top. A heading marks the place
-of very many missed messages, which load when you scroll or press the button.
-Until Telegram has described a chat again, nothing can be done in it, and
-nothing can be copied from a group. A rejected session or the end of all
+messages do not fit, the first of them is at the top. Found messages and an open
+answered message are asked for again.
+
+A heading marks the place of very many missed messages. It stays until they are
+loaded, also after another break. The rest loads when you scroll near it or press
+the button. **К пропущенным сообщениям** above the messages leads back to the
+heading. The round button leads to the first missed message, and to the end when
+pressed again. The chat stays unread until you have reached the missed messages
+or have gone past them with this button.
+
+Until Telegram has described a chat again, nothing can be done with its
+messages, and nothing can be copied from a group. The items of the menu of a
+message say what they wait for. A begun correction of a message waits as well.
+If the message was changed or deleted meanwhile, Oblique says that the
+correction was not saved. You can write to the chat, pin it, mute it or leave it
+at once.
+
+If Telegram does not answer about a group, **Обновить сообщения** above its
+messages asks again. Oblique also asks again by itself, but only every ten
+minutes or after a new message in the chat. A chat which you had muted before
+the break stays muted. The number of unread messages of a closed chat can be
+wrong for some seconds. A rejected session or the end of all
 attempts closes the chats and keeps the drafts. A sign-out which was cut off has
 to be repeated. None of this is proved on a real network yet. The section
 "A lost connection" of the [transport notes][transport] lists what to check.
