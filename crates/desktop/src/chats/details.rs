@@ -1,5 +1,6 @@
 //! One read-only details view, docked when space allows and modal in a
-//! narrow window or split chat. It never queues a Telegram command.
+//! narrow window or split chat. It never queues a Telegram command. The button
+//! for adding people only opens the page on which they are chosen.
 mod shared;
 pub(crate) use shared::dismiss as forget_filter;
 
@@ -154,6 +155,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         .inner;
     let group = d.group.as_deref();
     let mut jump = None;
+    let mut invite = false;
     ScrollArea::vertical()
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
@@ -209,6 +211,10 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 }
             });
             ui.add_space(16.);
+            if let Some(label) = m.invite_label(peer) {
+                invite = p.action(ui, label, false).clicked();
+                ui.add_space(8.);
+            }
             jump = shared::show(ui, m, p, peer);
             if let Some(GroupInfo::Active(info)) = group {
                 permissions(ui, p, info);
@@ -228,6 +234,10 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 });
             }
         });
+    if invite {
+        m.invite.ask(peer);
+        return modal;
+    }
     if let Some(id) = jump {
         shared::jump(ui.ctx(), m, peer, id);
         return modal;

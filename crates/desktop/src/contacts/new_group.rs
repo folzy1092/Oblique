@@ -4,15 +4,15 @@
 use super::{Choice, ROW, UNNAMED};
 use crate::model::{
     Model,
-    contacts::State,
-    new_group::{Focus, Person, Step, explain},
+    contacts::{Contacts, State},
+    new_group::{Focus, NewGroup, Person, Step, explain},
 };
 use crate::theme::Palette;
 use eframe::egui::{
     self, Align2, Event, FontId, Key, Rect, Response, RichText, ScrollArea, Sense, Stroke, Ui,
     pos2, vec2,
 };
-use oblique_telegram::{MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, PeerId};
+use oblique_telegram::{MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, PeerId, Scope};
 
 const HEADING: &str = "Новая группа";
 
@@ -40,7 +40,15 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
     let choice = match m.new_group.step() {
         Step::Closed => None,
         Step::People => {
-            people(ui, m, p, top);
+            match people(ui, m.scope, &mut m.contacts, &mut m.new_group, p, top) {
+                Some(Press::Next) => m.new_group.ask_name(),
+                Some(Press::Back) => {
+                    m.group_back();
+                }
+                Some(Press::Cancel) => m.cancel_group(),
+                Some(Press::Reload) => m.request_contacts(),
+                None => (),
+            }
             None
         }
         Step::Name => name(ui, m, p, top),
@@ -51,7 +59,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, p: Palette) -> Option<Choice> {
 }
 
 /// Holding a key down must neither repeat a request nor dismiss its result.
-fn pressed(response: &Response) -> bool {
+pub(super) fn pressed(response: &Response) -> bool {
     let held = |event: &Event| {
         matches!(
             event,
@@ -66,7 +74,7 @@ fn pressed(response: &Response) -> bool {
     response.clicked() && !response.ctx.input(|i| i.events.iter().any(held))
 }
 
-fn primary(ui: &mut Ui, p: Palette, enabled: bool, text: &str) -> Response {
+pub(super) fn primary(ui: &mut Ui, p: Palette, enabled: bool, text: &str) -> Response {
     let text = RichText::new(text).color(p.on_primary).strong();
     ui.add_enabled(
         enabled,
@@ -83,8 +91,7 @@ fn height(ui: &Ui, top: f32) -> f32 {
     (ui.ctx().content_rect().height() - used - 150.).max(ROW * 2.)
 }
 
-fn notices(ui: &mut Ui, m: &Model, p: Palette) {
-    let group = &m.new_group;
+pub(super) fn notices(ui: &mut Ui, group: &NewGroup, p: Palette) {
     if group.unsure() {
         ui.colored_label(
             p.danger,
@@ -102,34 +109,50 @@ fn notices(ui: &mut Ui, m: &Model, p: Palette) {
     }
 }
 
-fn people(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) {
-    let count = m.new_group.chosen().len();
+pub(super) enum Press {
+    Next,
+    Back,
+    Cancel,
+    Reload,
+}
+
+/// The choice of people, for a new group and for an existing one.
+pub(super) fn people(
+    ui: &mut Ui,
+    scope: Scope,
+    contacts: &mut Contacts,
+    group: &mut NewGroup,
+    p: Palette,
+    top: f32,
+) -> Option<Press> {
+    let mut press = None;
+    let count = group.chosen().len();
     ui.label(format!(
         "Кого добавить? Выбрано: {count} из {MAX_GROUP_PEOPLE}"
     ));
-    notices(ui, m, p);
-    let ready = m.contacts.state() == State::Ready;
+    notices(ui, group, p);
+    let ready = contacts.state() == State::Ready;
     if ready {
-        search(ui, m);
+        search(ui, contacts, group);
     }
     // Above the list: always in sight, and Tab reaches them before the people.
     ui.horizontal_wrapped(|ui| {
         if primary(ui, p, count > 0, "Далее").clicked() {
-            m.new_group.ask_name();
+            press = Some(Press::Next);
         }
         if ui.button("Назад").clicked() {
-            m.group_back();
+            press = Some(Press::Back);
         }
         if ui.button("Отмена").clicked() {
-            m.cancel_group();
+            press = Some(Press::Cancel);
         }
     });
-    match m.contacts.state() {
-        State::Ready => choices(ui, m, p, top),
+    match contacts.state() {
+        State::Ready => choices(ui, scope, contacts, group, p, top),
         State::Failed(error) => {
             ui.colored_label(p.danger, crate::errors::network(error));
             if ui.button("Повторить").clicked() {
-                m.request_contacts();
+                press = Some(Press::Reload);
             }
         }
         State::Idle | State::Loading => {
@@ -139,12 +162,13 @@ fn people(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) {
             });
         }
     }
+    press
 }
 
-fn search(ui: &mut Ui, m: &mut Model) {
+fn search(ui: &mut Ui, contacts: &mut Contacts, group: &mut NewGroup) {
     const SEARCH: &str = "Поиск по имени";
     let response = ui.add(
-        egui::TextEdit::singleline(&mut *m.contacts.query)
+        egui::TextEdit::singleline(&mut *contacts.query)
             .id_salt("new-group-search")
             .hint_text(SEARCH)
             .char_limit(80)
@@ -155,26 +179,32 @@ fn search(ui: &mut Ui, m: &mut Model) {
         .accesskit_node_builder(response.id, |node| node.set_label(SEARCH));
     let entered = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     // Type a part of the name, press Enter, type the next one.
-    if entered && !m.contacts.query.trim().is_empty() && m.contacts.matching() > 0 {
-        let first = m.contacts.row(0);
-        if let Some(row) = first.filter(|row| !m.new_group.is_chosen(row.peer)) {
-            m.new_group.toggle(row.peer, row.name().unwrap_or_default());
+    if entered && !contacts.query.trim().is_empty() && contacts.matching() > 0 {
+        let first = contacts.row(0);
+        if let Some(row) = first.filter(|row| !group.is_chosen(row.peer)) {
+            group.toggle(row.peer, row.name().unwrap_or_default());
         }
-        m.contacts.query = Default::default();
+        contacts.query = Default::default();
     }
-    if entered || m.new_group.take_focus(Focus::Search) {
+    if entered || group.take_focus(Focus::Search) {
         response.request_focus();
     }
 }
 
-fn choices(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) {
-    let count = m.contacts.matching();
+fn choices(
+    ui: &mut Ui,
+    scope: Scope,
+    contacts: &mut Contacts,
+    group: &mut NewGroup,
+    p: Palette,
+    top: f32,
+) {
+    let count = contacts.matching();
     if count == 0 {
         ui.label("Контакты не найдены");
         return;
     }
     let height = height(ui, top);
-    let scope = m.scope;
     let mut clicked = None;
     ScrollArea::vertical()
         .id_salt(("new-group-people", scope))
@@ -183,9 +213,9 @@ fn choices(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) {
         .min_scrolled_height(height)
         .auto_shrink([false, true])
         .show_rows(ui, ROW, count, |ui, range| {
-            for row in range.filter_map(|index| m.contacts.row(index)) {
+            for row in range.filter_map(|index| contacts.row(index)) {
                 let name = row.name().unwrap_or(UNNAMED);
-                let chosen = m.new_group.is_chosen(row.peer);
+                let chosen = group.is_chosen(row.peer);
                 let id = egui::Id::unique(("new-group-person", scope, row.peer));
                 let (r, response) = line(ui, id, row.peer, name, Sense::click(), p, 34.);
                 response.widget_info(|| {
@@ -198,7 +228,7 @@ fn choices(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) {
             }
         });
     if let Some((peer, name)) = clicked {
-        m.new_group.toggle(peer, &name);
+        group.toggle(peer, &name);
     }
 }
 
@@ -280,7 +310,7 @@ fn name(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) -> Option<Choice> {
     {
         field.request_focus();
     }
-    notices(ui, m, p);
+    notices(ui, &m.new_group, p);
     ui.horizontal_wrapped(|ui| {
         if busy {
             ui.spinner();
@@ -308,19 +338,18 @@ fn name(ui: &mut Ui, m: &mut Model, p: Palette, top: f32) -> Option<Choice> {
     if busy {
         ui.weak("Уход со страницы не отменит уже отправленный запрос.");
     }
-    members(ui, m, p, top);
+    members(ui, m.scope, &m.new_group, p, top);
     choice
 }
 
-fn members(ui: &mut Ui, m: &Model, p: Palette, top: f32) {
-    let people = m.new_group.chosen();
+pub(super) fn members(ui: &mut Ui, scope: Scope, group: &NewGroup, p: Palette, top: f32) {
+    let people = group.chosen();
     if people.is_empty() {
         ui.label("Никто не выбран. Вернитесь назад, чтобы выбрать людей.");
         return;
     }
     ui.label(format!("Выбранные люди: {}", people.len()));
     let height = height(ui, top);
-    let scope = m.scope;
     ScrollArea::vertical()
         .id_salt(("new-group-chosen", scope))
         .max_height(height)
@@ -389,43 +418,72 @@ pub fn report(ctx: &egui::Context, m: &mut Model, p: Palette) {
         return;
     };
     let id = egui::Id::unique(("new-group-report", m.scope, report.group));
-    let fresh = ctx.memory(|memory| memory.top_modal_layer().is_none());
-    let frame = egui::Frame::new()
-        .fill(p.surface)
-        .corner_radius(p.round)
-        .inner_margin(14);
-    let dialog = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
-        p.apply(ui);
-        let size = ctx.content_rect().size();
-        ui.set_width((size.x - 70.).clamp(240., 460.));
-        ui.heading("Добавлены не все");
-        ui.label("Группа создана, но этих людей Telegram в неё не добавил:");
-        ScrollArea::vertical()
-            .max_height((size.y - 330.).clamp(65., 350.))
-            .show(ui, |ui| {
-                for (name, person) in &report.people {
-                    let name = if name.is_empty() { UNNAMED } else { name };
-                    ui.strong(name);
-                    if person.premium {
-                        ui.weak("Можно добавить с подпиской Telegram Premium.");
-                    }
-                }
-            });
-        ui.label(
-            "Чаще всего это запрещают настройки приватности. Приглашения этим людям не отправлены.",
-        );
-        let close = p.action(ui, "Понятно", true);
-        if fresh {
-            close.request_focus();
-        }
-        pressed(&close)
+    let people = report.people.iter().map(|(name, person)| {
+        let premium = "Можно добавить с подпиской Telegram Premium.";
+        (name.as_str(), if person.premium { premium } else { "" })
     });
-    // A stray click outside must not hide the only list of these people.
-    if dialog.inner
-        || (dialog.is_top_modal
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
-    {
+    let window = Window {
+        heading: "Добавлены не все",
+        intro: "Группа создана, но этих людей Telegram в неё не добавил:",
+        people: people.collect(),
+        end: "Чаще всего это запрещают настройки приватности. Приглашения этим людям не отправлены.",
+    };
+    if window.show(ctx, id, p, true) {
         m.new_group.close_report();
         ctx.request_repaint();
+    }
+}
+
+/// People who may be missing in a group, each with what is known about it.
+pub(super) struct Window<'a> {
+    pub(super) heading: &'a str,
+    pub(super) intro: &'a str,
+    pub(super) people: Vec<(&'a str, &'a str)>,
+    pub(super) end: &'a str,
+}
+
+impl Window<'_> {
+    /// Over the chats, until it is closed on purpose. Presses made before it
+    /// was `ready` do not count.
+    pub(super) fn show(self, ctx: &egui::Context, id: egui::Id, p: Palette, ready: bool) -> bool {
+        let frame = egui::Frame::new()
+            .fill(p.surface)
+            .corner_radius(p.round)
+            .inner_margin(14);
+        let dialog = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
+            p.apply(ui);
+            let size = ctx.content_rect().size();
+            ui.set_width((size.x - 70.).clamp(240., 460.));
+            ui.heading(self.heading);
+            ui.label(self.intro);
+            ScrollArea::vertical()
+                .max_height((size.y - 330.).clamp(65., 350.))
+                .show(ui, |ui| {
+                    for (name, note) in self.people {
+                        ui.strong(if name.is_empty() { UNNAMED } else { name });
+                        if !note.is_empty() {
+                            ui.weak(note);
+                        }
+                    }
+                });
+            ui.label(self.end);
+            p.action(ui, "Понятно", true)
+        });
+        // A stray click outside must not hide the only list of these people.
+        let escape = |i: &mut egui::InputState| i.consume_key(egui::Modifiers::NONE, Key::Escape);
+        let escaped = dialog.is_top_modal && ctx.input_mut(escape);
+        let closed = ready && (pressed(&dialog.inner) || escaped);
+        // Another window may have been open when this one appeared. The
+        // keyboard comes here as soon as this one is on top, and again after
+        // a stray click or an early Escape: egui drops the focus on both.
+        let greeted = id.with("greeted");
+        let first = !ctx.data(|d| d.get_temp(greeted).unwrap_or(false));
+        if closed {
+            ctx.data_mut(|d| d.remove::<bool>(greeted));
+        } else if dialog.is_top_modal && (first || ctx.memory(|m| m.focused().is_none())) {
+            dialog.inner.request_focus();
+            ctx.data_mut(|d| d.insert_temp(greeted, true));
+        }
+        closed
     }
 }

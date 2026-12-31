@@ -124,8 +124,9 @@ impl Model {
         } else {
             String::from("Часть обновлений пропущена. История обновится при открытии чата.")
         };
+        notice = super::new_group::warned(self.notice.as_deref(), notice);
         let warning = crate::chats::forward::UNCERTAIN;
-        if self.notice.as_deref().is_some_and(|s| s.ends_with(warning)) {
+        if self.notice.as_deref().is_some_and(|s| s.contains(warning)) {
             notice.push(' ');
             notice.push_str(warning);
         }

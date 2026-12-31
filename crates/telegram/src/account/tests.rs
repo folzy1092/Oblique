@@ -1011,6 +1011,7 @@ mod empty_channel;
 mod encrypted;
 mod forward;
 mod group_create;
+mod group_invite;
 mod history_cursor;
 mod mutations;
 mod mute;

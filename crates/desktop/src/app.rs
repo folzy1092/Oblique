@@ -246,10 +246,11 @@ impl App {
         self.overview = Default::default();
         self.model.contacts.leave();
         self.model.new_group.leave();
+        self.model.invite.leave();
         self.page = page;
     }
     fn back(&mut self) {
-        if self.page == Page::Contacts && self.model.group_back() {
+        if self.page == Page::Contacts && (self.model.invite_back() || self.model.group_back()) {
             return;
         }
         let page = if self.model.auth == Auth::Authorized {
@@ -307,10 +308,13 @@ impl App {
     fn reset_slot(&mut self, slot: u64) {
         self.diagnostics = Default::default();
         self.settings.active = slot;
+        let remains = self.model.invite_remains();
         self.model = Model::new(Scope {
             account: AccountId(slot),
             generation: self.model.scope.generation + 1,
         });
+        self.model.error = remains.is_some();
+        self.model.notice = remains;
         self.read_error = false;
         self.go(Page::Login);
     }
@@ -395,6 +399,7 @@ impl App {
             self.model.shot = None;
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            self.model.invite.stop();
         }
         // Do not snapshot the still-editable composer while the worker may
         // already be placing that exact text in the durable outbox.
@@ -403,6 +408,13 @@ impl App {
         {
             self.model
                 .fail("Дождитесь подтверждения отправки и выберите аккаунт ещё раз.");
+            return;
+        }
+        // The next account must not take the place of an unread result.
+        if matches!(action, AfterSave::Switch(_) | AfterSave::Add(_))
+            && let Some(reason) = self.model.invite_unsettled()
+        {
+            self.model.fail(reason);
             return;
         }
         if self.job.is_some()
@@ -582,6 +594,7 @@ impl App {
         crate::chats::forward::cancel(&mut self.model);
         crate::chats::poll::cancel(&mut self.model);
         self.model.drop_group();
+        self.model.drop_invite();
         self.player = Default::default();
         forget_inputs(ctx);
         self.advance_protection(ctx);
@@ -665,10 +678,13 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
+        let remains = self.model.invite_remains();
         self.model = Model::new(Scope {
             account: AccountId(1),
             generation: self.model.scope.generation + 1,
         });
+        self.model.error = remains.is_some();
+        self.model.notice = remains;
         self.proxy.zeroize();
         self.read_error = false;
         self.updates = Default::default();
@@ -764,6 +780,16 @@ impl App {
                     let outcome = crate::model::fixture::group(request, title, people);
                     self.model
                         .ingest(scope, tg::Event::GroupCreation { request, outcome });
+                }
+                Command::InviteToGroup {
+                    request,
+                    ref people,
+                    ref ticket,
+                    ..
+                } if ticket.strong_count() > 0 => {
+                    let outcome = crate::model::fixture::invitation(people);
+                    self.model
+                        .ingest(scope, tg::Event::GroupInvitation { request, outcome });
                 }
                 Command::History { peer, .. } => {
                     let empty = self
@@ -1884,6 +1910,7 @@ impl App {
                     } else if p.action(ui, "Завершить этот сеанс", false).clicked()
                     {
                         self.model.drop_group();
+                        self.model.drop_invite();
                         self.submit(Command::Logout);
                         self.back();
                     }
@@ -2134,6 +2161,11 @@ impl eframe::App for App {
             );
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::contacts::new_group::report(&ctx, &mut self.model, p);
+            crate::contacts::invite::report(&ctx, &mut self.model, p);
+            if let Some(group) = self.model.invite.take_asked() {
+                self.go(Page::Contacts);
+                self.model.invite_to(group);
+            }
             match action {
                 Some(chats::Route::Player) => self.go(Page::Player),
                 Some(chats::Route::Accounts) => self.go(Page::Accounts),
@@ -2226,6 +2258,7 @@ mod tests {
 
     mod account_keys;
     mod contacts;
+    mod invite;
     mod login;
     mod migration_layout;
     mod network;

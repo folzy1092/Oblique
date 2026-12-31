@@ -71,14 +71,14 @@ pub struct Report {
 #[derive(Default)]
 pub struct NewGroup {
     step: Step,
-    focus: Option<Focus>,
-    chosen: Vec<Person>,
+    pub(super) focus: Option<Focus>,
+    pub(super) chosen: Vec<Person>,
     pub title: Zeroizing<String>,
-    trouble: Option<Trouble>,
+    pub(super) trouble: Option<Trouble>,
     /// How many chosen people have left the contact list.
-    gone: usize,
+    pub(super) gone: usize,
     /// The choice has changed by itself since it was last drawn.
-    unseen: bool,
+    pub(super) unseen: bool,
     sending: Option<Sending>,
     /// A request given up after a loss. A late receipt may still settle it.
     lost: Option<u64>,
@@ -87,7 +87,7 @@ pub struct NewGroup {
     ready: Option<PeerId>,
     report: Option<Report>,
     /// The opened group which gets the keyboard back after its report.
-    returning: Option<PeerId>,
+    pub(super) returning: Option<PeerId>,
 }
 
 // The stage and counts only. Neither names nor identifiers.
@@ -228,7 +228,7 @@ impl NewGroup {
     }
 
     /// People who are no longer contacts leave the choice, visibly.
-    fn prune(&mut self, names: &HashMap<PeerId, &str>) {
+    pub(super) fn prune(&mut self, names: &HashMap<PeerId, &str>) {
         if self.busy() {
             return;
         }
@@ -255,6 +255,12 @@ pub(super) fn warned(notice: Option<&str>, mut message: String) -> String {
     if notice.is_some_and(|shown| shown.contains(UNCERTAIN)) && !message.contains(UNCERTAIN) {
         message.push(' ');
         message.push_str(UNCERTAIN);
+    }
+    for line in super::invite::LINES {
+        if notice.is_some_and(|shown| shown.contains(line)) && !message.contains(line) {
+            message.push(' ');
+            message.push_str(line);
+        }
     }
     message
 }
@@ -489,7 +495,7 @@ fn named(chosen: &[Person], missing: Vec<NotAdded>) -> Vec<(Zeroizing<String>, N
 pub fn explain(trouble: Trouble) -> String {
     match trouble {
         Trouble::Full => format!(
-            "За один раз можно выбрать не больше {MAX_GROUP_PEOPLE} человек. Остальных можно добавить позже в другом приложении Telegram."
+            "За один раз можно выбрать не больше {MAX_GROUP_PEOPLE} человек. Остальных можно добавить позже."
         ),
         Trouble::NoName => "Введите название группы.".into(),
         Trouble::Unreachable => "Группа не создана. К отмеченным людям сейчас нельзя обратиться. Уберите их из выбора или обновите контакты.".into(),

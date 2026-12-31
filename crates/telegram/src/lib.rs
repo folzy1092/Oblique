@@ -15,6 +15,7 @@ pub mod dialog_mute;
 mod documents;
 mod forward;
 mod group_create;
+mod group_invite;
 mod groups;
 mod mute;
 mod notify_defaults;
@@ -24,6 +25,7 @@ pub use documents::{Document, DocumentKind};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
 };
+pub use group_invite::{GroupInvitation, InviteRefusal, Invited, SHOWN_MESSAGES, invite_portion};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
@@ -241,6 +243,18 @@ pub enum Command {
         title: String,
         ticket: std::sync::Weak<()>,
     },
+    /// One request of an explicitly confirmed addition: one person for an
+    /// ordinary group, up to 100 for a supergroup. The same ticket covers every
+    /// request of one confirmation, and revoking it stops those not sent yet.
+    InviteToGroup {
+        request: u64,
+        scope: Scope,
+        group: PeerId,
+        people: Vec<PeerId>,
+        /// Show the last messages of an ordinary group to the new member.
+        history: bool,
+        ticket: std::sync::Weak<()>,
+    },
     History {
         peer: PeerId,
         request: u64,
@@ -406,6 +420,11 @@ pub enum Event {
     GroupCreation {
         request: u64,
         outcome: GroupCreation,
+    },
+    /// The only answer to one request which adds people to a group.
+    GroupInvitation {
+        request: u64,
+        outcome: GroupInvitation,
     },
     /// Presentation only. Never changes notification delivery or send options.
     DialogMute {
@@ -849,6 +868,7 @@ impl Telegram {
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -961,6 +981,7 @@ pub enum FailureScope {
     Contacts(u64),
     PeerDialog(u64),
     GroupCreation(u64),
+    GroupInvitation(u64),
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
@@ -1008,6 +1029,10 @@ impl FailureScope {
                 request,
                 outcome: GroupCreation::failed(error),
             },
+            Self::GroupInvitation(request) => Event::GroupInvitation {
+                request,
+                outcome: GroupInvitation::failed(error),
+            },
             Self::Send(peer, request) => Event::SendFailed {
                 peer,
                 request,
@@ -1031,6 +1056,7 @@ impl Command {
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
             Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
+            Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -1070,6 +1096,13 @@ impl Command {
                 title,
                 ..
             } => *request > 0 && group_create::valid(people, title),
+            Self::InviteToGroup {
+                request,
+                group,
+                people,
+                history,
+                ..
+            } => *request > 0 && group_invite::valid(*group, people, *history),
             Self::SubmitPassword(pass) => (1..=1024).contains(&pass.len()),
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
