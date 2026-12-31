@@ -364,14 +364,31 @@ pub(crate) fn fixture_ids(model: &Model, pane: u8, peer: PeerId) -> Option<Vec<M
     )
 }
 
-/// Queue the initial read only after the actual physical pane is selected.
-/// A dismissed bar stays dismissed until the logical chat key changes.
-pub(crate) fn auto_load(ui: &Ui, model: &mut Model, p: Palette, pane: Pane, visible: bool) {
-    let visible = visible && !super::global_search::privacy_lost(ui.ctx());
-    if let Some(key) = current_key(model, p.streamer, pane, visible) {
+/// The App owns automatic network work, after it has painted its physical
+/// panes and applied any navigation/modal changes. A reusable pane renderer
+/// only displays state and handles explicit input; drawing it is not itself
+/// authority to issue an automatic lookup.
+pub(crate) fn auto_load_drawn(
+    ctx: &egui::Context,
+    model: &mut Model,
+    streamer: Streamer,
+    allowed: bool,
+) {
+    if !allowed || super::global_search::privacy_lost(ctx) {
+        close_all(model);
+        return;
+    }
+    let visible = [
+        model.drawn[0].is_some() && model.drawn[0] == model.primary,
+        model.drawn[1].is_some() && model.drawn[1] == model.secondary,
+    ];
+    let keys = current_keys(model, streamer, visible);
+    let demands = model.pinned_bars.reconcile(keys);
+    queue_all(model, demands);
+    for key in keys.into_iter().flatten() {
         let demands = model.pinned_bars.auto_open(key, true);
         if !demands.is_empty() {
-            model.pinned_bars.note_width(key, viewport_width(ui.ctx()));
+            model.pinned_bars.note_width(key, viewport_width(ctx));
             queue_all(model, demands);
         }
     }

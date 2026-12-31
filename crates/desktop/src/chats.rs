@@ -2315,7 +2315,6 @@ fn pane(
             } else {
                 m.primary == Some(peer)
             };
-            pinned_bar::auto_load(ui, m, p, pane, visible);
             let mut bars = std::mem::take(&mut m.pinned_bars);
             let demands = pinned_bar::panel(ui, m, p, &mut bars, pane, visible);
             m.pinned_bars = bars;

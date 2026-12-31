@@ -2881,6 +2881,13 @@ impl eframe::App for App {
         crate::chats::poll::revoke(&mut self.model);
         self.ask_about_chats(&ctx);
         self.sync_inline_copy(&ctx);
+        let pin_visible = self.photo_can_show(&ctx) && !self.photo_viewer.is_open();
+        crate::chats::pinned_bar::auto_load_drawn(
+            &ctx,
+            &mut self.model,
+            self.settings.theme.streamer,
+            pin_visible,
+        );
         self.tell_drawn(&ctx);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {

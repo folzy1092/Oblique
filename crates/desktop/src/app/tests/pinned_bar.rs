@@ -262,3 +262,43 @@ fn connection_repair_revokes_pending_pin_without_discarding_the_chat() {
     );
     assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
 }
+
+#[test]
+fn loaded_pin_header_is_revoked_on_repair_and_reloaded_only_after_chat_proof() {
+    use crate::chats::pinned_bar::{self, Pane};
+    let (_dir, mut lab) = fixture();
+    for _ in 0..3 {
+        lab.draw(vec![]);
+    }
+    let peer = PeerId(1);
+    let streamer = lab.app.settings.theme.streamer;
+    let key = pinned_bar::current_key(&lab.app.model, streamer, Pane::Primary, true).unwrap();
+    assert!(lab.app.model.pinned_bars.panel_visible(key));
+    let before = lab.app.model.timelines[&peer].rows.len();
+    let dialogs = lab.app.model.dialogs.clone();
+    lab.app.receive(&lab.ctx, tg::Event::Repairing);
+    assert!(lab.app.model.shows_chats() && !lab.app.model.online());
+    assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
+    assert_eq!(lab.app.model.timelines[&peer].rows.len(), before);
+    assert!(toolbar(&mut lab, Pane::Primary).is_none());
+    lab.app
+        .receive(&lab.ctx, tg::Event::Auth(tg::Auth::Authorized));
+    assert!(lab.app.model.waits(peer).is_some());
+    assert!(toolbar(&mut lab, Pane::Primary).is_none());
+    assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
+    lab.app.receive(
+        &lab.ctx,
+        tg::Event::Dialogs {
+            archived: false,
+            dialogs,
+            more: false,
+        },
+    );
+    assert!(lab.app.model.waits(peer).is_none());
+    for _ in 0..5 {
+        lab.draw(vec![]);
+    }
+    let key = pinned_bar::current_key(&lab.app.model, streamer, Pane::Primary, true).unwrap();
+    assert!(lab.app.model.pinned_bars.is_open(Pane::Primary));
+    assert!(lab.app.model.pinned_bars.panel_visible(key));
+}
