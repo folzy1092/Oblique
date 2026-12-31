@@ -33,18 +33,30 @@ fn no_copy(out: &egui::FullOutput) {
 }
 fn label(lab: &mut Lab, text: &str) -> Pos2 {
     let start = Instant::now();
+    let mut previous: Option<Pos2> = None;
     loop {
         let out = lab.draw(vec![]);
         no_copy(&out);
-        if let Some(pos) = out.shapes.iter().find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == text => {
-                let pos = crate::text_layout_bounds(t).center();
-                s.clip_rect.contains(pos).then_some(pos)
-            }
-            _ => None,
-        }) {
+        let current = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == text => {
+                    let pos = crate::text_layout_bounds(t).center();
+                    s.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.y.total_cmp(&b.y));
+        // The pin header also has a «Далее» button above the history,
+        // and it can appear after the first frame. Use the lower stable
+        // label in the actual message body, not the header or stale geometry.
+        if let Some(pos) = current
+            && previous.is_some_and(|old| old.distance(pos) < 0.5)
+        {
             return pos;
         }
+        previous = current;
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "missing label {text}"

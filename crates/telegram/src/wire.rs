@@ -49,6 +49,7 @@ pub(crate) enum FileRefusal {
     Elsewhere,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CheckedReadError {
     Transport(Failure),
     Payload(Failure),
