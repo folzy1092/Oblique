@@ -35,11 +35,14 @@ fn alphabet(c: char) -> Option<u8> {
         '\u{561}'..='\u{587}' => 3,
         '\u{5d0}'..='\u{5ea}' => 4,
         '\u{621}'..='\u{63a}' | '\u{641}'..='\u{64a}' => 5,
-        'ٹ' | 'پ' | 'چ' | 'ڈ' | 'ڑ' | 'ژ' | 'ک' | 'گ' | 'ں' | 'ھ' | 'ہ' | 'ی' | 'ے' => {
+        'ٹ' | 'پ' | 'چ' | 'ڈ' | 'ڑ' | 'ژ' | 'ک' | 'گ' | 'ں' | 'ھ' | 'ہ' | 'ی' | 'ے' | 'ۃ' => {
             5
         }
+        // A zero is like a dot, and a one like a bar.
+        '\u{670}' | '\u{6f2}'..='\u{6f9}' => 5,
         // The vowels of Hindi and Thai are not letters by themselves.
         '\u{901}' | '\u{902}' | '\u{905}'..='\u{939}' | '\u{93c}' | '\u{93e}'..='\u{94d}' => 6,
+        '\u{967}'..='\u{96f}' | '\u{972}' => 6,
         '\u{e01}'..='\u{e2e}' | '\u{e30}'..='\u{e3a}' | '\u{e40}'..='\u{e4e}' => 7,
         '\u{10d0}'..='\u{10f0}' => 8,
         '\u{ac00}'..='\u{d7a3}' => 9,
@@ -53,8 +56,9 @@ fn alphabet(c: char) -> Option<u8> {
 /// Whether nobody takes a letter in front of an address for a sign.
 pub(crate) fn letter(c: char) -> bool {
     let small = || c.to_lowercase().all(|c| alphabet(c).is_some());
-    // Words from the west and the middle of Europe.
-    let accent = matches!(c, '\u{c0}'..='\u{17f}') && c.is_alphabetic();
+    // Words from the west and the middle of Europe, and from Vietnam.
+    let accent = matches!(c, '\u{c0}'..='\u{17f}' | 'ơ' | 'Ơ' | 'ư' | 'Ư' | '\u{1ea0}'..='\u{1ef9}')
+        && c.is_alphabetic();
     c.is_ascii_digit() || accent || small()
 }
 
@@ -71,23 +75,31 @@ fn written(named: &str, host: &str) -> bool {
     let typed = named.rsplit('@').next().unwrap_or(named);
     let typed = typed.split(':').next().unwrap_or(typed);
     let lower = typed.to_lowercase();
-    !typed.split('.').any(two_faced) && (lower == host || lower == idna::domain_to_unicode(host).0)
+    !reads_twice(typed) && (lower == host || lower == idna::domain_to_unicode(host).0)
+}
+
+/// The last part is one of the known countries, whose names differ in more
+/// than these two letters.
+fn reads_twice(host: &str) -> bool {
+    let parts = host.rsplit_once('.').map_or(host, |(parts, _)| parts);
+    parts.split('.').any(two_faced)
 }
 
 /// A capital I and a small l look the same. The other letters say which of
 /// them a person reads.
 fn two_faced(label: &str) -> bool {
+    // The one known name with a capital I among small letters.
+    if label == "LinkedIn" {
+        return false;
+    }
     let small = |c: char| c.is_lowercase();
-    // Hardly a word has an l before an n, but LinkedIn has an I there.
-    let inside = label.split('I').skip(1);
-    let among_small = label.contains(small)
-        && inside
-            .enumerate()
-            .any(|(i, rest)| (i > 0 || !label.starts_with('I')) && !rest.starts_with('n'));
-    // Before a consonant everybody reads an I, as in Instagram.
+    let among_small = label.contains(small) && label.chars().skip(1).any(|c| c == 'I');
+    // Before most consonants everybody reads an I, as in Instagram, and no
+    // word begins with "ln", but Lnk and lnkd stand for a link.
     let first = label
         .strip_prefix('I')
-        .is_some_and(|rest| rest.starts_with(['a', 'e', 'i', 'o', 'u', 'y']));
+        .is_some_and(|rest| rest.starts_with(['a', 'e', 'i', 'l', 'o', 'u', 'y']))
+        || label.starts_with("ln") && !label.starts_with("lnk");
     let among_capital = label.contains('l')
         && label.contains(char::is_uppercase)
         && !label.contains(|c| c != 'l' && small(c));
@@ -169,7 +181,7 @@ impl Address {
             return None;
         }
         let url = Url::parse(&format!("mailto:{name}@{host}")).ok()?;
-        Self::short(url, host.split('.').any(two_faced))
+        Self::short(url, reads_twice(host) || name.split('.').any(two_faced))
     }
 
     fn short(mut url: Url, doubtful: bool) -> Option<Self> {
@@ -403,6 +415,10 @@ mod tests {
             "https://银行.中国\u{4e28}登录.例子.中国/",
             // Letters of two alphabets.
             "https://сбербαнк.рф/",
+            "https://globaInews.ca/login",
+            "viInius.lt",
+            "https://Iloydsbank.com/",
+            "https://lnstagram.com/login",
             "https://bank.example=login.example.org/",
         ] {
             assert!(page(text).unwrap().1, "{text}");
@@ -426,6 +442,10 @@ mod tests {
             "https://Instagram.com/a",
             "https://IBM.com/",
             "https://www.LinkedIn.com/in/a",
+            "https://lnkd.in/a",
+            "https://Allegro.Pl/",
+            "https://ॲप२.भारत/",
+            "https://شبکه۳.ایران/",
             "https://ПРИМЕР.РУС/",
             "https://қазақ.қаз/",
             "https://ПРИМЕР.РФ/",
@@ -484,8 +504,15 @@ mod tests {
             assert_eq!(mail(text), None, "{text}");
         }
         let doubtful = |text| Address::mail(text).unwrap().doubtful;
-        assert!(doubtful("support@paypaI.com") && doubtful("a@Iinkedin.com"));
-        assert!(!doubtful("Igor.I@Example.ORG"));
+        for text in [
+            "support@paypaI.com",
+            "a@Iinkedin.com",
+            "office@koeIn.de",
+            "aIice@example.org",
+        ] {
+            assert!(doubtful(text), "{text}");
+        }
+        assert!(!doubtful("Igor.I@Example.ORG") && !doubtful("Info@Onet.Pl"));
         let site = Address::mail("support@paypaI.com").unwrap().site();
         assert_eq!(site.as_deref(), Some("paypai.com"));
         assert_eq!(Address::mail("a@b.org").unwrap().site(), None);
