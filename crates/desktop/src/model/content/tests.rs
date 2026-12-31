@@ -562,24 +562,43 @@ fn a_page_after_a_gap_keeps_the_limits_of_a_live_edit() {
     );
     assert!(loaded(&m, 6) == &edit);
     assert_eq!(state(&m, PEER).0, "Фотография");
+}
 
-    // An edited caption is not taken for the same row with another attachment.
-    m.ingest(m.scope, Event::HistoryReset { peer: Some(PEER) });
-    let request = m.timelines[&PEER].history_request;
-    edit.extra = Extra::default();
-    live(&mut m, edit.clone());
-    let page = row(6, Kind::Gif);
-    m.ingest(
-        m.scope,
-        Event::History {
-            peer: PEER,
-            request,
-            head: Some(MessageId(6)),
-            next: None,
-            messages: vec![page],
-        },
-    );
-    assert!(loaded(&m, 6).extra.kind == Kind::Gif);
+#[cfg(feature = "lab")]
+#[test]
+fn an_older_page_does_not_bring_back_the_photograph_before_an_edit() {
+    let mut m = setup();
+    let mut edit = row(6, Kind::Photo);
+    edit.edited = true;
+    // A page which knows no edit is older than one. Between two edits the
+    // page decides.
+    for (edited, shown) in [(false, Kind::Photo), (true, Kind::Gif)] {
+        m.ingest(m.scope, Event::HistoryReset { peer: Some(PEER) });
+        let request = m.timelines[&PEER].history_request;
+        edit.extra = Extra {
+            protected: true,
+            picture: Some(oblique_telegram::Picture::lab(800, 600, &[], false)),
+            ..row(6, Kind::Photo).extra
+        };
+        live(&mut m, edit.clone());
+        let mut page = row(6, Kind::Gif);
+        page.edited = edited;
+        page.extra.expires = Some(i32::MAX);
+        m.ingest(
+            m.scope,
+            Event::History {
+                peer: PEER,
+                request,
+                head: Some(MessageId(6)),
+                next: None,
+                messages: vec![page],
+            },
+        );
+        let row = loaded(&m, 6);
+        assert!(row.extra.kind == shown);
+        assert_eq!(row.extra.picture.is_some(), shown == Kind::Photo);
+        assert!(row.extra.protected && row.extra.expires == Some(i32::MAX));
+    }
 }
 
 #[test]

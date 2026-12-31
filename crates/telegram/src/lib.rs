@@ -44,6 +44,10 @@ pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
 mod outbox;
 mod peer_dialog;
+mod picture;
+pub use picture::{
+    LoadedPicture, MAX_PICTURE_SIDE, PhotoId, Picture, PictureFailure, PictureFile, WantedPicture,
+};
 pub mod people_search;
 // The independently tested contract includes unsupported types and future
 // adapters; this first vertical deliberately admits only ordinary polls.
@@ -712,6 +716,12 @@ pub enum Event {
         ticket: std::sync::Weak<()>,
         bytes: Zeroizing<Vec<u8>>,
     },
+    /// The end of one of the pictures asked for with `Telegram::want`.
+    Picture {
+        photo: PhotoId,
+        file: PictureFile,
+        result: Result<LoadedPicture, PictureFailure>,
+    },
     /// Only this file. Another command may have started in the meantime.
     DownloadFailed {
         request: u64,
@@ -960,6 +970,7 @@ pub struct Telegram {
     history_seen: u64,
     login: account::LoginControl,
     shown: Arc<watch::Sender<profile::Shown>>,
+    wanted: Arc<watch::Sender<Vec<WantedPicture>>>,
     link: Arc<watch::Sender<Link>>,
     clock: ServerClock,
     cancelling: AtomicUsize,
@@ -1022,6 +1033,7 @@ impl Telegram {
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
         let shown = actor.shown.clone();
+        let wanted = actor.wanted.clone();
         let link = actor.link.clone();
         let clock = actor.clock.clone();
         let worker = std::thread::Builder::new()
@@ -1053,6 +1065,7 @@ impl Telegram {
             history_seen: 0,
             login,
             shown,
+            wanted,
             link,
             clock,
             cancelling: AtomicUsize::new(0),
@@ -1071,6 +1084,16 @@ impl Telegram {
         if scope == self.scope {
             self.shown
                 .send_if_modified(|shown| std::mem::replace(shown, chats) != chats);
+        }
+    }
+
+    /// The pictures on the screen which are not sharp yet, the most important
+    /// first. The list takes the place of the last one: whatever is no longer
+    /// in it is not loaded any more.
+    pub fn want(&self, scope: Scope, pictures: Vec<WantedPicture>) {
+        if scope == self.scope {
+            self.wanted
+                .send_if_modified(|wanted| std::mem::replace(wanted, pictures) != *wanted);
         }
     }
 

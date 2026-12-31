@@ -276,6 +276,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            self.model.previews = Default::default();
             self.model.typing.clear();
             self.model.profile.forget();
             crate::chats::shot::cancel(&mut self.model);
@@ -757,9 +758,21 @@ impl App {
         ctx.request_repaint();
     }
     /// Only visits of people on the screen may wake the window.
-    fn tell_drawn(&self) {
+    /// The photographs on the screen are loaded, and no others.
+    fn tell_drawn(&mut self, ctx: &egui::Context) {
+        let pictures = if self.unseen(ctx) {
+            Vec::new()
+        } else {
+            self.model.loads.wanted(ctx)
+        };
+        #[cfg(feature = "lab")]
+        if self.startup.lab && !pictures.is_empty() {
+            self.model.stand_loads(&pictures);
+            ctx.request_repaint();
+        }
         if let Some(client) = &self.client {
             client.show(self.model.scope, self.model.drawn);
+            client.want(self.model.scope, pictures);
         }
     }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
@@ -1624,6 +1637,12 @@ impl App {
                 "Показывать секунды в сообщениях",
             )
             .changed();
+        let mut load = !self.settings.photos_by_hand;
+        dirty |= ui
+            .checkbox(&mut load, "Загружать фотографии автоматически")
+            .on_hover_text("Иначе фотография загрузится после щелчка по ней.")
+            .changed();
+        self.settings.photos_by_hand = !load;
         ui.collapsing("Ввод и правки", |ui| {
             dirty |= crate::chat_keys::enter::controls(ui, &mut self.settings.enter_sends);
             dirty |= ui
@@ -2215,6 +2234,7 @@ impl eframe::App for App {
         if let Some(wait) = self.model.expire() {
             ctx.request_repaint_after(wait);
         }
+        self.model.previews.tidy();
         if self.model.stale_passes > 0 {
             // egui forgets the text of a row at the start of the second pass
             // without it. A hidden window has no pass unless it asks for one.
@@ -2222,6 +2242,8 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
+        let unseen = self.unseen(ctx);
+        self.model.loads.tidy(ctx, unseen);
         if let Some(account) = account {
             account.apply(self, ctx);
         }
@@ -2238,8 +2260,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
+        self.model.loads.begin(&ctx);
         if self.pending.is_some() || self.protection.is_some() || self.joining {
-            self.tell_drawn();
+            self.tell_drawn(&ctx);
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
             egui::CentralPanel::default().show(ui, |ui| {
@@ -2248,7 +2271,7 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
-            self.tell_drawn();
+            self.tell_drawn(&ctx);
             self.shield_ui(ui, action);
             return;
         }
@@ -2508,7 +2531,7 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.ask_about_chats(&ctx);
-        self.tell_drawn();
+        self.tell_drawn(&ctx);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             self.submit(command);

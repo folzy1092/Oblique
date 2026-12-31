@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a message takes in the history, before anything of it is painted.
-use super::{Palette, bubbles, content, markers, message_clock, reaction_counts};
+use super::{Palette, bubbles, content, markers, message_clock, photo, reaction_counts};
 use crate::{heights, model::Timeline};
-use eframe::egui::{FontId, Galley, Ui, Vec2, vec2};
+use eframe::egui::{FontId, Galley, Rect, Ui, Vec2, vec2};
 use oblique_telegram::{MessageId, PeerId};
 use std::sync::Arc;
 
@@ -33,6 +33,10 @@ pub(super) struct Row {
     pub heading: Option<Arc<Galley>>,
     pub name: Option<Arc<Galley>>,
     pub text: Arc<Galley>,
+    /// From the upper edge of the bubble.
+    pub text_top: f32,
+    /// From its upper left corner.
+    pub picture: Option<Rect>,
     pub stamp: Arc<Galley>,
     /// The bubble or the line, below the heading and the gap.
     pub size: Vec2,
@@ -76,10 +80,29 @@ impl Rows<'_> {
             self.bubble_width - space
         };
         let text = content::layout(ui, message, colors, &p, limit);
-        let name = bubbles::name(ui, message, upper.joined, self.bubble_width - 26., &p);
+        let named = |width| bubbles::name(ui, message, upper.joined, width - 26., &p);
+        let mut name = named(self.bubble_width);
         let name_size = name.as_ref().map_or(Vec2::ZERO, |n| n.size());
+        let mut text_top = name_size.y + 9.;
+        let mut picture = None;
         let size = if service {
             text.size() + content::PILL
+        } else if let Some(shown) = photo::of(message) {
+            // As in MawGram, only the caption makes the picture wider, with
+            // more than one line up to the whole room. A name is cut instead.
+            let (caption, wide) = match (message.text.is_empty(), text.rows.len()) {
+                (true, _) => (0., 0.),
+                (false, 1) => (text.size().y, text.size().x + space),
+                (false, _) => (text.size().y, self.bubble_width),
+            };
+            let bubble = (caption > 0. || name.is_some()).then_some(wide);
+            let area = photo::area(shown.size(), self.bubble_width, stamp.size().x, bubble);
+            let place = photo::place(message, area, name_size.y, caption);
+            (text_top, picture) = (place.text, Some(place.picture));
+            if name_size.x > area.x - 26. {
+                name = named(area.x);
+            }
+            place.size
         } else {
             vec2(
                 (text.size().x + space)
@@ -108,6 +131,8 @@ impl Rows<'_> {
             heading,
             name,
             text,
+            text_top,
+            picture,
             stamp,
             size,
             inset,

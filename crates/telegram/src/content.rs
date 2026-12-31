@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a row says about a message besides its text: the kind of an attachment
 //! or a service line. MawGram 005e8da8, data/data_media_types.cpp (the names in
-//! the chat list) and history/history_item.cpp (the service lines). No bytes,
-//! file references or addresses for a request leave the worker with it.
-use crate::{Document, Failure, Message, MessageId, TextKind, authors, chats};
+//! the chat list) and history/history_item.cpp (the service lines). The window
+//! can read no file references or addresses for a request in it, and no bytes
+//! besides the tiny preview of a photograph.
+use crate::{Document, Failure, Message, MessageId, Picture, TextKind, authors, chats, picture};
 use grammers_client::tl::{enums as e, types as t};
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 /// People named by one service line. A larger number only counts the others.
 const NAMED: usize = 5;
@@ -22,6 +23,8 @@ pub struct Extra {
     pub expires: Option<i32>,
     /// An own message that the server has sent at a chosen time.
     pub scheduled: bool,
+    /// Only with `Kind::Photo`, and only if its shape is known.
+    pub picture: Option<Arc<Picture>>,
     pub delivery: crate::Delivery,
 }
 
@@ -261,7 +264,8 @@ impl Kind {
 impl Extra {
     /// What it adds to the size of a row in memory.
     pub fn heap_bytes(&self) -> usize {
-        self.kind.details().len()
+        let picture = self.picture.as_ref().map_or(0, |p| p.heap_bytes());
+        self.kind.details().len() + picture
     }
 }
 
@@ -386,6 +390,14 @@ fn unavailable(m: &t::Message) -> bool {
     };
     let reasons = m.restriction_reason.as_deref();
     reasons.is_some_and(|list| list.is_empty() || list.iter().any(closes))
+}
+
+/// Not for everyone. MawGram shows such media behind a spoiler until the person
+/// turns that off for the account.
+fn sensitive(m: &t::Message) -> bool {
+    let reasons = m.restriction_reason.iter().flatten();
+    let mut names = reasons.map(|e::RestrictionReason::Reason(r)| r.reason.as_str());
+    names.any(|name| name == "sensitive")
 }
 
 fn once(m: &t::Message) -> bool {
@@ -566,11 +578,16 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
     let limits = Restriction::of(m);
     let kind = kind(m);
     let text = !limits.withheld && !matches!(kind, Kind::Unsupported) && m.message.len() <= TEXT;
+    let picture = match (&kind, &m.media) {
+        (Kind::Photo, Some(e::MessageMedia::Photo(photo))) => picture::of(photo, sensitive(m)),
+        _ => None,
+    };
     let extra = Extra {
         kind,
         protected: limits.protected || limits.withheld,
         expires: expires(m.date, m.ttl_period),
         scheduled: m.out && m.from_scheduled,
+        picture,
         delivery: Default::default(),
     };
     (extra, text)

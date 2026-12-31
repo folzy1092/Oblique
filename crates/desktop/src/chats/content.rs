@@ -2,6 +2,7 @@
 //! Rows which are more than a text: a line that names the attachment above its
 //! caption, and a service line in the middle of the chat. MawGram 005e8da8,
 //! history/view/history_view_service_message.cpp.
+use super::photo;
 use crate::{
     streamer,
     theme::{Bubble, Palette},
@@ -63,7 +64,7 @@ pub(super) fn found(row: &Message) -> String {
 }
 
 /// The whole row in words.
-fn label(row: &Message) -> String {
+pub(super) fn label(row: &Message) -> String {
     join(line(row).into_owned(), row)
 }
 
@@ -94,7 +95,11 @@ pub(super) fn layout(
     } else {
         colors.stamp
     };
-    let (line, whole) = (line(row).len(), label(row));
+    // A picture speaks for itself, only its caption is a text.
+    let (line, whole) = match photo::of(row) {
+        Some(_) => (0, row.text.clone()),
+        None => (line(row).len(), label(row)),
+    };
     let mut job = LayoutJob::default();
     job.wrap.max_width = width.max(70.);
     for (part, ink) in [(&whole[..line], own), (&whole[line..], colors.text)] {

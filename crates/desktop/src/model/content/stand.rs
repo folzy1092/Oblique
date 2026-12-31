@@ -2,14 +2,55 @@
 //! The rows of one group of the offline stand, one for most kinds.
 use oblique_telegram::{
     Kind::{self, *},
-    Message, ServerClock, TextKind,
+    LoadedPicture, Message, Picture, PictureFile, ServerClock, TextKind, WantedPicture,
 };
 use std::time::Instant;
+
+/// Previews of drawn hills under a low sun, 40x30 and 24x40.
+const WIDE: &[u8] = &[
+    1, 30, 40, 181, 69, 35, 186, 198, 187, 152, 224, 84, 17, 93, 171, 201, 180, 141, 160, 244, 53,
+    151, 33, 191, 58, 69, 138, 93, 141, 183, 118, 56, 162, 159, 230, 29, 155, 113, 237, 154, 92,
+    160, 228, 71, 69, 45, 20, 114, 143, 152, 202, 146, 70, 145, 183, 57, 201, 166, 211, 50, 104,
+    201, 173, 238, 114, 151, 98, 188, 219, 25, 14, 11, 17, 208, 250, 212, 70, 230, 83, 38, 253,
+    216, 246, 237, 85, 242, 104, 201, 163, 65, 243, 51, 74, 27, 180, 126, 31, 229, 111, 210, 138,
+    205, 201, 162, 149, 144, 249, 217,
+];
+const HIGH: &[u8] = &[
+    1, 40, 24, 181, 69, 0, 134, 25, 4, 17, 237, 69, 97, 99, 162, 225, 69, 75, 6, 55, 28, 245, 237,
+    69, 22, 19, 157, 140, 155, 121, 204, 45, 234, 167, 168, 173, 21, 33, 148, 50, 156, 131, 222,
+    178, 106, 104, 46, 26, 18, 70, 50, 167, 181, 110, 227, 115, 8, 202, 198, 131, 16, 170, 75, 16,
+    0, 238, 104, 172, 201, 102, 121, 91, 44, 120, 236, 7, 65, 69, 28, 163, 115, 33, 220, 104, 220,
+    104, 162, 139, 153, 134, 227, 69, 20, 81, 112, 63,
+];
 
 /// No server names its time here, and a timer needs one.
 pub(in crate::model) fn start(clock: &ServerClock) {
     let now = jiff::Timestamp::now().as_second();
     clock.set(now.try_into().unwrap_or(i32::MAX), Instant::now());
+}
+
+/// There is no network here, so the stand draws the pictures itself: the same
+/// hills as in the previews.
+pub(in crate::model) fn load(wanted: &WantedPicture) -> Option<LoadedPicture> {
+    let (w, h) = (wanted.file.width, wanted.file.height);
+    let image = image::RgbImage::from_fn(w.into(), h.into(), |x, y| {
+        let (x, y) = (x as f32 / f32::from(w), y as f32 / f32::from(h));
+        let ground = 0.72 + 0.06 * (x * 9.).sin();
+        let hills = 0.55 + 0.1 * (x * 5. + 1.).sin();
+        let sun = ((x - 0.7).powi(2) + ((y - 0.38) * f32::from(h) / f32::from(w)).powi(2)).sqrt();
+        image::Rgb(if y > ground {
+            [26, 56, 56]
+        } else if y > hills {
+            [52, 70, 88]
+        } else if sun < 0.05 {
+            [255, 228, 176]
+        } else {
+            [250, (170. - 40. * y) as u8, (80. + 120. * y) as u8]
+        })
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Jpeg).ok()?;
+    Some(LoadedPicture::lab(bytes.into_inner()))
 }
 
 /// Replaces the last rows. One of them stays only for a minute.
@@ -18,6 +59,8 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
     let kinds = [
         service("Анна создаёт группу «Поход выходного дня»"),
         service("Анна добавляет в группу: Борис, Вера"),
+        Photo,
+        Photo,
         Photo,
         Voice { seconds: 12 },
         Sticker {
@@ -43,6 +86,16 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
             name: "Хор – Лето".into(),
         },
     ];
+    let picture = |id, (w, h): (u16, u16), preview, spoiler| {
+        let file = PictureFile::lab(b'x', w, h, 1);
+        Picture::lab_with_files(id, (w, h), preview, spoiler, &[file])
+    };
+    let mut pictures = [
+        picture(1, (1280, 960), WIDE, false),
+        picture(2, (720, 1200), HIGH, false),
+        picture(3, (300, 225), WIDE, true),
+    ]
+    .into_iter();
     let start = rows.len() - kinds.len();
     for (row, kind) in rows[start..].iter_mut().zip(kinds) {
         row.edited = false;
@@ -50,7 +103,12 @@ pub(in crate::model) fn mix(rows: &mut [Message], clock: &ServerClock) {
         row.text.clear();
         match kind {
             Service(_) => row.byline = Default::default(),
-            Photo => row.text.push_str("Встречаемся здесь"),
+            Photo => {
+                row.extra.picture = pictures.next();
+                if pictures.len() == 2 {
+                    row.text.push_str("Встречаемся здесь");
+                }
+            }
             _ => (),
         }
         row.extra.kind = kind;

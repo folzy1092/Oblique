@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Non-interactive decorations for the active composer and visible history.
 use crate::{message_shot, theme::Palette};
-use eframe::egui::{self, Align2, FontId, Galley, Margin, Rect, Stroke, Ui, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Galley, Margin, Painter, Pos2, Rect, Stroke, Ui, pos2, vec2,
+};
 use std::sync::Arc;
 
 pub(crate) const TEXT_LIMIT: usize = 4096;
@@ -71,30 +73,45 @@ pub(super) fn paint_count(ui: &Ui, frame: Rect, editor: egui::Id, draft: &str, p
 pub(super) fn paint_stamp(ui: &Ui, bubble: Rect, stamp: Arc<Galley>, p: Palette) {
     // Always measure the original text stamp for wrapping and row heights.
     // Switching to a pencil only affects the final paint of an edited row.
-    let painter = ui.painter_at(bubble);
     let right = pos2(bubble.right() - 11., bubble.bottom() - 23.);
-    if p.edited_icon
-        && let Some(clock) = stamp.text().strip_prefix(EDITED)
-    {
+    self::stamp(&ui.painter_at(bubble), right, stamp, p.edited_icon, p.muted);
+}
+
+/// The pencil and the gap after it.
+const PENCIL: f32 = 14.;
+
+/// How much less room the pencil takes than the word for an edited message.
+pub(super) fn narrower(painter: &Painter, stamp: &Galley, icon: bool) -> f32 {
+    let Some(clock) = stamp.text().strip_prefix(EDITED).filter(|_| icon) else {
+        return 0.;
+    };
+    let font = FontId::proportional(11.5);
+    let clock = painter.layout_no_wrap(clock.to_owned(), font, Color32::WHITE);
+    (stamp.size().x - clock.size().x - PENCIL).max(0.)
+}
+
+pub(super) fn stamp(painter: &Painter, right: Pos2, stamp: Arc<Galley>, icon: bool, ink: Color32) {
+    if icon && let Some(clock) = stamp.text().strip_prefix(EDITED) {
         let bounds = painter.text(
             right,
             Align2::RIGHT_TOP,
             clock,
             FontId::proportional(11.5),
-            p.muted,
+            ink,
         );
         // A small vector pencil avoids emoji substitution and missing glyphs.
         let center = bounds.left_center() - vec2(8.5, 0.);
         let point = |[x, y]: [f32; 2]| center + vec2(x, y);
         painter.add(egui::Shape::convex_polygon(
             message_shot::PENCIL.map(point).to_vec(),
-            p.muted,
+            ink,
             Stroke::NONE,
         ));
         let (ends, width) = message_shot::ERASER;
-        painter.line_segment(ends.map(point), Stroke::new(width, p.muted));
+        painter.line_segment(ends.map(point), Stroke::new(width, ink));
     } else {
-        painter.galley(right - vec2(stamp.size().x, 0.), stamp, p.muted);
+        let origin = right - vec2(stamp.size().x, 0.);
+        painter.galley_with_override_text_color(origin, stamp, ink);
     }
 }
 

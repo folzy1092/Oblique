@@ -18,6 +18,7 @@ pub(crate) mod message_link;
 mod mute_menu;
 pub(crate) mod older;
 mod pending;
+pub(crate) mod photo;
 pub(crate) mod poll;
 mod presence;
 mod reaction_counts;
@@ -1138,6 +1139,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut last = None;
     let mut reply = None;
     let mut clicked = None;
+    let mut press = None;
+    // Such a click only closes it.
+    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
@@ -1259,6 +1263,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 heading,
                 name,
                 text: galley,
+                text_top,
+                picture,
                 stamp,
                 size,
                 inset,
@@ -1315,6 +1321,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if message.counts() && !t.restore {
                 last = Some(message.id);
             }
+            let place = picture.map(|rect| rect.translate(bubble.min.to_vec2()));
+            let (mut sharp, mut state) = (None, photo::State::default());
+            if let (Some(rect), Some(picture)) = (place, photo::of(message)) {
+                if veiled {
+                    m.loads.hide(picture);
+                } else if rect.intersect(visible).is_positive() {
+                    // Not while only its long caption is on the screen.
+                    let row = (peer, message.id);
+                    (sharp, state) = m.loads.draw(ui.ctx(), row, picture, rect.size());
+                }
+            }
             let response = ui.interact(
                 bubble,
                 ui.scope_id().with(("message", m.scope, peer, message.id)),
@@ -1324,17 +1341,24 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 // Every row names its author here, not only the first one.
                 let author = message.byline.author.as_ref();
                 let text = if veiled {
-                    "Скрытое сообщение"
+                    "Скрытое сообщение".to_owned()
                 } else {
-                    galley.text()
+                    content::label(message)
+                };
+                let text = match (state.word, state.hint) {
+                    (Some(word), Some(hint)) => format!("{text}. {word}. {hint}"),
+                    (Some(word), None) => format!("{text}. {word}"),
+                    (None, Some(hint)) => format!("{text}. {hint}"),
+                    (None, None) => text,
                 };
                 let label = match author.filter(|a| !a.name.trim().is_empty()) {
-                    Some(_) if p.streamer.authors() => text.to_owned(),
+                    Some(_) if p.streamer.authors() => text,
                     Some(author) => format!("{}: {text}", author.name),
-                    None => text.to_owned(),
+                    None => text,
                 };
                 egui::WidgetInfo::labeled(
-                    if message.document.is_some()
+                    if state.action.is_some()
+                        || message.document.is_some()
                         || message.text_kind == oblique_telegram::TextKind::Poll
                     {
                         egui::Role::Button
@@ -1345,6 +1369,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     label,
                 )
             });
+            let hovered = response.hovered();
+            let response = match state.hint {
+                Some(hint) => response.on_hover_text(hint),
+                None => response,
+            };
             if let Some(strip) = &reactions {
                 ui.ctx().accesskit_node_builder(response.id, |node| {
                     node.set_description(strip.description(message.edited));
@@ -1436,7 +1465,18 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     ui.close();
                 }
             });
-            if response.clicked_by(egui::PointerButton::Primary)
+            let pressed = response.interact_pointer_pos();
+            let on_picture = place
+                .zip(pressed)
+                .is_none_or(|(rect, at)| rect.contains(at));
+            if let Some(action) = state.action
+                && response.clicked()
+                && on_picture
+                && !menu
+                && let Some(picture) = photo::of(message)
+            {
+                press = Some((picture.id(), (peer, message.id), action));
+            } else if response.clicked_by(egui::PointerButton::Primary)
                 && message.text_kind != oblique_telegram::TextKind::Poll
             {
                 clicked = Some((index, response));
@@ -1452,27 +1492,45 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 );
                 continue;
             }
-            bubbles::shape(message, joined, edge.joined, p.bubble_radius, theme).paint(
-                ui.painter(),
-                bubble,
-                colors,
-                (highlighted == Some(message.id.0)).then_some(p.primary),
-            );
+            let highlight = (highlighted == Some(message.id.0)).then_some(p.primary);
+            let shape = bubbles::shape(message, joined, edge.joined, p.bubble_radius, theme);
             let painter = ui.painter_at(bubble);
-            let origin = bubble.min + vec2(13., 9.);
-            let below = name.as_ref().map_or(0., |n| n.size().y);
-            if let Some(name) = name {
-                painter.galley(origin, name, colors.text);
-            }
-            let origin = origin + vec2(0., below);
-            if veiled {
-                streamer::lines(&painter, origin, &galley, colors.text);
+            if let (Some(rect), Some(picture)) = (place, photo::of(message)) {
+                let framed = photo::Framed {
+                    picture,
+                    rect,
+                    bubble,
+                    shape,
+                    colors,
+                    highlight,
+                    veiled,
+                    sharp,
+                    word: state.word,
+                };
+                framed.paint(ui.painter(), &mut m.previews, &p);
+                // The time covers the picture only when somebody looks for it.
+                let last = index + 1 == n && message.outgoing;
+                if photo::ends(message) && (last || hovered) {
+                    photo::paint_stamp(&painter, rect, stamp.clone(), p.edited_icon);
+                }
             } else {
+                shape.paint(ui.painter(), bubble, colors, highlight);
+            }
+            if let Some(name) = name {
+                painter.galley(bubble.min + vec2(13., 9.), name, colors.text);
+            }
+            let origin = bubble.min + vec2(13., text_top);
+            let words = picture.is_none() || !message.text.is_empty();
+            if words && veiled {
+                streamer::lines(&painter, origin, &galley, colors.text);
+            } else if words {
                 painter.galley(origin, galley, colors.text);
             }
-            let mut stamp_palette = p;
-            stamp_palette.muted = colors.stamp;
-            indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
+            if !photo::ends(message) {
+                let mut stamp_palette = p;
+                stamp_palette.muted = colors.stamp;
+                indicators::paint_stamp(ui, bubble, stamp, stamp_palette);
+            }
         }
         ui.set_height(t.heights.top(n));
     });
@@ -1506,6 +1564,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = open_poll {
         poll::begin(m, peer, id);
+    }
+    if let Some((photo, row, action)) = press {
+        m.loads.click(photo, row, action);
+        ui.ctx().request_repaint();
     }
     if let Some((index, response)) = clicked {
         double_click::handle(m, peer, index, &response, theme);
@@ -1937,8 +1999,10 @@ pub fn render(
         });
         false
     });
+    m.previews.begin();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
+    m.loads.by_hand = s.photos_by_hand;
     if let Some(wait) = m.settle_profile(s.profile, ui.input(|i| i.time)) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(wait));

@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Loads the pictures on the screen beside the commands of the account. All
+//! answers come through one connection, so a command can wait for the parts on
+//! their way, and only for these. No trouble with a picture ends the
+//! connection. Only from the home data centre: another one needs an
+//! authorization there.
+use super::{PhotoId, Picture, PictureFile};
+use crate::{
+    Event, Failure, MessageId, PeerId, chats,
+    wire::{Courier, FileRefusal, RpcFailure},
+};
+use grammers_client::tl::{Identifiable, enums as e, functions as f, types as t};
+use grammers_session::{Session, types::PeerKind};
+use std::{
+    cell::Cell,
+    future::{Future, pending, poll_fn},
+    ops::Deref,
+    pin::Pin,
+    rc::Rc,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    time::{Instant, sleep_until},
+};
+use zeroize::Zeroizing;
+
+/// At a time. An answer to a command waits for at most this many parts.
+const LOADING: usize = 2;
+/// Loaded or being loaded, and not yet taken by the window.
+const AHEAD: usize = 4;
+/// As in MawGram. Offsets and lengths are multiples of it.
+const PART: usize = 128 * 1024;
+/// Until the connection has shown that it is fast enough: with 64 kbit/s two
+/// parts of the usual size take longer than the account waits for an answer.
+const FIRST: usize = 32 * 1024;
+/// A whole part within this time lets the parts grow.
+const QUICK: Duration = Duration::from_secs(1);
+/// A part which takes longer makes them small again.
+const SLOW: Duration = Duration::from_secs(5);
+/// During a longer wait the window hears that it goes on later.
+const LONG: Duration = Duration::from_secs(5);
+/// After this time without an answer a picture which nobody sees loses its
+/// place. Its answer can still come, so only `LOADING` places are given away.
+const LOST: Duration = Duration::from_secs(10);
+/// After this time no answer is expected any more.
+const GONE: Duration = Duration::from_secs(60);
+const FILE: u32 = f::upload::GetFile::CONSTRUCTOR_ID;
+/// The methods whose waits concern the pictures.
+pub(crate) const METHODS: [u32; 3] = [
+    FILE,
+    f::messages::GetMessages::CONSTRUCTOR_ID,
+    f::channels::GetMessages::CONSTRUCTOR_ID,
+];
+/// A window shows fewer. The rest of a longer list is not looked at.
+const LIST: usize = 64;
+
+/// A picture on the screen, and the message which shows it.
+#[derive(Clone)]
+pub struct WantedPicture {
+    pub peer: PeerId,
+    pub message: MessageId,
+    pub picture: Arc<Picture>,
+    pub file: PictureFile,
+    /// How often the window has been told about this picture. It is loaded
+    /// again only with another number.
+    pub answers: u32,
+}
+
+impl WantedPicture {
+    fn key(&self) -> Key {
+        (self.picture.id(), self.file, self.answers)
+    }
+}
+
+impl PartialEq for WantedPicture {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+type Key = (PhotoId, PictureFile, u32);
+
+/// A whole JPEG file. No other one is loaded in its place while it exists, so
+/// take the bytes out of the event soon.
+pub struct LoadedPicture {
+    bytes: Zeroizing<Vec<u8>>,
+    _room: Option<OwnedSemaphorePermit>,
+}
+
+impl LoadedPicture {
+    #[cfg(feature = "lab")]
+    pub fn lab(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            _room: None,
+        }
+    }
+
+    pub fn take(mut self) -> Zeroizing<Vec<u8>> {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl Deref for LoadedPicture {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureFailure {
+    /// The network or the server. A later try can succeed.
+    Later,
+    /// Telegram demands a wait of so many seconds. Then it can be loaded.
+    Wait(u32),
+    /// Telegram does not give this file, or it is not what it should be.
+    Gone,
+    /// It is kept in another data centre, where Oblique does not sign in.
+    Elsewhere,
+}
+
+enum Trouble {
+    Failed(PictureFailure),
+    Expired,
+    /// It has left the list, or the server demands a wait. Nobody is told.
+    Stopped,
+}
+
+impl From<PictureFailure> for Trouble {
+    fn from(failure: PictureFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+impl From<RpcFailure> for Trouble {
+    fn from(error: RpcFailure) -> Self {
+        Self::Failed(match error {
+            RpcFailure::File(FileRefusal::Expired) => return Self::Expired,
+            RpcFailure::File(FileRefusal::Elsewhere) => PictureFailure::Elsewhere,
+            RpcFailure::Other(Failure::FloodWait(_)) => return Self::Stopped,
+            RpcFailure::Other(Failure::Denied) => PictureFailure::Gone,
+            // A refused session: see `Shared::learn`.
+            _ => PictureFailure::Later,
+        })
+    }
+}
+
+type Work = Pin<Box<dyn Future<Output = Result<Zeroizing<Vec<u8>>, Trouble>>>>;
+
+struct Running {
+    key: Key,
+    room: OwnedSemaphorePermit,
+    work: Work,
+    /// It has left the list. The request on its way keeps this place, because
+    /// its answer still comes through the connection. No other one follows.
+    stop: Rc<Cell<bool>>,
+    /// When it has left the list.
+    left: Option<Instant>,
+}
+
+pub(crate) struct Lane {
+    wanted: watch::Receiver<Vec<WantedPicture>>,
+    events: mpsc::Sender<Event>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    room: Arc<Semaphore>,
+    courier: Option<Courier>,
+    running: Vec<Running>,
+    /// Without a place, and since when. Their answers still take time on the
+    /// connection, and one of them can demand a wait.
+    lost: Vec<(Instant, Work)>,
+    /// Told to the window, which has not yet taken them from its list.
+    told: Vec<Key>,
+    ready: Option<Event>,
+    /// The size of the parts on this connection.
+    pace: Rc<Cell<usize>>,
+}
+
+impl Lane {
+    pub(crate) fn new(
+        wanted: &watch::Sender<Vec<WantedPicture>>,
+        events: mpsc::Sender<Event>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        Self {
+            wanted: wanted.subscribe(),
+            events,
+            wake,
+            room: Arc::new(Semaphore::new(AHEAD)),
+            courier: None,
+            running: Vec::new(),
+            lost: Vec::new(),
+            told: Vec::new(),
+            ready: None,
+            pace: Default::default(),
+        }
+    }
+
+    /// Before each round of the account. None without a signed-in connection:
+    /// whatever has been begun on the last one is forgotten.
+    pub(crate) fn attach(&mut self, courier: Option<impl FnOnce() -> Courier>) {
+        match courier {
+            Some(courier) if self.courier.is_none() => {
+                self.courier = Some(courier());
+                self.pace = Rc::new(Cell::new(FIRST));
+            }
+            Some(_) => (),
+            None => {
+                self.courier = None;
+                self.running.clear();
+                self.lost.clear();
+                self.told.clear();
+                self.ready = None;
+            }
+        }
+    }
+
+    /// Do `work`, and load pictures while it waits.
+    pub(crate) async fn beside<T>(&mut self, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut work => return done,
+                _ = self.step() => (),
+            }
+        }
+    }
+
+    /// Everything begun here is kept in `self`, so it may be dropped halfway.
+    async fn step(&mut self) {
+        if self.ready.is_some() {
+            let Ok(place) = self.events.reserve().await else {
+                return pending().await;
+            };
+            place.send(self.ready.take().expect("checked above"));
+            if let Some(wake) = &self.wake {
+                wake();
+            }
+            return;
+        }
+        // The server has demanded a wait for files.
+        let paused = self.courier.as_ref().and_then(|c| c.ready_at(FILE));
+        self.start(paused.is_some());
+        let next = self.next();
+        if let Some(until) = paused
+            && let rest = until - Instant::now()
+            && rest > LONG
+            && let Some(want) = next
+        {
+            let rest = rest.as_secs().saturating_add(1);
+            let wait = PictureFailure::Wait(rest.try_into().unwrap_or(u32::MAX));
+            self.tell(want.key(), Err(wait));
+            return;
+        }
+        let open = next.is_some();
+        // Something could be loaded if the window took what is ready.
+        let short = open && self.running.len() < LOADING;
+        let room = self.room.clone();
+        let lost = self.running.iter().filter_map(|one| one.left).min();
+        let lost = lost.filter(|_| self.lost.len() < LOADING);
+        let gone = self.lost.iter().map(|(since, _)| *since + GONE).min();
+        tokio::select! {
+            changed = self.wanted.changed() => if changed.is_err() {
+                // The window has gone. The account ends in a moment.
+                pending().await
+            },
+            (index, result) = finished(&mut self.running) => self.finish(index, result),
+            _ = until(paused), if open && paused.is_some() => (),
+            _ = until(lost.map(|left| left + LOST)) => (),
+            _ = until(gone) => (),
+            _ = answered(&mut self.lost) => (),
+            _ = room.acquire(), if short && paused.is_none() => (),
+        }
+    }
+
+    fn next(&self) -> Option<WantedPicture> {
+        self.courier.as_ref()?;
+        let busy = |key: Key| self.told.contains(&key) || self.running.iter().any(|r| r.key == key);
+        let wanted = self.wanted.borrow();
+        let next = wanted.iter().take(LIST).find(|w| !busy(w.key()));
+        next.cloned()
+    }
+
+    fn start(&mut self, paused: bool) {
+        {
+            let wanted = self.wanted.borrow_and_update();
+            let listed = |key: &Key| wanted.iter().take(LIST).any(|w| w.key() == *key);
+            self.told.retain(listed);
+            for one in &mut self.running {
+                let stop = !listed(&one.key);
+                one.stop.set(stop);
+                one.left = one.left.filter(|_| stop).or(stop.then(Instant::now));
+            }
+        }
+        self.lost.retain(|(since, _)| since.elapsed() < GONE);
+        let lost = |one: &Running| one.left.is_some_and(|left| left.elapsed() >= LOST);
+        while self.lost.len() < LOADING
+            && let Some(index) = self.running.iter().position(lost)
+        {
+            // Whatever takes so long is not fast.
+            self.pace.set(FIRST);
+            let work = self.running.swap_remove(index).work;
+            self.lost.push((Instant::now(), work));
+        }
+        while !paused
+            && self.running.len() < LOADING
+            && let Some(want) = self.next()
+            && let Some(courier) = self.courier.clone()
+            && let Ok(room) = self.room.clone().try_acquire_owned()
+        {
+            let stop = Rc::new(Cell::new(false));
+            let order = Order {
+                courier,
+                want,
+                stop: stop.clone(),
+                pace: self.pace.clone(),
+            };
+            self.running.push(Running {
+                key: order.want.key(),
+                room,
+                work: Box::pin(order.load()),
+                stop,
+                left: None,
+            });
+        }
+    }
+
+    fn finish(&mut self, index: usize, result: Result<Zeroizing<Vec<u8>>, Trouble>) {
+        let Running { key, room, .. } = self.running.swap_remove(index);
+        let result = match result {
+            Ok(bytes) => Ok(LoadedPicture {
+                bytes,
+                _room: Some(room),
+            }),
+            // If it is still in the list, it begins again.
+            Err(Trouble::Stopped) => return,
+            Err(Trouble::Failed(failure)) => Err(failure),
+            Err(Trouble::Expired) => Err(PictureFailure::Gone),
+        };
+        self.tell(key, result);
+    }
+
+    fn tell(&mut self, key: Key, result: Result<LoadedPicture, PictureFailure>) {
+        self.told.push(key);
+        let (photo, file, _) = key;
+        self.ready = Some(Event::Picture {
+            photo,
+            file,
+            result,
+        });
+    }
+}
+
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(time) => sleep_until(time).await,
+        None => pending().await,
+    }
+}
+
+/// One of them has got its answer, or its request has failed.
+async fn answered(lost: &mut Vec<(Instant, Work)>) {
+    poll_fn(|cx| {
+        let before = lost.len();
+        lost.retain_mut(|(_, work)| work.as_mut().poll(cx).is_pending());
+        match lost.len() < before {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    })
+    .await
+}
+
+async fn finished(running: &mut [Running]) -> (usize, Result<Zeroizing<Vec<u8>>, Trouble>) {
+    poll_fn(|cx| {
+        for (index, one) in running.iter_mut().enumerate() {
+            if let Poll::Ready(result) = one.work.as_mut().poll(cx) {
+                return Poll::Ready((index, result));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// One picture to load.
+struct Order {
+    courier: Courier,
+    want: WantedPicture,
+    stop: Rc<Cell<bool>>,
+    pace: Rc<Cell<usize>>,
+}
+
+impl Order {
+    async fn load(self) -> Result<Zeroizing<Vec<u8>>, Trouble> {
+        match self.fetch().await {
+            Err(Trouble::Expired) if self.stop.get() => Err(Trouble::Stopped),
+            Err(Trouble::Expired) => {
+                self.renew().await?;
+                self.fetch().await
+            }
+            done => done,
+        }
+    }
+
+    async fn fetch(&self) -> Result<Zeroizing<Vec<u8>>, Trouble> {
+        let Self { courier, want, .. } = self;
+        let source = want.picture.source.as_ref().ok_or(PictureFailure::Gone)?;
+        let home = courier.session.home_dc_id();
+        if home.map_err(|_| PictureFailure::Later)? != source.dc {
+            return Err(PictureFailure::Elsewhere.into());
+        }
+        let size = want.file.size();
+        let mut bytes = Zeroizing::new(Vec::with_capacity(size));
+        while bytes.len() < size {
+            if self.stop.get() {
+                return Err(Trouble::Stopped);
+            }
+            // The offset has to be a multiple of the length.
+            let part = match self.pace.get() {
+                part if bytes.len().is_multiple_of(part) => part,
+                _ => FIRST,
+            };
+            let request = f::upload::GetFile {
+                precise: false,
+                // Then the server answers with the file and not with the
+                // address of a cache for popular ones.
+                cdn_supported: false,
+                location: t::InputPhotoFileLocation {
+                    id: want.picture.id.0,
+                    access_hash: source.access_hash,
+                    file_reference: source.reference().clone(),
+                    thumb_size: char::from(want.file.letter).into(),
+                }
+                .into(),
+                offset: bytes.len() as i64,
+                limit: part as i32,
+            };
+            let start = Instant::now();
+            let answer = courier.ask(&request).await;
+            let time = start.elapsed();
+            if time > SLOW {
+                self.pace.set(FIRST);
+            }
+            let e::upload::File::File(answer) = answer? else {
+                return Err(PictureFailure::Gone.into());
+            };
+            let answer = Zeroizing::new(answer.bytes);
+            if answer.len() != part.min(size - bytes.len()) {
+                return Err(PictureFailure::Gone.into());
+            }
+            bytes.extend_from_slice(&answer);
+            if answer.len() == part && time < QUICK {
+                self.pace.set(PART);
+            }
+        }
+        // The type which the server names is not looked at, as in MawGram.
+        if !bytes.starts_with(b"\xff\xd8\xff") {
+            return Err(PictureFailure::Gone.into());
+        }
+        Ok(bytes)
+    }
+
+    /// Read the message again. It must still show this photograph openly.
+    async fn renew(&self) -> Result<(), Trouble> {
+        let Self { courier, want, .. } = self;
+        let source = want.picture.source.as_ref().ok_or(PictureFailure::Gone)?;
+        let peer = grammers_session::types::PeerId::from_bot_api_dialog_id(want.peer.0);
+        let peer = peer.ok_or(PictureFailure::Gone)?;
+        let channel = peer.kind() == PeerKind::Channel;
+        let id = vec![t::InputMessageId { id: want.message.0 }.into()];
+        let answer = if channel {
+            let known = courier.session.peer_ref(peer).await;
+            let known = known.map_err(|_| PictureFailure::Later)?;
+            let channel = known.ok_or(PictureFailure::Gone)?.into();
+            courier.ask(&f::channels::GetMessages { channel, id }).await
+        } else {
+            courier.ask(&f::messages::GetMessages { id }).await
+        };
+        let rows = match answer {
+            Ok(e::messages::Messages::Messages(batch)) => batch.messages,
+            Ok(e::messages::Messages::Slice(batch)) => batch.messages,
+            Ok(e::messages::Messages::ChannelMessages(batch)) => batch.messages,
+            Ok(e::messages::Messages::NotModified(_)) => Vec::new(),
+            // This wait does not concern the pictures with a good reference.
+            Err(RpcFailure::Other(Failure::FloodWait(seconds))) => {
+                return Err(PictureFailure::Wait(seconds).into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let fresh = rows
+            .into_iter()
+            .filter_map(|raw| chats::project(raw, None).ok()?)
+            .find(|row| row.id == want.message && row.peer == want.peer)
+            .and_then(|row| row.extra.picture.clone())
+            .filter(|picture| picture.id == want.picture.id);
+        let fresh = fresh.as_ref().and_then(|picture| picture.source.as_ref());
+        let reference = fresh.ok_or(PictureFailure::Gone)?.reference().clone();
+        let mut known = source.reference();
+        if *known == reference {
+            return Err(PictureFailure::Gone.into());
+        }
+        *known = reference;
+        Ok(())
+    }
+}
