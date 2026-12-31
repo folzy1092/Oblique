@@ -387,6 +387,26 @@ Oblique хранит загруженные фотографии только в
 Если есть новые сообщения, вместо точки отображается их количество.
 В автономном стенде пример с точкой есть у диалога «Кирилл».
 
+## Поиск по сообщениям во всех чатах
+
+Кнопка «Поиск по сообщениям» над списком ищет слова сразу во всех чатах
+аккаунта, в том числе в тех, которых ещё нет в списке. Запрос уходит в Telegram
+только по Enter или кнопке «Найти», а пока вы пишете, ничего не отправляется.
+Чаты из архива участвуют в поиске, если открыт архив.
+
+В результатах видны название чата, автор в группе, дата и текст вокруг
+найденного слова. Щелчок открывает чат на этом сообщении. С клавиатуры
+результат выбирают стрелки вверх и вниз, а открывает Enter. Результаты остаются
+рядом, пока вы читаете. Поиск и открытие результата ничего не отмечают
+прочитанным. Следующие сообщения загружает кнопка в конце, всего не больше
+1000 за один запрос. Спойлеры в результатах закрыты, одноразовых сообщений
+и отправленных по расписанию там нет. Публичные каналы и чаты, в которых вас
+нет, Oblique так не ищет.
+
+Запрос и результаты хранятся только в памяти. Oblique стирает их при
+блокировке, в режиме стримера, при сворачивании окна или уходе в трей, при
+переходе на другую страницу, смене аккаунта и потере соединения.
+
 ## Папки
 
 Папки Telegram появляются вкладками над списком чатов, в том же порядке, что и
@@ -633,7 +653,9 @@ Oblique этот файл не откроют. **Экспортировать н
 Скрытые вложения и опросы не открываются, а снимок скрытого сообщения сделать нельзя.
 Чтобы переслать сообщение в чат со скрытым именем, сначала выключите режим.
 
-Режим меняет только показ. Поле ввода, поисковый запрос, текст открытой правки, сведения
+Поиск по сообщениям во всех чатах в этом режиме закрыт, а его запрос и результаты стёрты.
+
+Режим меняет только показ. Поле ввода, запрос поиска внутри чата, текст открытой правки, сведения
 об аккаунтах и скопированный текст остаются видимыми. Oblique пока не отличает
 ботов от людей и не поддерживает исключения для отдельных чатов. Пункт
 «Не показывать окно на записи экрана» просит об этом систему в Windows и macOS.
@@ -909,6 +931,20 @@ The query matches titles and previews in the current folder's loaded
 dialogs. Use **Ещё диалоги** at the end of the list when available to
 load another page. A chat which the list has not reached yet appears in it by
 itself when a new message arrives there or the chat is pinned.
+
+**Поиск по сообщениям** above the list looks for words in the messages of all
+chats, also of those which the list has not reached. The words go to Telegram
+only on Enter or with **Найти**, never while you write. Archived chats take part
+while the archive is open. Each result shows its chat, the author in a group, the
+date and the text around the word. A click opens the chat at this message, and
+Up, Down and Enter do the same from the keyboard. The results stay beside the
+chat while you read. Neither the search nor an opened result marks anything as
+read. A button at the end loads more, up to 1000 messages for one query.
+Spoilers stay closed, and messages which can be seen once or were sent on a
+schedule are left out. Public channels and chats without you are not searched.
+The words and the results are kept in memory only. A lock, streamer mode, a
+minimised window, the tray, another page, another account and a lost connection
+erase them.
 
 **Блокировать автоматически** in Settings locks the profile after 1 minute,
 5 minutes, 1 hour or 5 hours without input in this window. It is off until

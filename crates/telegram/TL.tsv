@@ -1521,7 +1521,7 @@ layer	kind	symbol	id	consumer
 233	type	messages.searchCounter	e844ebff	binding only
 233	rpc	messages.searchCustomEmoji	2c11c0d7	binding only
 233	rpc	messages.searchEmojiStickerSets	92b4494c	binding only
-233	rpc	messages.searchGlobal	6126a43c	binding only
+233	rpc	messages.searchGlobal	6126a43c	global_search.rs
 233	type	messages.searchResultsCalendar	147ee23c	binding only
 233	type	messages.searchResultsPositions	53b22baf	binding only
 233	rpc	messages.searchSentMedia	107e31a0	binding only

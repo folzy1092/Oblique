@@ -80,6 +80,9 @@
 * Если собеседник запретил копировать сообщения, Oblique узнаёт об этом сразу
   после открытия чата.
 * В списке чатов видно время последнего сообщения, а в группах и имя автора.
+* «Поиск по сообщениям» находит слова во всех чатах аккаунта, а не только
+  в загруженных. Результат открывает чат на найденном сообщении. Запрос уходит
+  в Telegram только по Enter или кнопке «Найти».
 * Над полем ввода видно, на какое сообщение вы отвечаете. Раньше там был
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
@@ -120,6 +123,9 @@ The line above the message field names the answered message instead of its numbe
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.
+**Поиск по сообщениям** finds words in all chats of the account, not only in
+the loaded ones, and opens the chat at the message. The words go to Telegram only
+on Enter or with the button.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account
