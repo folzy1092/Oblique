@@ -308,8 +308,47 @@ pub(crate) fn fixture_ids(model: &Model, pane: u8, peer: PeerId) -> Option<Vec<M
     )
 }
 
+/// Explicit pin entry belongs to the existing chat heading, never a new row.
+/// Reserve the same compact toolbar slot when denied to avoid shifting the
+/// other actions as privacy changes, but expose no interactive widget.
+pub(crate) fn toolbar(ui: &mut Ui, model: &mut Model, p: Palette, pane: Pane, visible: bool) {
+    let visible = visible && !super::global_search::privacy_lost(ui.ctx());
+    let key = current_key(model, p.streamer, pane, visible);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.remove::<egui::Pos2>(toolbar_test_id(pane)));
+    if let Some(key) = key {
+        let open = model.pinned_bars.is_open(pane);
+        let response = super::icon(ui, super::Glyph::Pin, "Закреплённые сообщения", open, p);
+        #[cfg(test)]
+        if !open {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(toolbar_test_id(pane), response.rect.center()));
+        }
+        if fresh_read_click(response) {
+            let demands = if open {
+                model.pinned_bars.close(pane).into_iter().collect()
+            } else {
+                let demands = model.pinned_bars.open(key, true);
+                model.pinned_bars.note_width(key, viewport_width(ui.ctx()));
+                demands
+            };
+            for demand in demands {
+                dispatch(ui.ctx(), model, p.streamer, demand, visible);
+            }
+            ui.ctx().request_repaint();
+        }
+    } else {
+        ui.allocate_space(egui::vec2(36., 36.));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn toolbar_test_id(pane: Pane) -> egui::Id {
+    egui::Id::new(("pinned-bar-toolbar-test", pane.wire()))
+}
+
 /// Call in the actual visible pane after its heading, before history layout.
-/// The closed state has one explicit entry. Paint, updates, reconnects and
+/// Closed state consumes no height. Paint, updates, reconnects and
 /// switching selection never issue ReadPins. A caller submits returned
 /// demand only under its exact scope/pane. Root also reconciles both panes
 /// before poll and closes all on sticky window/lock/streamer boundaries.
@@ -332,13 +371,6 @@ pub(crate) fn panel(
         return demands;
     }
     if !bars.is_open(pane) {
-        let button = egui::Button::new("Закреплённые сообщения")
-            .fill(p.panel)
-            .corner_radius(p.round);
-        if fresh_read_click(ui.add(button)) {
-            demands.extend(bars.open(key, true));
-            bars.note_width(key, viewport_width(ui.ctx()));
-        }
         return demands;
     }
 
@@ -519,7 +551,7 @@ mod tests {
             height
         };
         let before = draw(&m, &mut bars);
-        assert!(before > 0.0);
+        assert_eq!(before, 0.0, "closed pins must not change history height");
         // Link request waits in the background, not in a modal. Do not shift
         // history hit targets underneath the user's next click while waiting.
         super::super::message_link::begin(&ctx, &mut m, PeerId(1), MessageId(2));
@@ -527,6 +559,15 @@ mod tests {
         assert_eq!(draw(&m, &mut bars), before);
         super::super::message_link::cancel(&mut m);
         assert_eq!(draw(&m, &mut bars), before);
+        let mut hidden = p;
+        hidden.streamer.set(crate::streamer::MODE, true);
+        let mut height = -1.0;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let start = ui.cursor().min.y;
+            assert!(panel(ui, &m, hidden, &mut bars, Pane::Primary, true).is_empty());
+            height = ui.cursor().min.y - start;
+        });
+        assert_eq!(height, before, "streamer mode must not move history rows");
     }
 
     #[test]
