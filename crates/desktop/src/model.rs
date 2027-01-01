@@ -40,6 +40,7 @@ pub(crate) use reconnect::Reconnect as KeptChoices;
 mod retention;
 #[cfg(test)]
 mod scaling;
+pub(crate) mod stored_forward;
 #[cfg(test)]
 mod type_ahead;
 mod unread_recovery;
@@ -118,6 +119,8 @@ pub struct Pending {
     pub id: i64,
     pub text: String,
     pub reply_to: Option<MessageId>,
+    /// Then there is no text.
+    pub forward: Option<stored_forward::StoredForward>,
 }
 
 #[derive(Default)]
@@ -418,6 +421,8 @@ pub struct Model {
     pub details: Option<(PeerId, eframe::egui::Id)>,
     pub save_document: Option<crate::attachment::Save>,
     pub forward: Option<crate::chats::forward::Forward>,
+    /// Their answers may still come.
+    pub(crate) forwards_closed: Vec<crate::chats::forward::Closed>,
     pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
@@ -440,7 +445,7 @@ pub struct Model {
     first_page: bool,
     pub qr: Option<QrImage>,
     /// What chats inherit, as far as this connection knows.
-    notify_defaults: NotifyDefaults,
+    pub(crate) notify_defaults: NotifyDefaults,
     notify_asked: bool,
     /// After a refusal: when to ask again, and how often it was refused.
     notify_retry: (Option<Instant>, u8),
@@ -542,6 +547,7 @@ impl Model {
             details: None,
             save_document: None,
             forward: None,
+            forwards_closed: vec![],
             message_link: None,
             shot: None,
             poll: None,
@@ -1101,7 +1107,6 @@ impl Model {
     }
     fn fail_action(&mut self, message: impl Into<String>) {
         self.connection_failure = None;
-        crate::chats::forward::cancel(self);
         crate::chats::shot::cancel(self);
         let mut message = message.into();
         if let Some(left) = crate::attachment::abandon(self) {
@@ -1147,6 +1152,17 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
+    /// The same doubt in other words, and only once.
+    pub(crate) fn reword(&mut self, advice: &str, other: &str) {
+        let Some(shown) = &mut self.notice else {
+            return;
+        };
+        if shown.contains(other) {
+            self.drop_advice(advice);
+        } else {
+            *shown = shown.replace(advice, other);
+        }
+    }
     /// Another attempt gets a notice of its own, so this one goes together with
     /// its reason. What is still in doubt stays.
     pub(crate) fn drop_notice(&mut self, text: &str) {
@@ -1157,8 +1173,11 @@ impl Model {
             self.drop_advice(text);
         }
     }
-    const DOUBTS: [&str; 18] = [
+    const DOUBTS: [&str; 21] = [
         crate::chats::forward::UNCERTAIN,
+        crate::chats::forward::WAITING,
+        crate::chats::forward::EARLIER,
+        crate::chats::forward::EARLIER_WAITING,
         crate::chats::removal::LEAVE_UNKNOWN,
         crate::chats::removal::DELETE_UNKNOWN,
         crate::chats::removal::REST_LEFT,
@@ -1224,18 +1243,20 @@ impl Model {
     }
     pub(crate) fn enqueue_forward(
         &mut self,
-        source: Message,
+        source: PeerId,
+        rows: Vec<oblique_telegram::Seen>,
         destination: PeerId,
-        silent: bool,
+        options: oblique_telegram::ForwardOptions,
         ticket: std::sync::Weak<()>,
     ) -> u64 {
         self.next_request += 1;
         let request = self.next_request;
         self.commands.push(Command::Forward {
             request,
-            source: Box::new(source),
+            source,
+            rows,
             destination,
-            silent,
+            options,
             ticket,
         });
         request
@@ -1607,6 +1628,7 @@ impl Model {
             id: random_id,
             text,
             reply_to,
+            forward: None,
         });
     }
 
@@ -1726,6 +1748,7 @@ impl Model {
                     self.sync_delayed = false;
                     self.muting.clear();
                     self.marking.clear();
+                    let asked = crate::chats::forward::close(self);
                     crate::chats::forward::cancel(self);
                     crate::chats::question::cancel(self);
                     crate::chats::poll::cancel(self);
@@ -1735,6 +1758,9 @@ impl Model {
                         && auth == Auth::Offline
                     {
                         self.fail_notice(left);
+                    }
+                    if asked && auth == Auth::Offline {
+                        self.fail_notice(crate::chats::forward::CUT_OFF);
                     }
                     self.typing.clear();
                     if auth == Auth::Offline {
@@ -1996,6 +2022,15 @@ impl Model {
             }
             // Only for the notifications.
             Event::Elsewhere(_) => (),
+            // The worker also answers for what a break has left in its queue.
+            Event::Forwarded { request, outcome } => {
+                crate::chats::forward::finished(self, request, outcome)
+            }
+            Event::ForwardLine {
+                random_id,
+                left,
+                outcome,
+            } => self.forward_line(random_id, left, outcome),
             _ if self.auth != Auth::Authorized => (),
             Event::Presence(changes) => return self.profile.told(changes),
             Event::Profile {
@@ -2086,6 +2121,7 @@ impl Model {
                     self.folders.plan.wanted.clear();
                 }
                 self.append_dialogs(archived, dialogs, more);
+                self.forwards_told();
                 self.folder_page_read(archived);
                 self.reader
                     .read(archived, self.pages[usize::from(archived)]);
@@ -2345,9 +2381,6 @@ impl Model {
                     self.reorder();
                 }
             }
-            Event::Forwarded { request, result } => {
-                crate::chats::forward::finished(self, request, result)
-            }
             Event::MessageLink { request, result } => {
                 crate::chats::message_link::finished(self, request, result)
             }
@@ -2513,8 +2546,16 @@ impl Model {
                     let peer = self.pending.remove(i).peer;
                     // It had moved its chat up.
                     self.folders.order.outdated.insert(peer);
+                    self.forward_settled();
                 }
             }
+            Event::ForwardPending {
+                request,
+                peer,
+                random_id,
+                left,
+                options,
+            } => self.forward_pending(request, peer, random_id, left, options),
         }
         self.revoke_stale();
     }

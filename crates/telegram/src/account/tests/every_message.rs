@@ -17,14 +17,14 @@ fn row(m: t::Message) -> Message {
     chats::project(m.into(), None).unwrap().unwrap()
 }
 
-fn with(media: M) -> t::Message {
+pub(super) fn with(media: M) -> t::Message {
     let mut m = text(20);
     m.message.clear();
     m.media = Some(media);
     m
 }
 
-fn document(attributes: Vec<A>) -> t::MessageMediaDocument {
+pub(super) fn document(attributes: Vec<A>) -> t::MessageMediaDocument {
     let mut media = t::MessageMediaDocument::from_bytes(&[0; 4]).unwrap();
     media.document = Some(
         t::Document {
@@ -44,7 +44,7 @@ fn document(attributes: Vec<A>) -> t::MessageMediaDocument {
     media
 }
 
-fn video(seconds: f64, round: bool) -> A {
+pub(super) fn video(seconds: f64, round: bool) -> A {
     t::DocumentAttributeVideo {
         round_message: round,
         supports_streaming: false,
@@ -59,7 +59,7 @@ fn video(seconds: f64, round: bool) -> A {
     .into()
 }
 
-fn audio(voice: bool, title: Option<&str>, performer: Option<&str>) -> A {
+pub(super) fn audio(voice: bool, title: Option<&str>, performer: Option<&str>) -> A {
     t::DocumentAttributeAudio {
         voice,
         duration: 12,
@@ -70,14 +70,14 @@ fn audio(voice: bool, title: Option<&str>, performer: Option<&str>) -> A {
     .into()
 }
 
-fn file_name(name: &str) -> A {
+pub(super) fn file_name(name: &str) -> A {
     t::DocumentAttributeFilename {
         file_name: name.into(),
     }
     .into()
 }
 
-fn sticker(alt: &str) -> A {
+pub(super) fn sticker(alt: &str) -> A {
     t::DocumentAttributeSticker {
         mask: false,
         alt: alt.into(),
@@ -87,14 +87,14 @@ fn sticker(alt: &str) -> A {
     .into()
 }
 
-fn photo(ttl_seconds: Option<i32>) -> M {
+pub(super) fn photo(ttl_seconds: Option<i32>) -> M {
     let mut media = t::MessageMediaPhoto::from_bytes(&[0; 4]).unwrap();
     media.photo = Some(t::PhotoEmpty { id: 1 }.into());
     media.ttl_seconds = ttl_seconds;
     media.into()
 }
 
-fn words(text: &str) -> e::TextWithEntities {
+pub(super) fn words(text: &str) -> e::TextWithEntities {
     t::TextWithEntities {
         text: text.into(),
         entities: vec![],
@@ -102,7 +102,7 @@ fn words(text: &str) -> e::TextWithEntities {
     .into()
 }
 
-fn poll(question: &str, quiz: bool) -> M {
+pub(super) fn poll(question: &str, quiz: bool) -> M {
     t::MessageMediaPoll {
         poll: t::Poll {
             id: 7,
@@ -130,7 +130,7 @@ fn poll(question: &str, quiz: bool) -> M {
     .into()
 }
 
-fn service(action: S) -> t::MessageService {
+pub(super) fn service(action: S) -> t::MessageService {
     t::MessageService {
         out: false,
         mentioned: false,
@@ -171,7 +171,7 @@ fn said(m: &t::MessageService, names: &Names) -> String {
     row.unwrap().unwrap().extra.kind.line().into_owned()
 }
 
-fn kinds() -> Vec<(M, &'static str)> {
+pub(super) fn kinds() -> Vec<(M, &'static str)> {
     let geo = || e::GeoPoint::Empty;
     let mut round = document(vec![video(7.9, false)]);
     round.round = true;
@@ -307,7 +307,11 @@ fn every_kind_has_a_row_and_a_line_which_a_caption_follows() {
         assert!(actions::text_kind(&m) == TextKind::Other);
     }
     let shown = row(text(20));
-    assert!(shown.extra == Default::default() && shown.text_kind == TextKind::Plain);
+    let ordinary = crate::Extra {
+        mark: shown.extra.mark,
+        ..Default::default()
+    };
+    assert!(shown.extra == ordinary && shown.text_kind == TextKind::Plain);
     assert_eq!(shown.preview(), "test");
 }
 
@@ -559,7 +563,7 @@ fn a_call_of_several_people_is_not_a_plain_incoming_call() {
     }
 }
 
-fn reason(platform: &str, reason: &str) -> e::RestrictionReason {
+pub(super) fn reason(platform: &str, reason: &str) -> e::RestrictionReason {
     t::RestrictionReason {
         platform: platform.into(),
         reason: reason.into(),

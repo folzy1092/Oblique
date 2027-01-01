@@ -146,6 +146,7 @@ impl Model {
             (!self.marking.is_empty()).then_some(super::chat_menu::MARK_UNKNOWN),
             crate::chats::poll::interrupt(self),
             crate::chats::message_link::cut_off(self),
+            crate::chats::forward::close(self).then_some(crate::chats::forward::CUT_OFF),
         ];
         for (peer, submitted) in cut_off {
             self.restore_submission(peer, submitted);
@@ -188,6 +189,9 @@ impl Model {
         self.reader = Default::default();
         self.muting.clear();
         self.marking.clear();
+        for forward in self.pending.iter_mut().flat_map(|p| &mut p.forward) {
+            forward.interrupt();
+        }
         self.reads.clear();
         self.typing.clear();
         self.sync_delayed = false;

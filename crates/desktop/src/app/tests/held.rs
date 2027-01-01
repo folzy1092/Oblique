@@ -124,9 +124,10 @@ fn commands(lab: &mut Lab) -> Vec<Command> {
         },
         Command::Forward {
             request,
-            source: Box::new(row.clone()),
+            source: peer,
+            rows: vec![row.seen()],
             destination: peer,
-            silent: false,
+            options: Default::default(),
             ticket: weak(),
         },
         Command::CopyMessageLink {
@@ -197,6 +198,7 @@ fn commands(lab: &mut Lab) -> Vec<Command> {
         },
         Command::Retry(1),
         Command::Abort(1),
+        Command::RetryForward(1),
         Command::Read {
             request,
             peer,

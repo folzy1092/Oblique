@@ -316,9 +316,10 @@ fn the_menu_of_a_protected_row_offers_no_way_out() {
     let (reply, delete) = ("Ответить", "Удалить…");
     assert_eq!(chat.menu("Закрыто"), [reply, delete]);
     assert_eq!(chat.menu("Фотография\nПодпись"), [reply, delete]);
-    let copy = [reply, "Копировать", delete];
+    let forward = "Переслать…";
+    let copy = [reply, forward, "Копировать", delete];
     assert_eq!(chat.menu("GIF\nМожно взять"), copy);
-    assert_eq!(chat.menu("GIF"), [reply, delete]);
+    assert_eq!(chat.menu("GIF"), [reply, forward, delete]);
 }
 
 #[test]

@@ -14,10 +14,14 @@ pub(super) const GROUP: PeerId = PeerId(-34);
 pub(super) const CHANNEL: PeerId = PeerId(-1_000_000_000_099);
 const REQUEST: u64 = 7;
 
-/// Records the requests. The ticket is dropped after `keep` of them.
 pub(super) fn recorded(script: Vec<Answer>, keep: usize) -> (Script, Bodies, Weak<()>) {
+    watched(scripted(script), keep)
+}
+
+/// Records the requests. The ticket is dropped after `keep` of them.
+pub(super) fn watched(reply: Script, keep: usize) -> (Script, Bodies, Weak<()>) {
     let bodies = Bodies::default();
-    let (seen, reply) = (bodies.clone(), scripted(script));
+    let seen = bodies.clone();
     let ticket = Arc::new(());
     let weak = Arc::downgrade(&ticket);
     let ticket = RefCell::new((keep > 0).then_some(ticket));
@@ -93,7 +97,7 @@ fn members() -> Answer {
     list(group(|_| {}), channel(|_| {}))
 }
 
-fn found(peer: PeerId, chat: e::Chat) -> Answer {
+pub(super) fn found(peer: PeerId, chat: e::Chat) -> Answer {
     let chats = e::messages::Chats::Chats(t::messages::Chats { chats: vec![chat] });
     (read(peer), Ok(chats.to_bytes()))
 }

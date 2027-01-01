@@ -39,6 +39,9 @@ pub use content::{Extra, Head, Kind, Once, Who};
 pub use delivery::{Delivery, News};
 pub use documents::{Document, DocumentKind};
 pub use entities::{Mark, Marks, Style};
+pub use forward::{
+    ForwardOptions, ForwardOutcome, ForwardRefusal, ForwardStop, Hide, Seen, SourceBar, TargetBar,
+};
 pub use group_create::{
     GroupCreation, MAX_GROUP_PEOPLE, MAX_GROUP_TITLE, NewGroup, NotAdded, group_title,
 };
@@ -417,13 +420,15 @@ pub enum Command {
         document: Document,
         ticket: std::sync::Weak<()>,
     },
-    /// One explicitly confirmed forward. Revoking the ticket prevents submission
-    /// while checks run, but cannot retract an RPC already sent to Telegram.
+    /// One explicitly confirmed forward of messages from one chat, in ascending
+    /// order. Revoking the ticket prevents submission while checks run, but
+    /// cannot retract an RPC already sent to Telegram.
     Forward {
         request: u64,
-        source: Box<Message>,
+        source: PeerId,
+        rows: Vec<Seen>,
         destination: PeerId,
-        silent: bool,
+        options: ForwardOptions,
         ticket: std::sync::Weak<()>,
     },
     /// Ask once for the link to this message. A dropped ticket stops a command
@@ -524,6 +529,8 @@ pub enum Command {
     Typing(PeerId),
     /// Revokes only this session. Requires explicit user confirmation in UI.
     Logout,
+    /// Another attempt for a stored forward, as `Retry` for a text.
+    RetryForward(i64),
 }
 
 /// What the user agreed to, so that a command can never do the other thing.
@@ -869,9 +876,11 @@ pub enum Event {
         active: bool,
         observed: std::time::Instant,
     },
+    /// The first one for a request counts. The error of the command follows as
+    /// a second one, and by then the connection may have ended.
     Forwarded {
         request: u64,
-        result: Result<(), Failure>,
+        outcome: ForwardOutcome,
     },
     MessageLink {
         request: u64,
@@ -964,6 +973,22 @@ pub enum Event {
     /// An explicit mutation failed. Reconnecting does not retry the action.
     ActionFailed(Failure),
     Failed(Failure),
+    /// A durable forward, as `Pending` for a text. `left` messages have no
+    /// receipt yet.
+    ForwardPending {
+        request: Option<u64>,
+        peer: PeerId,
+        random_id: i64,
+        left: usize,
+        options: SendOptions,
+    },
+    /// What has become of a stored forward, after an attempt or a late receipt.
+    /// With nothing left it is over. None for as many as before.
+    ForwardLine {
+        random_id: i64,
+        left: Option<usize>,
+        outcome: ForwardOutcome,
+    },
 }
 
 /// For immediate rendering on the active login screen only. Contains no
@@ -1502,6 +1527,7 @@ pub enum FailureScope {
     Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
+    ForwardLine(i64),
 }
 
 impl FailureScope {
@@ -1511,7 +1537,7 @@ impl FailureScope {
             Self::Action => Event::ActionFailed(error),
             Self::Forward(request) => Event::Forwarded {
                 request,
-                result: Err(error),
+                outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
             },
             Self::Poll(request) => Event::PollViewed {
                 request,
@@ -1625,6 +1651,11 @@ impl FailureScope {
                 through,
                 error,
             },
+            Self::ForwardLine(random_id) => Event::ForwardLine {
+                random_id,
+                left: None,
+                outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
+            },
         }
     }
 }
@@ -1649,7 +1680,12 @@ impl Event {
             | Self::SendFailed { error, .. }
             | Self::ReadFailed { error, .. }
             | Self::Forwarded {
-                result: Err(error), ..
+                outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
+                ..
+            }
+            | Self::ForwardLine {
+                outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
+                ..
             }
             | Self::PollViewed {
                 result: Err(error), ..
@@ -1767,6 +1803,7 @@ impl Command {
                 request,
                 through,
             } => FailureScope::Read(peer, request, through),
+            Self::RetryForward(line) => FailureScope::ForwardLine(line),
             _ => FailureScope::General,
         }
     }
@@ -1856,13 +1893,14 @@ impl Command {
             Self::Forward {
                 request,
                 source,
+                rows,
                 destination,
                 ..
             } => {
                 *request > 0
-                    && destination.0 > 0
-                    && *destination != source.peer
-                    && shot::valid(std::slice::from_ref(source))
+                    && source.0 != 0
+                    && destination.0 != 0
+                    && forward::valid(rows.iter().map(|r| r.id))
             }
             Self::CopyMessageLink {
                 request, peer, id, ..
@@ -1925,7 +1963,7 @@ impl Command {
                 request, before, ..
             } => *request > 0 && before.is_none_or(|id| id.0 > 0),
             Self::Read { through, .. } => through.0 > 0,
-            Self::Retry(id) | Self::Abort(id) => *id != 0,
+            Self::Retry(id) | Self::Abort(id) | Self::RetryForward(id) => *id != 0,
             _ => true,
         };
         if valid { Ok(()) } else { Err(Failure::Input) }
@@ -1936,7 +1974,6 @@ impl Command {
 impl Drop for Command {
     fn drop(&mut self) {
         match self {
-            Self::Forward { source, .. } => source.text.zeroize(),
             Self::CheckShot { rows, .. } => {
                 for row in rows {
                     row.text.zeroize();

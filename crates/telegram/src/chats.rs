@@ -148,6 +148,17 @@ pub(crate) fn impose_limits(updates: &mut [(e::Update, State)], known: &PrivateR
     }
 }
 
+/// The same for the messages of one answer.
+pub(crate) fn impose_known(messages: &mut [e::Message], known: &PrivateRestrictions) {
+    let mut limits = Limits::default();
+    for raw in &*messages {
+        limits.note(raw, known);
+    }
+    for raw in messages {
+        limits.impose(raw);
+    }
+}
+
 /// A message which was read by its number, as the window shows it.
 pub(crate) fn single(
     mut raw: e::Message,
@@ -892,19 +903,14 @@ pub(crate) async fn answered(
 
 /// Rows for reading only, of messages which stand in no open history.
 pub(crate) fn rows(
-    messages: Vec<e::Message>,
+    mut messages: Vec<e::Message>,
     names: &Names,
     known: &PrivateRestrictions,
     owner: i64,
 ) -> Result<Vec<Message>, Failure> {
-    // A milder duplicate cannot open a protected revision.
-    let mut limits = Limits::default();
-    for raw in &messages {
-        limits.note(raw, known);
-    }
+    impose_known(&mut messages, known);
     let mut rows = Vec::with_capacity(messages.len());
-    for mut raw in messages {
-        limits.impose(&mut raw);
+    for raw in messages {
         rows.extend(content::row(raw, None, names, owner)?);
     }
     Ok(rows)

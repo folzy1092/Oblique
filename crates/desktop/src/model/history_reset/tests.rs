@@ -501,6 +501,10 @@ fn reset_drops_only_affected_revision_bound_actions_and_ignores_offline_events()
         assert!(m.shot.is_some() || m.forward.is_some() || m.change.is_some());
         reset(&mut m, None);
         assert!(m.shot.is_none() && m.forward.is_none() && m.change.is_none());
+        let told = m.notice.as_deref().unwrap();
+        assert!(told.starts_with("Часть обновлений пропущена."));
+        let closed = crate::chats::forward::CLOSED;
+        assert_eq!(told.contains(closed), variant == 1, "{told}");
         assert!(
             m.commands
                 .iter()
@@ -511,6 +515,41 @@ fn reset_drops_only_affected_revision_bound_actions_and_ignores_offline_events()
         reset(&mut m, None);
         assert!(m.notice.is_none() && m.commands.is_empty());
     }
+}
+
+/// The worker reads the messages again before it writes.
+#[test]
+fn a_gap_takes_no_confirmed_forward_back() {
+    use crate::chats::forward::{confirmed, revoke};
+    let mut m = setup();
+    m.split_pick = false;
+    let (forward, ticket) = confirmed(&mut m, 1, CLOSED);
+    // It has not left the window yet.
+    m.commands.push(Command::Forward {
+        request: forward,
+        source: A,
+        rows: vec![],
+        destination: CLOSED,
+        options: Default::default(),
+        ticket: ticket.clone(),
+    });
+    let goes = |m: &mut Model| {
+        revoke(m);
+        m.forward.is_some() && ticket.strong_count() == 1
+    };
+    reset(&mut m, None);
+    assert!(goes(&mut m));
+    let sent = |c: &Command| matches!(c, Command::Forward { .. });
+    assert!(m.commands.iter().any(sent));
+    let told = m.notice.as_deref().unwrap();
+    assert!(!told.contains(crate::chats::forward::CLOSED), "{told}");
+    // The new page does not go back so far.
+    let first = request(&m, A);
+    page(&mut m, A, first, 90);
+    assert!(goes(&mut m));
+    // And this is everything, so the message is gone.
+    m.timelines.get_mut(&A).unwrap().end = true;
+    assert!(!goes(&mut m) && ticket.strong_count() == 0);
 }
 
 #[test]

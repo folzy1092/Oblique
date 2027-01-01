@@ -901,6 +901,8 @@ impl App {
         let store = self.local.take();
         crate::chats::question::cancel(&mut self.model);
         crate::paste_guard::lock(&mut self.model);
+        // An answer can have settled it since the lock began.
+        self.advice.remove(&self.model.scope.account.0);
         self.keep_advice();
         self.keep_choices();
         self.model = Model::new(Scope {
@@ -954,7 +956,7 @@ impl App {
                         scope,
                         tg::Event::Forwarded {
                             request,
-                            result: Ok(()),
+                            outcome: tg::ForwardOutcome::Sent,
                         },
                     );
                 }
@@ -2911,6 +2913,7 @@ mod tests {
     mod dialog_order;
     mod enter;
     mod expiry;
+    mod forward;
     mod global_search;
     mod held;
     mod idle_lock;
