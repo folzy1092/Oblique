@@ -140,7 +140,7 @@ async fn the_window_hears_of_a_photograph_once_and_of_each_change() {
     run(telling(answers), ui).await;
 }
 
-fn face(peer: PeerId, photo: i64, dc: i32) -> WantedPicture {
+pub(super) fn face(peer: PeerId, photo: i64, dc: i32) -> WantedPicture {
     named(peer, Picture::face((peer, None), photo, dc, None).unwrap())
 }
 
@@ -207,11 +207,11 @@ async fn it_is_asked_for_by_its_owner_and_ends_with_a_short_part() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unknown_owner_and_another_data_centre_are_never_asked_for() {
+async fn an_unknown_owner_and_an_unknown_data_centre_are_never_asked_for() {
     let ui = async move |w: &mut Window| {
         for (want, failure) in [
-            (face(PeerId(6), 1, 4), PictureFailure::Elsewhere),
-            (face(PeerId(6), 2, 0), PictureFailure::Elsewhere),
+            (face(PeerId(6), 1, 77), PictureFailure::Elsewhere(900)),
+            (face(PeerId(6), 2, 0), PictureFailure::Elsewhere(900)),
             (face(PeerId(777), 3, 2), PictureFailure::Gone),
         ] {
             w.want(&[want]);

@@ -1807,6 +1807,7 @@ impl Model {
                 self.set_auth(auth);
                 self.qr = None;
                 if auth == Auth::Authorized {
+                    self.loads.connected();
                     self.folders.book.activate(self.scope);
                     if returns {
                         self.renew_list();

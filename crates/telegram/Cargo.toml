@@ -16,6 +16,8 @@ oblique-store = { path = "../store" }
 base64 = "0.22"
 getrandom = "0.4"
 grammers-client = { version = "=0.12.0", default-features = false, features = ["proxy"] }
+# For the type of one error, see wire/line.rs.
+grammers-mtproto = "=0.12.0"
 grammers-session = { version = "=0.12.0", default-features = false, features = ["serde"] }
 # Use the hosted OnceCell implementation. Hickory enables critical-section alone.
 once_cell = { version = "1.21", features = ["std"] }

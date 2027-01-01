@@ -19,6 +19,11 @@ use zeroize::Zeroizing;
 use crate::session::AccountSession;
 use crate::{Failure, Network, VaultError};
 
+mod line;
+#[cfg(test)]
+pub(crate) use line::{Centres, Nowhere, Opening};
+pub(crate) use line::{Line, waits_of};
+
 /// Grammers throws away the packets which do not fit. Only the taken places cost
 /// memory.
 pub(crate) const ROOM: usize = 1000;
@@ -52,6 +57,8 @@ pub(crate) enum FileRefusal {
     Expired,
     /// The file is in another data centre.
     Elsewhere,
+    /// There is no such file, or nobody has signed in there.
+    Invalid,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,7 +73,8 @@ impl From<RpcFailure> for Failure {
             RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
             RpcFailure::SlowMode(seconds) => Self::FloodWait(seconds),
             RpcFailure::Invite(_) | RpcFailure::Channel(_) | RpcFailure::Forward(_) => Self::Denied,
-            RpcFailure::NotModified | RpcFailure::File(FileRefusal::Expired) => Self::Denied,
+            RpcFailure::NotModified => Self::Denied,
+            RpcFailure::File(FileRefusal::Expired | FileRefusal::Invalid) => Self::Denied,
             RpcFailure::File(FileRefusal::Elsewhere) => Self::Server,
             RpcFailure::Other(err) => err,
         }
@@ -99,6 +107,8 @@ fn file_refusal(method: u32, err: &InvocationError) -> Option<FileRefusal> {
         Some(FileRefusal::Elsewhere)
     } else if e.code == 400 && e.name.starts_with("FILE_REFERENCE_") {
         Some(FileRefusal::Expired)
+    } else if e.code == 400 && e.is("FILE_ID_INVALID") {
+        Some(FileRefusal::Invalid)
     } else {
         None
     }
@@ -191,13 +201,27 @@ struct Live {
     client: Client,
     handle: SenderPoolHandle,
     runner: JoinHandle<()>,
-    proxy: bool,
+    network: Network,
+    api_id: i32,
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
         self.handle.quit();
         self.runner.abort();
+    }
+}
+
+/// The same for every connection, so that each of them uses the proxy. The
+/// defaults ask the system for its name and can start programs for that.
+fn params(network: Network) -> ConnectionParams {
+    ConnectionParams {
+        device_model: format!("Oblique ({})", std::env::consts::OS),
+        app_version: format!("Oblique {}", env!("CARGO_PKG_VERSION")),
+        use_ipv6: network.ipv6,
+        proxy_url: network.socks5.map(|addr| format!("socks5://{addr}")),
+        retry_policy: Box::new(NoRetries),
+        ..Default::default()
     }
 }
 
@@ -253,15 +277,18 @@ enum Endpoint {
     #[cfg(test)]
     Fixture(std::rc::Rc<dyn Fn(Vec<u8>) -> Answer>),
     #[cfg(test)]
-    Slow(std::rc::Rc<dyn Fn(Vec<u8>) -> Reply>),
+    Slow(std::rc::Rc<dyn Fn(Vec<u8>) -> Reply>, Arc<dyn Centres>),
 }
 
 /// What the requests of the account and those beside them have to know of each
 /// other at once.
 #[derive(Default)]
 struct Shared {
-    /// When the last answer to a request came. See `within`.
+    /// When the last answer came which shows that the internet works. See
+    /// `within`.
     answered: Cell<Option<Instant>>,
+    /// When the account has got its last answer, and how long that took.
+    home: Cell<Option<(Instant, Duration)>>,
     /// By method. The account stores a wait only when it is free again.
     waits: RefCell<HashMap<u32, Instant>>,
     /// The session has been refused beside the account.
@@ -289,9 +316,12 @@ impl Shared {
         Err(RpcFailure::Other(Failure::FloodWait(seconds)))
     }
 
-    fn learn(&self, method: u32, answer: &Answer) {
+    fn learn(&self, method: u32, asked: Instant, answer: &Answer) {
         match answer {
-            Ok(_) => self.answered.set(Some(Instant::now())),
+            Ok(_) => {
+                self.answered.set(Some(Instant::now()));
+                self.home.set(Some((Instant::now(), asked.elapsed())));
+            }
             Err(RpcFailure::Other(Failure::FloodWait(seconds))) => {
                 let wait = Duration::from_secs((*seconds).into());
                 self.wait(method, Instant::now().checked_add(wait));
@@ -320,21 +350,22 @@ pub(crate) struct Courier {
 
 #[derive(Clone)]
 enum Way {
-    Live(SenderPoolHandle, bool),
+    /// With the API identity of the account.
+    Live(SenderPoolHandle, Network, i32),
     #[cfg(test)]
     Fixture(std::rc::Rc<dyn Fn(Vec<u8>) -> Answer>),
     #[cfg(test)]
-    Slow(std::rc::Rc<dyn Fn(Vec<u8>) -> Reply>),
+    Slow(std::rc::Rc<dyn Fn(Vec<u8>) -> Reply>, Arc<dyn Centres>),
 }
 
 impl Courier {
     fn send<R: tl::RemoteCall + tl::Identifiable>(&self, request: &R) -> Result<Call, RpcFailure> {
         let request = request.to_bytes();
         let reply: Reply = match &self.way {
-            Way::Live(handle, proxy) => {
+            Way::Live(handle, network, _) => {
                 let dc = self.session.home_dc_id();
                 let dc = dc.map_err(|e| RpcFailure::Other(e.into()))?;
-                let (handle, proxy) = (handle.clone(), *proxy);
+                let (handle, proxy) = (handle.clone(), network.socks5.is_some());
                 Box::pin(async move {
                     timeout(RPC_TIMEOUT, handle.raw_invoke_in_dc(dc, request))
                         .await
@@ -345,7 +376,7 @@ impl Courier {
             #[cfg(test)]
             Way::Fixture(script) => Box::pin(std::future::ready(script(request))),
             #[cfg(test)]
-            Way::Slow(script) => script(request),
+            Way::Slow(script, _) => script(request),
         };
         Ok(Call {
             method: R::CONSTRUCTOR_ID,
@@ -360,8 +391,9 @@ impl Courier {
         request: &R,
     ) -> Result<R::Return, RpcFailure> {
         self.shared.check(R::CONSTRUCTOR_ID)?;
+        let asked = Instant::now();
         let body = self.send(request)?.await;
-        self.shared.learn(R::CONSTRUCTOR_ID, &body);
+        self.shared.learn(R::CONSTRUCTOR_ID, asked, &body);
         if let Err(RpcFailure::Other(Failure::FloodWait(seconds))) = body {
             let wait = (R::CONSTRUCTOR_ID, seconds, Instant::now());
             let _ = self.late.send(wait);
@@ -373,6 +405,11 @@ impl Courier {
     pub(crate) fn ready_at(&self, method: u32) -> Option<Instant> {
         let until = self.shared.waits.borrow().get(&method).copied();
         until.filter(|until| *until > Instant::now())
+    }
+
+    /// When the account has got its last answer, and how long that took.
+    pub(crate) fn home(&self) -> Option<(Instant, Duration)> {
+        self.shared.home.get()
     }
 }
 
@@ -404,20 +441,16 @@ pub(crate) struct Wire {
 impl Wire {
     pub(crate) fn open(session: Arc<AccountSession>, api_id: i32, network: Network) -> Self {
         let params = ConnectionParams {
-            device_model: format!("Oblique ({})", std::env::consts::OS),
-            app_version: format!("Oblique {}", env!("CARGO_PKG_VERSION")),
-            use_ipv6: network.ipv6,
-            proxy_url: network.socks5.map(|addr| format!("socks5://{addr}")),
-            retry_policy: Box::new(NoRetries),
             updates_channel_capacity: ROOM.try_into().expect("room for updates"),
-            ..Default::default()
+            ..params(network)
         };
         let pool = SenderPool::with_configuration(session.clone(), api_id, params);
         let live = Live {
             handle: pool.handle.thin.clone(),
             client: Client::new(pool.handle),
             runner: tokio::spawn(pool.runner.run()),
-            proxy: network.socks5.is_some(),
+            network,
+            api_id,
         };
         Self {
             session,
@@ -501,6 +534,15 @@ impl Wire {
         session: Arc<AccountSession>,
         script: Box<dyn Fn(Vec<u8>) -> Reply>,
     ) -> Self {
+        Self::fixture_far(session, script, Arc::new(Nowhere))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_far(
+        session: Arc<AccountSession>,
+        script: Box<dyn Fn(Vec<u8>) -> Reply>,
+        centres: Arc<dyn Centres>,
+    ) -> Self {
         let (tx, updates) = mpsc::channel(1);
         Self {
             session,
@@ -514,7 +556,7 @@ impl Wire {
             refused: Cell::new(None),
             late: mpsc::unbounded_channel(),
             shared: Default::default(),
-            endpoint: Endpoint::Slow(script.into()),
+            endpoint: Endpoint::Slow(script.into(), centres),
             updates,
             before_gap: None,
             _keep_alive: Some(tx),
@@ -528,11 +570,11 @@ impl Wire {
             late: self.late.0.clone(),
             shared: self.shared.clone(),
             way: match &self.endpoint {
-                Endpoint::Live(live) => Way::Live(live.handle.clone(), live.proxy),
+                Endpoint::Live(live) => Way::Live(live.handle.clone(), live.network, live.api_id),
                 #[cfg(test)]
                 Endpoint::Fixture(script) => Way::Fixture(script.clone()),
                 #[cfg(test)]
-                Endpoint::Slow(script) => Way::Slow(script.clone()),
+                Endpoint::Slow(script, centres) => Way::Slow(script.clone(), centres.clone()),
             },
         }
     }
@@ -652,6 +694,7 @@ impl Wire {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
+        let asked = Instant::now();
         let body = self.courier().send(request)?.await;
         if let Err(error @ (RpcFailure::Other(Failure::FloodWait(_)) | RpcFailure::SlowMode(_))) =
             &body
@@ -661,7 +704,7 @@ impl Wire {
                 matches!(error, RpcFailure::SlowMode(_)),
             )));
         }
-        self.shared.learn(R::CONSTRUCTOR_ID, &body);
+        self.shared.learn(R::CONSTRUCTOR_ID, asked, &body);
         body.map(Zeroizing::new)
     }
 
@@ -695,7 +738,7 @@ impl Wire {
                 live.handle.disconnect_from_dc(old);
             }
             #[cfg(test)]
-            Endpoint::Fixture(_) | Endpoint::Slow(_) => {}
+            Endpoint::Fixture(_) | Endpoint::Slow(..) => {}
         }
         self.session.set_home_dc_id(dc).await?;
         Ok(())
@@ -735,7 +778,9 @@ impl Wire {
         {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(SignInError::InvalidPassword(_))) => Err(Failure::InvalidPassword),
-            Ok(Err(SignInError::Other(err))) => Err(redact(err, live.proxy, None).into()),
+            Ok(Err(SignInError::Other(err))) => {
+                Err(redact(err, live.network.socks5.is_some(), None).into())
+            }
             Ok(Err(_)) => Err(Failure::Unsupported),
             Err(_) => Err(Failure::Timeout),
         }
@@ -920,6 +965,43 @@ mod tests {
         }
         let invite = refused(messages::AddChatUser::CONSTRUCTOR_ID, 400, "USER_KICKED");
         assert_eq!(invite, RpcFailure::Invite(crate::InviteRefusal::Removed));
+    }
+
+    /// Other requests get the error which they have always got.
+    #[test]
+    fn only_a_request_for_a_file_learns_what_is_wrong_with_it() {
+        use tl::Identifiable;
+        use tl::functions::{messages, upload};
+        let refused = |method, code, name: &str| {
+            let error = RpcError {
+                code,
+                name: name.to_owned(),
+                value: None,
+                caused_by: None,
+            };
+            failure(InvocationError::Rpc(error), false, method)
+        };
+        for (code, name, refusal, whole) in [
+            (303, "FILE_MIGRATE", FileRefusal::Elsewhere, Failure::Server),
+            (
+                400,
+                "FILE_REFERENCE_EXPIRED",
+                FileRefusal::Expired,
+                Failure::Denied,
+            ),
+            (
+                400,
+                "FILE_ID_INVALID",
+                FileRefusal::Invalid,
+                Failure::Denied,
+            ),
+        ] {
+            let answer = refused(upload::GetFile::CONSTRUCTOR_ID, code, name);
+            assert_eq!(answer, RpcFailure::File(refusal), "{name}");
+            assert_eq!(Failure::from(answer), whole, "{name}");
+            let other = refused(messages::GetHistory::CONSTRUCTOR_ID, code, name);
+            assert!(matches!(other, RpcFailure::Other(_)), "{name}");
+        }
     }
 
     #[test]

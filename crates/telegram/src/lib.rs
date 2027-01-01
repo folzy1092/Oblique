@@ -31,6 +31,7 @@ mod global_search;
 mod group_create;
 mod group_invite;
 mod groups;
+mod guest;
 mod headers;
 pub mod inline_buttons;
 mod link;
