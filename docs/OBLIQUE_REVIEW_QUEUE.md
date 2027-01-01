@@ -34,3 +34,11 @@ UTC | task_id | event | author_id | reviewer_id | exact SHA / PR | evidence / ne
 | Profile edit | CLAIMED в bridge | profile lane | не опубликован финальный SHA | проверить реальный worker |
 
 Стартовый снимок — не доказательство завершения пользовательского сценария. Новые события ниже отражают только проверенные переходы. 
+
+## События ревью
+
+```text
+2027-01-01T16:01:49.303Z | CALL-LIFETIME | APPROVE | call-lane | independent-review-lane | b5d4a22df9f7a08d78cf9fa8eaaad77421153503 | exact static review, bounded lifetime tests and lint; native backend remains unintegrated
+2027-01-01T16:01:49.303Z | MOD-REACTION | APPROVE | moderation/reaction lanes | quote-lane | 717324c8da27b0114db9d78910b264a15d434e1a | independent quote/privacy/dispatch review; another risk-focused review claimed by call-lane; full desktop suite running
+2027-01-01T16:01:49.303Z | MOD-REACTION | REVIEW_CLAIMED | moderation/reaction lanes | call-lane | 717324c8da27b0114db9d78910b264a15d434e1a | final mutation fence and backpressure; no self review
+```
