@@ -146,6 +146,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             .request_repaint_after(Duration::from_secs_f64(wait));
     }
     let Some(d) = m.dialog(peer).cloned() else {
+        m.shared_history_cancel();
         return true;
     };
     let close = ui
@@ -155,6 +156,11 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
             |ui| icon(ui, Glyph::Close, "Закрыть сведения", false, p).clicked(),
         )
         .inner;
+    if close {
+        m.shared_history_cancel();
+        shared::dismiss(ui.ctx());
+        return true;
+    }
     let group = d.group.as_deref();
     let hide = p.streamer.elsewhere(peer, group);
     let mut jump = None;
@@ -243,10 +249,14 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 ui.add_space(8.);
             }
             // File names and links come from the hidden messages.
-            if hide.text {
+            if hide.text || hide.name {
+                m.shared_history_cancel();
                 shared::dismiss(ui.ctx());
             } else {
                 jump = shared::show(ui, m, p, peer);
+                if jump.is_none() {
+                    shared::server(ui, m, p, peer);
+                }
             }
             if let Some(GroupInfo::Active(info)) = group {
                 permissions(ui, p, info);
@@ -278,17 +288,16 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
         crate::contacts::window::fulfil(m, peer, wish);
     }
     if invite {
+        m.shared_history_cancel();
         m.invite.ask(peer);
         return modal;
     }
     if let Some(id) = jump {
+        m.shared_history_cancel();
         shared::jump(ui.ctx(), m, peer, id);
         return modal;
     }
-    if close {
-        shared::dismiss(ui.ctx());
-    }
-    close
+    false
 }
 
 pub(super) fn panel(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId) -> bool {
@@ -315,8 +324,13 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool,
     if !m.shows_chats()
         || m.change.is_some()
         || m.guard.pending.is_some()
+        || m.forward.is_some()
+        || m.shot.is_some()
+        || m.save_document.is_some()
+        || m.poll.is_some()
         || !(m.primary == Some(peer) || (split && m.secondary == Some(peer)))
     {
+        m.shared_history_cancel();
         if !panel {
             m.profile.close();
         }
@@ -340,6 +354,7 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool,
             content(ui, m, p, peer, true)
         });
     if result.inner || result.should_close() {
+        m.shared_history_cancel();
         if !panel {
             m.profile.close();
         }
@@ -348,6 +363,23 @@ pub(super) fn modal(ctx: &egui::Context, m: &mut Model, p: Palette, split: bool,
         ctx.request_repaint();
     } else {
         m.details = Some((peer, opener));
+    }
+}
+
+/// Apply only after the whole chat frame has resolved modal/route/close actions.
+pub(super) fn finish_shared_jump(ctx: &egui::Context, m: &mut Model) {
+    let Some((peer, id)) = m.shared_history_finish_jump() else {
+        return;
+    };
+    m.shared_history_cancel();
+    shared::jump(ctx, m, peer, id);
+    if m.details.is_some_and(|(shown, _)| shown == peer)
+        && let Some((_, opener)) = m.details.take()
+    {
+        m.profile.close();
+        shared::dismiss(ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("details-return-focus"), Some(opener)));
+        ctx.request_repaint();
     }
 }
 
