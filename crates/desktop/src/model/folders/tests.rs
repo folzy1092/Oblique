@@ -725,6 +725,8 @@ mod open {
                 };
                 m.ingest(SCOPE, Event::FolderMetadata(vec![known]));
                 open(&mut m, folder(rules), 2);
+                // The supergroup stands there instead of its old part.
+                let shown = shown && !matches!(closed(), GroupInfo::Migrated);
                 assert_eq!(numbers(&mut m).contains(&peer), shown);
                 m.dialogs[0].unread = 0;
                 let peer = PeerId(peer);
