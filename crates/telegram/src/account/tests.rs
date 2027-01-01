@@ -27,6 +27,8 @@ fn disconnected(command: Command) -> Dispatch {
 struct TestVault {
     records: Mutex<TestRecords>,
     reject: AtomicBool,
+    /// It cannot be erased.
+    stuck: Mutex<Option<Record>>,
     commits: AtomicUsize,
 }
 
@@ -119,6 +121,9 @@ impl Vault for TestVault {
         Ok(())
     }
     fn erase(&self, id: AccountId, record: Record) -> Result<(), VaultError> {
+        if *self.stuck.lock().unwrap() == Some(record) {
+            return Err(VaultError::Unavailable);
+        }
         self.records.lock().unwrap().remove(&(id, record));
         Ok(())
     }

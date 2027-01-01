@@ -244,6 +244,54 @@ impl AccountSession {
     }
 }
 
+/// The other data centres. They get neither this session nor a word about the
+/// key of the account.
+impl AccountSession {
+    pub(crate) fn abroad(&self) -> Vec<i32> {
+        let abroad = self.lock().map(|data| {
+            let known = data.dcs.keys().copied();
+            known.filter(|dc| *dc != data.home).collect()
+        });
+        abroad.unwrap_or_default()
+    }
+
+    pub(crate) fn knows(&self, dc: i32) -> bool {
+        self.lock().is_ok_and(|data| data.dcs.contains_key(&dc))
+    }
+
+    pub(crate) fn has_key(&self, dc: i32) -> bool {
+        let known = |data: &Snapshot| data.dcs.get(&dc)?.auth_key.as_ref().map(drop);
+        self.lock().is_ok_and(|data| known(&data).is_some())
+    }
+
+    /// Whether it is another key than the known one.
+    pub(crate) fn learn_key(&self, dc: i32, key: &[u8; 256]) -> bool {
+        self.change_key(dc, Some(key))
+    }
+
+    pub(crate) fn forget_key(&self, dc: i32) {
+        self.change_key(dc, None);
+    }
+
+    fn change_key(&self, dc: i32, key: Option<&[u8; 256]>) -> bool {
+        let Ok(mut data) = self.lock() else {
+            return false;
+        };
+        if dc == data.home {
+            return false;
+        }
+        let Some(option) = data.dcs.get_mut(&dc) else {
+            return false;
+        };
+        let new = option.auth_key.as_ref() != key;
+        if new {
+            option.auth_key.zeroize();
+            option.auth_key = key.copied();
+        }
+        new
+    }
+}
+
 impl Session for AccountSession {
     type Error = VaultError;
 

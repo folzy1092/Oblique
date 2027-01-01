@@ -10,6 +10,7 @@ use grammers_client::{
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub(crate) mod lane;
+mod shares;
 pub use lane::{LoadedPicture, PictureFailure, WantedPicture};
 
 /// From the best size to the worst.

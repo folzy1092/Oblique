@@ -3563,6 +3563,7 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
  "grammers-client",
+ "grammers-mtproto",
  "grammers-session",
  "image",
  "oblique-migration",
