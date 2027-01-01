@@ -703,27 +703,26 @@ pub(crate) fn removed(m: &mut Model, request: u64, result: Result<ModerationOutc
     }
 }
 pub(crate) fn present(ctx: &egui::Context, m: &mut Model, streamer: Streamer) {
-    if let Some(peer) = m.moderation_wanted.take() {
-        if available(m, peer, streamer)
-            && focused_root(ctx)
-            && m.details.is_none()
-            && let Some(pane) = m.drawn.iter().position(|p| *p == Some(peer))
-            && let Some(request) = serial()
-        {
-            let target = Target {
-                scope: m.scope,
-                peer,
-                secondary: pane == 1,
-                epoch: request,
-            };
-            if current(m, target) == Some(target) {
-                let (panel, action) = Panel::begin(target, request);
-                m.moderation = Some(panel);
-                m.moderation_source = Some(target);
-                m.moderation_covered = true;
-                m.moderation_width = ctx.content_rect().width();
-                queue(m, action);
-            }
+    if let Some(peer) = m.moderation_wanted.take()
+        && available(m, peer, streamer)
+        && focused_root(ctx)
+        && m.details.is_none()
+        && let Some(pane) = m.drawn.iter().position(|p| *p == Some(peer))
+        && let Some(request) = serial()
+    {
+        let target = Target {
+            scope: m.scope,
+            peer,
+            secondary: pane == 1,
+            epoch: request,
+        };
+        if current(m, target) == Some(target) {
+            let (panel, action) = Panel::begin(target, request);
+            m.moderation = Some(panel);
+            m.moderation_source = Some(target);
+            m.moderation_covered = true;
+            m.moderation_width = ctx.content_rect().width();
+            queue(m, action);
         }
     }
     if m.moderation.is_none() {
