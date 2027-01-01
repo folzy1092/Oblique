@@ -777,27 +777,102 @@ fn paste_confirmation_is_bound_to_the_quote_choice_and_never_downgrades() {
     assert_eq!(model.composer(peer), "response");
 }
 
+/// Enter has been pressed. What the person opens next must not take the
+/// message back, and what makes the quote wrong must.
 #[test]
-fn split_pick_revokes_inflight_quote_before_worker_finishes() {
-    use oblique_telegram::Command;
-    let (mut model, peer, _) = staged_quote_model();
-    model.request_send(peer);
-    let command = model.commands.pop().unwrap();
-    let ticket = match &command {
-        Command::SendQuote { ticket, .. } => ticket.clone(),
-        _ => panic!("typed quote expected"),
+fn a_sent_quote_goes_out_whatever_is_opened_next() {
+    use crate::{actions, model::Model};
+    use oblique_telegram::{Command, Event};
+    let look = |model: &mut Model| {
+        let mut state = std::mem::take(&mut model.text_selection);
+        state.revalidate_model(model);
+        model.text_selection = state;
     };
-    assert_eq!(ticket.strong_count(), 1);
-    model.split_pick = true;
-    let mut state = std::mem::take(&mut model.text_selection);
-    state.revalidate_model(&model);
-    model.text_selection = state;
-    assert_eq!(ticket.strong_count(), 0);
-    assert!(model.text_selection.blocked(peer));
+    type Act = fn(&mut Model, PeerId, MessageId);
+    let goes_on: [(&str, Act); 7] = [
+        ("nothing", |_, _, _| ()),
+        ("another chat", |m, _, _| m.open(PeerId(2))),
+        ("the choice of a second chat", |m, _, _| m.split_pick = true),
+        ("another page or a photograph", |m, _, _| {
+            m.text_selection.cover()
+        }),
+        ("another window", |m, _, _| m.text_selection.pause()),
+        ("an edit of another message", |m, peer, _| {
+            let rows = &m.timelines[&peer].rows;
+            let row = rows.iter().find(|r| r.outgoing).unwrap();
+            m.change = actions::Change::new(m.scope, row, actions::Operation::Edit);
+            assert!(m.change.is_some());
+        }),
+        ("a change of an earlier message", |m, peer, _| {
+            let mut row = m.timelines[&peer].rows[0].clone();
+            row.text = "changed".into();
+            m.ingest(m.scope, Event::Message(row));
+        }),
+    ];
+    let ends: [(&str, Act); 5] = [
+        ("a lock", |m, _, _| m.text_selection.revoke()),
+        ("the message is gone", |m, peer, id| {
+            let (peer, ids) = (Some(peer), vec![id]);
+            m.ingest(m.scope, Event::Deleted { peer, ids });
+        }),
+        ("the message has changed", |m, peer, _| {
+            let mut row = m.timelines[&peer].rows.back().unwrap().clone();
+            row.text = "changed".into();
+            m.ingest(m.scope, Event::Message(row));
+        }),
+        ("copying is forbidden", |m, peer, _| {
+            m.ingest(m.scope, Event::Sharing(vec![(peer, true)]));
+        }),
+        ("no connection", |m, _, _| {
+            m.ingest(m.scope, Event::Repairing);
+        }),
+    ];
+    for (acts, left) in [(&goes_on[..], 1), (&ends[..], 0)] {
+        for (name, act) in acts {
+            let (mut model, peer, target) = staged_quote_model();
+            model.request_send(peer);
+            let command = model.commands.pop().unwrap();
+            let Command::SendQuote { ticket, .. } = &command else {
+                panic!("typed quote expected");
+            };
+            assert_eq!(ticket.strong_count(), 1);
+            act(&mut model, peer, target);
+            look(&mut model);
+            assert_eq!(ticket.strong_count(), left, "{name}");
+        }
+    }
+}
+
+/// The browser, a dictionary, a call: the quote is still there afterwards.
+#[test]
+fn a_chosen_quote_waits_while_another_window_is_in_front() {
+    let (mut model, peer, _) = staged_quote_model();
+    let mut settings = crate::profile::Settings::default();
+    let ctx = Context::default();
+    for (time, focused) in [(1., true), (2., false), (3., true)] {
+        let p = settings.theme.palette(false);
+        let mut out = ctx.run_ui(
+            RawInput {
+                focused,
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 760.))),
+                ..Default::default()
+            },
+            |ui| {
+                p.apply(ui);
+                super::super::render(ui, &mut model, &mut settings, p, &mut Default::default());
+            },
+        );
+        out.textures_delta.clear();
+        assert!(model.text_selection.has_current_quote(&model, peer));
+        assert!(!model.text_selection.blocked(peer));
+    }
+    model.text_selection.cover();
+    assert!(!model.text_selection.has_current_quote(&model, peer));
 }
 
 #[test]
-fn actual_split_collapse_revokes_staged_secondary_but_not_primary() {
+fn a_hidden_second_chat_ends_what_is_chosen_there_and_nothing_that_is_sent() {
     use oblique_telegram::{Command, Event, SendOptions};
     let (mut model, primary, primary_id) = staged_quote_model();
     let secondary = PeerId(2);
@@ -842,22 +917,25 @@ fn actual_split_collapse_revokes_staged_secondary_but_not_primary() {
     row.text = "A😀 quote".into();
     let secondary_id = row.id;
     let g = galley(&ctx, &row.text, 500.);
-    let mut state = std::mem::take(&mut model.text_selection);
-    {
-        let w = Witness::current(
-            &model,
-            Pane::Secondary,
-            secondary_id,
-            Some(PeerId(99)),
-            painted(&g),
-        )
-        .unwrap();
-        assert!(state.selection.begin_scalar(&w, 1));
-        assert!(state.selection.extend_scalar(&w, 3));
-        assert!(state.selection.release(&w));
-        assert!(state.stage(&w));
-    }
-    model.text_selection = state;
+    let choose = |model: &mut crate::model::Model| {
+        let mut state = std::mem::take(&mut model.text_selection);
+        {
+            let w = Witness::current(
+                model,
+                Pane::Secondary,
+                secondary_id,
+                Some(PeerId(99)),
+                painted(&g),
+            )
+            .unwrap();
+            assert!(state.selection.begin_scalar(&w, 1));
+            assert!(state.selection.extend_scalar(&w, 3));
+            assert!(state.selection.release(&w));
+            assert!(state.stage(&w));
+        }
+        model.text_selection = state;
+    };
+    choose(&mut model);
     model.drafts.insert(secondary.0, "response".into());
     let secondary_ticket = submit(&mut model, secondary, secondary_id, 32);
     let mut settings = crate::profile::Settings::default();
@@ -883,34 +961,15 @@ fn actual_split_collapse_revokes_staged_secondary_but_not_primary() {
     draw(&mut model, 900., 2.);
     assert_eq!(model.secondary, Some(secondary));
     assert_eq!(primary_ticket.strong_count(), 1);
-    assert_eq!(secondary_ticket.strong_count(), 0);
+    assert_eq!(secondary_ticket.strong_count(), 1);
     assert!(model.pending.iter().any(|p| p.id == 32));
     assert!(!model.text_selection.has_pending(secondary));
-}
-
-#[test]
-fn external_edit_modal_revokes_an_inflight_quote() {
-    use oblique_telegram::Command;
-    let (mut model, peer, _) = staged_quote_model();
-    model.request_send(peer);
-    let command = model.commands.pop().unwrap();
-    let ticket = match &command {
-        Command::SendQuote { ticket, .. } => ticket.clone(),
-        _ => panic!("typed quote expected"),
-    };
-    let editable = model.timelines[&peer]
-        .rows
-        .iter()
-        .find(|r| r.outgoing)
-        .unwrap();
-    model.change =
-        crate::actions::Change::new(model.scope, editable, crate::actions::Operation::Edit);
-    assert!(model.change.is_some());
-    let mut state = std::mem::take(&mut model.text_selection);
-    state.revalidate_model(&model);
-    model.text_selection = state;
-    assert_eq!(ticket.strong_count(), 0);
-    assert!(model.text_selection.blocked(peer));
+    draw(&mut model, 1500., 3.);
+    choose(&mut model);
+    draw(&mut model, 1500., 4.);
+    assert!(!model.text_selection.blocked(secondary));
+    draw(&mut model, 900., 5.);
+    assert!(model.text_selection.blocked(secondary));
 }
 
 #[test]

@@ -24,7 +24,7 @@ pub struct NotifyDefaults {
 }
 
 /// Replies in production and in the test environment, Verification Codes.
-const SERVICE_CHATS: [PeerId; 3] = [PeerId(1271266957), PeerId(708513), PeerId(489000)];
+pub(crate) const SERVICE_CHATS: [PeerId; 3] = [PeerId(1271266957), PeerId(708513), PeerId(489000)];
 
 impl NotifyDefaults {
     /// The category of one chat, as in `DefaultNotifyType`. A community and

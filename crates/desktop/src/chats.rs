@@ -1923,7 +1923,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     m.change = Change::new(m.scope, message, op);
                     ui.close();
                 }
-                if can_copy && shot::sendable(message) && act(ui, "Переслать…") {
+                if can_copy && forward::goes(message) && act(ui, "Переслать…") {
                     forward_id = Some(message.id);
                     ui.close();
                 }
@@ -2692,12 +2692,10 @@ pub fn render(
         false
     });
     let mut text_state = std::mem::take(&mut m.text_selection);
-    if !active
-        || p.streamer.on()
-        || m.global_search.is_open()
-        || global_search::privacy_lost(ui.ctx())
-    {
-        text_state.revoke();
+    if p.streamer.on() || m.global_search.is_open() {
+        text_state.cover();
+    } else if !active || global_search::privacy_lost(ui.ctx()) {
+        text_state.pause();
     }
     text_state.revalidate_model(m);
     text_state.begin_frame(ui.ctx());
@@ -2719,7 +2717,7 @@ pub fn render(
     }
     if !active || m.primary.is_none() {
         m.typing.clear();
-        forward::cancel(m);
+        forward::close(m);
         shot::cancel(m);
     }
     message_link::show(ui.ctx(), m, p.streamer);
@@ -2845,7 +2843,7 @@ pub fn render(
                     ui.label(RichText::new("Выберите чат").color(p.muted).size(17.));
                 });
             });
-        m.text_selection.revoke();
+        m.text_selection.cover();
         m.text_selection.finish_frame(ui.ctx());
         return route;
     };
@@ -2902,7 +2900,7 @@ pub fn render(
     m.take_focus = None;
     details::modal(ui.ctx(), m, p, split, panel);
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
-    forward::show(ui.ctx(), m, split, p.streamer);
+    forward::show(ui.ctx(), m, split, p);
     poll::show(ui.ctx(), m, split, p.streamer);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));

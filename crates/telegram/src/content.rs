@@ -5,8 +5,8 @@
 //! can read no file references or addresses for a request in it, and no bytes
 //! besides the tiny preview of a photograph.
 use crate::{
-    Brief, Document, Failure, Headers, Marks, Message, MessageId, Picture, TextKind, authors,
-    chats, entities, headers, picture,
+    Brief, Document, Failure, Headers, Marks, Message, MessageId, Picture, Seen, TextKind, actions,
+    authors, chats, entities, forward, headers, picture,
 };
 use grammers_client::tl::{enums as e, types as t};
 use std::{borrow::Cow, sync::Arc};
@@ -33,6 +33,17 @@ pub struct Extra {
     /// None for a message which answers nothing and was not forwarded.
     pub above: Option<Arc<Headers>>,
     pub delivery: crate::Delivery,
+    /// Changes with whatever the row shows, `forward::source::mark`. Zero for
+    /// a service line and for a row which the server has not described yet.
+    pub mark: u64,
+    /// Messages with the same number belong together.
+    pub album: Option<i64>,
+    /// The message also has buttons, a page which no link in it names, or a poll
+    /// with pictures or files. They would go along with a forward, and its
+    /// question does not show them.
+    pub more: bool,
+    /// The message is a page of its own, and every copy says whose it is.
+    pub rich: bool,
     /// Bounded passive descriptions of ordinary inline bot buttons only.
     pub inline: Option<Arc<crate::inline_buttons::Keyboard>>,
 }
@@ -86,7 +97,7 @@ impl Who {
 }
 
 /// A one-time attachment is never opened here.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Once {
     Photo,
     Video,
@@ -94,7 +105,7 @@ pub enum Once {
     Round,
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// The text is the whole message.
     #[default]
@@ -343,6 +354,13 @@ impl Message {
             self.extra.marks.covered(&self.text).into()
         } else {
             self.text.as_str().into()
+        }
+    }
+
+    pub fn seen(&self) -> Seen {
+        Seen {
+            id: self.id,
+            mark: self.extra.mark,
         }
     }
 
@@ -633,6 +651,22 @@ pub(crate) fn attached(media: &e::MessageMedia) -> Kind {
     }
 }
 
+/// What a poll has besides its words, for the question and for the answers.
+pub(crate) fn poll_media(m: &t::Message) -> impl Iterator<Item = &e::MessageMedia> {
+    let poll = match &m.media {
+        Some(e::MessageMedia::Poll(media)) => Some(media),
+        _ => None,
+    };
+    poll.into_iter().flat_map(|media| {
+        let e::Poll::Poll(poll) = &media.poll;
+        let answers = poll.answers.iter().filter_map(|answer| match answer {
+            e::PollAnswer::Answer(answer) => answer.media.as_ref(),
+            _ => None,
+        });
+        media.attached_media.iter().chain(answers)
+    })
+}
+
 /// The part of a row which the text does not say. The second value is false
 /// for a kind which must not show the text or caption of the message.
 pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
@@ -643,7 +677,9 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         (Kind::Photo, Some(e::MessageMedia::Photo(photo))) => picture::of(photo, sensitive(m)),
         _ => None,
     };
-    let extra = Extra {
+    let buttons = matches!(m.reply_markup, Some(e::ReplyMarkup::ReplyInlineMarkup(_)));
+    let more = buttons || m.rich_message.is_some() || actions::hides_page(m);
+    let mut extra = Extra {
         kind,
         protected: limits.protected || limits.withheld,
         expires: expires(m.date, m.ttl_period),
@@ -652,12 +688,17 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         marks: Marks::default(),
         above: None,
         delivery: Default::default(),
+        mark: 0,
+        album: m.grouped_id,
+        more: more || poll_media(m).next().is_some(),
+        rich: m.rich_message.is_some(),
         inline: if text {
             crate::inline_buttons::project(m)
         } else {
             None
         },
     };
+    extra.mark = forward::source::mark(m, &extra);
     (extra, text)
 }
 

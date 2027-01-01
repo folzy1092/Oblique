@@ -641,44 +641,22 @@ pub(crate) struct Prepared {
     pub quote: oblique_telegram::quote_reply_state::Request,
     pub ticket: Weak<()>,
 }
+/// What a person has sent goes out, whatever they open next: another chat,
+/// another window, a photograph. Only its account, its chat or the quoted
+/// message itself can end it, and the worker reads all of that once more.
 fn flight_current(model: &crate::model::Model, key: RowKey) -> bool {
-    let pane = match key.pane {
-        Pane::Primary => model.primary,
-        Pane::Secondary => model.secondary,
+    let row = || {
+        let rows = &model.timelines.get(&key.peer)?.rows;
+        let index = rows.binary_search_by_key(&key.message.0, |row| row.id.0);
+        rows.get(index.ok()?)
     };
-    if model.scope != key.scope
-        || pane != Some(key.peer)
-        || !model.online()
-        || model.sync_delayed
-        || model.global_search.is_open()
-        || model.split_pick
-        || model.change.is_some()
-        || model.details.is_some()
-        || model.save_document.is_some()
-        || model.forward.is_some()
-        || model.shot.is_some()
-        || model.poll.is_some()
-        || model.removal.is_some()
-        || model.waits_for(key.peer, key.message).is_some()
-        || !super::may_copy(model, key.peer)
-        || !model
-            .owner_peer()
-            .is_some_and(|owner| owner.0 > 0 && owner != key.peer)
-        || key.peer.0 <= 0
-        || !model.dialog(key.peer).is_some_and(|d| d.group.is_none())
-    {
-        return false;
-    }
-    let Some(t) = model.timelines.get(&key.peer) else {
-        return false;
-    };
-    t.history_epoch == key.history_epoch
-        && t.shared_revision.checked_add(1) == Some(key.revision)
-        && t.rows
-            .binary_search_by_key(&key.message.0, |row| row.id.0)
-            .ok()
-            .and_then(|i| t.rows.get(i))
-            .is_some_and(ordinary)
+    model.scope == key.scope
+        && model.online()
+        && !model.closed_sharing.contains(&key.peer)
+        && model
+            .dialog(key.peer)
+            .is_some_and(|dialog| dialog.group.is_none())
+        && row().is_none_or(ordinary)
 }
 
 /// One local gesture and one explicitly staged quote, both transient. The
@@ -740,17 +718,25 @@ impl State {
         }
     }
 
+    /// The account ends: a lock, a sign-out, another account.
     pub(crate) fn revoke(&mut self) {
+        self.cover();
+        self.revoke_flights(|_| true);
+    }
+    /// The chats are no longer in front. What has not been sent yet ends.
+    pub(crate) fn cover(&mut self) {
         if let Some(q) = self.pending.take() {
             self.mark_revoked(q.key.peer);
         }
-        self.revoke_flights(|_| true);
         self.secondary_width = None;
+        self.pause();
+    }
+    /// Another window is in front. Only what is just being marked ends.
+    pub(crate) fn pause(&mut self) {
         self.selection.clear();
         self.menu = None;
     }
-    /// A physical pane collapse revokes only its own leases, including
-    /// acknowledged Pending sends which no longer have an editor preview.
+    /// A physical pane collapse ends only what has been chosen in that pane.
     pub(super) fn secondary_hidden(&mut self) {
         if self
             .pending
@@ -760,7 +746,6 @@ impl State {
         {
             self.mark_revoked(q.key.peer);
         }
-        self.revoke_flights(|key| key.pane == Pane::Secondary);
         if self
             .selection
             .drag

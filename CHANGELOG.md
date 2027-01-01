@@ -104,6 +104,42 @@
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
   переслать и удалить.
+* Переслать можно сообщение любого вида, а не только текст из личного чата:
+  фотографию, видео, файл, голосовое сообщение, стикер, опрос или целый альбом.
+  Получателем может быть человек, бот, группа, канал или «Избранное», которое
+  стоит в списке первым. Чат, куда такое не отправить, показан серым с причиной.
+* При пересылке можно скрыть имя отправителя и подпись. Получателя можно выбрать
+  стрелками и Enter, а Ctrl+Enter (на Mac Command+Enter) пересылает.
+* Только что отправленный текст можно сразу переслать.
+* Двойной щелчок по имени получателя больше не пересылает сообщение и не
+  закрывает окно. Список и вопрос начинают отвечать через полсекунды, а строки
+  над полем ввода через полсекунды после любого окна.
+* Подтверждённая пересылка больше не отменяется, если вперёд вышла другая
+  программа или не удалось что-то другое. Если сообщение или получатель
+  изменились или соединение прервалось, Oblique говорит, почему закрыл окно.
+  Скрытый режимом стримера текст переслать нельзя.
+* Из альбома уходят загруженные части. Вопрос говорит, если это может быть
+  не весь альбом. Если одну из них переслать нельзя, Oblique называет её
+  и причину.
+* Двойной щелчок по «Отменить повтор» убирает одну строку, а не две.
+* После неудачной пересылки видно, ушло ли сообщение. Если ничего не
+  переслано, Oblique называет причину и оставляет окно открытым для новой
+  попытки. Раньше он почти всегда просил проверить чат получателя.
+* Если Telegram не подтвердил пересылку, она ждёт строкой над полем ввода
+  в чате получателя, даже после перезапуска. Этот чат сам появится в списке.
+  «Повторить» отправляет только то, на что нет подтверждения. Само ничего
+  не повторяется. Пока такая строка есть, старая сборка не откроет очередь
+  сообщений этого аккаунта.
+* Теперь можно переслать ответ на другое сообщение, переслать текст боту
+  и в чат с таймером удаления или с запретом копирования. Раньше Oblique
+  отказывал уже после подтверждения. Из личного чата с таймером и из любого
+  чата с запретом копирования пересылать по-прежнему нельзя. В группах и каналах
+  решает только таймер самого сообщения.
+* В личном чате можно ответить с цитатой: выделите часть сообщения мышью и
+  выберите «Ответить с цитатой» в меню правой кнопки. Если сообщение
+  изменилось или удалено, ответ не уходит и не превращается в обычный. Пока
+  такой ответ ждёт повтора, старая сборка не откроет очередь сообщений этого
+  аккаунта.
 * Удалить можно любое сообщение, на которое у вас есть право, и не только
   у себя. Вопрос говорит, у кого оно исчезнет, а флажок выбирает, удалять ли
   его у собеседника или у участников группы. Раньше удалялись только свои тексты
@@ -143,6 +179,30 @@ Older messages load while scrolling up, and tall rows no longer push the text aw
 An answer shows the name and a line of the message it answers, or the quoted part.
 A click there shows the message itself. A forwarded message says from whom it is.
 The line above the message field names the answered message instead of its number.
+A message of any kind can be forwarded to people, bots, groups, channels and Saved
+Messages, which stand first. Of an album the loaded parts go, and the question says if
+there may be more. Chats which cannot take it are grey and say why.
+A forward can leave out the name of the sender and the caption. The arrows and Enter
+choose the chat, and Ctrl+Enter or Command+Enter forwards.
+A double click on a recipient no longer forwards at once, and one on "Отменить повтор"
+takes only one line away. A click which closes a window does not reach these lines.
+Another program in front or the failure of something else no longer stops a confirmed
+forward. If the message or the recipient changes or the connection breaks, Oblique says
+why it has closed the question.
+A text which streamer mode hides cannot be forwarded.
+A forward which has certainly not left says so with the reason and can be tried again.
+If Telegram has not confirmed a forward, it waits as a line above the message field
+of the other chat, even after a restart, and the list shows this chat. Only you can
+repeat it. While there is such a line, an older build cannot open the queue of messages
+of this account.
+In a private chat you can answer with a quote: mark a part of a message and choose
+"Ответить с цитатой" in its menu. If the message has changed or is gone, the answer
+does not go out and does not turn into an ordinary one. While such an answer waits for
+a repetition, an older build cannot open the queue of messages of this account.
+An answer to another message can be forwarded as well. A text can also go to a bot
+and into a chat with an auto-delete timer or closed for copying. Nothing goes out of a
+private chat with such a timer or a chat closed for copying. In groups and channels only
+the timer of the message itself counts.
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.

@@ -149,6 +149,17 @@ pub(crate) fn impose_limits(updates: &mut [(e::Update, State)], known: &PrivateR
     }
 }
 
+/// The same for the messages of one answer.
+pub(crate) fn impose_known(messages: &mut [e::Message], known: &PrivateRestrictions) {
+    let mut limits = Limits::default();
+    for raw in &*messages {
+        limits.note(raw, known);
+    }
+    for raw in messages {
+        limits.impose(raw);
+    }
+}
+
 /// A message which was read by its number, as the window shows it.
 pub(crate) fn single(
     mut raw: e::Message,
@@ -878,13 +889,9 @@ pub(crate) async fn answered(
     // A single old service line does not say whether the chat may be copied now,
     // so `wire.sharing` does not hear of it.
     messages.retain(|raw| row_key(raw).0.is_some_and(|p| peer_id(p) == Ok(peer)));
-    let mut limits = Limits::default();
-    for raw in &messages {
-        limits.note(raw, known);
-    }
+    impose_known(&mut messages, known);
     let mut found = HashMap::with_capacity(messages.len());
-    for mut raw in messages {
-        limits.impose(&mut raw);
+    for raw in messages {
         if let Some(row) = content::row(raw, None, names, owner)? {
             found.insert(row.id, row.answered());
         }
@@ -976,9 +983,6 @@ pub(crate) async fn send(
         (None, None) => (resolve(wire, item.peer).await?, item.reply_to.map(reply)),
         (Some(guard), Some(prepared)) => {
             let id = item.reply_to.ok_or(Failure::Changed)?;
-            if wire.waiting() != 0 {
-                return Err(Failure::Stale);
-            }
             let (reference, quote) = prepared.into_reply(item.peer, id, guard)?;
             (reference, Some(quote))
         }

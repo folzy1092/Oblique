@@ -313,7 +313,6 @@ fn read_error(error: CheckedReadError) -> Failure {
 
 fn active(wire: &Wire, owner: i64, ticket: Option<&Weak<()>>) -> Result<(), Failure> {
     if wire.session.owner()? != Some(owner)
-        || wire.waiting() != 0
         || ticket.is_some_and(|ticket| ticket.strong_count() == 0)
     {
         return Err(Failure::Stale);

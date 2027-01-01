@@ -1,6 +1,6 @@
 //! Actual ordered worker with synthetic TL, no live account or network.
 use super::*;
-use crate::quote_reply_state::{Context, Request};
+use crate::quote_reply_state::{Context, Request, guard::Guard};
 use std::cell::Cell;
 
 const USER: u32 = f::users::GetFullUser::CONSTRUCTOR_ID;
@@ -236,4 +236,97 @@ async fn changed_retry_keeps_own_pending_and_never_sends_plain_reply() {
     );
     assert!(c.outbox.lookup(random_id).is_some());
     assert!(events.try_recv().is_err());
+}
+
+/// In an account with groups there is always a packet on its way, mostly about
+/// somebody else. The quote must go out all the same, with fresh rights.
+#[tokio::test]
+async fn a_packet_about_somebody_else_does_not_stop_a_quote() {
+    let row = source();
+    for retry in [false, true] {
+        for (moment, nth) in [(USER, 1), (ROW, 1), (USER, 2)] {
+            let (a, mut events) = account(Arc::new(TestVault::default()));
+            let mut c = authorized_fixture(&a, scripted(vec![])).await;
+            let (tx, updates) = mpsc::channel(8);
+            let sent = std::rc::Rc::new(Cell::new(0));
+            let (told, first) = (sent.clone(), Cell::new(retry));
+            let met = Cell::new(0);
+            let batch = response(vec![row.clone().into()]);
+            let rpc: Script = Box::new(move |bytes| {
+                let kind = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                if kind == moment && !first.get() {
+                    met.set(met.get() + 1);
+                    if met.get() == nth {
+                        let status = t::UserStatusRecently { by_me: false }.into();
+                        let user_id = 777;
+                        let update = t::UpdateUserStatus { user_id, status }.into();
+                        let date = state().date;
+                        let packet = e::Updates::UpdateShort(t::UpdateShort { update, date });
+                        tx.try_send(UpdatesLike::Updates(packet)).unwrap();
+                    }
+                }
+                match kind {
+                    USER => Ok(documents::full(false)),
+                    ROW => Ok(batch.clone()),
+                    SEND if first.replace(false) => Err(RpcFailure::Other(Failure::Timeout)),
+                    SEND => {
+                        told.set(told.get() + 1);
+                        Ok(acknowledged(check_send(&bytes)))
+                    }
+                    _ => panic!("unexpected RPC"),
+                }
+            });
+            c.wire = Wire::fixture_with(c.wire.session.clone(), rpc, updates);
+            let lease = Arc::new(());
+            let mut result = c.execute(quote(&row, &lease)).await;
+            let Event::Pending { random_id, .. } = events.try_recv().unwrap() else {
+                panic!("pending receipt")
+            };
+            if retry {
+                assert_eq!(result, Err(Failure::Timeout));
+                result = c.execute(Command::Retry(random_id)).await;
+            }
+            assert_eq!(result, Ok(()), "{moment:x} {nth} {retry}");
+            assert_eq!(sent.get(), 1);
+            assert_ne!(c.wire.waiting(), 0, "the packet waits for its turn");
+        }
+    }
+}
+
+/// The journal knows texts with a quote and forwards, never both in one.
+#[test]
+fn a_forward_with_a_quote_is_no_journal_of_ours() {
+    let (vault, id) = (Arc::new(TestVault::default()), AccountId(2));
+    let mut outbox = Outbox::open(vault.clone(), id).unwrap();
+    outbox.bind(Some(5)).unwrap();
+    let guard = Guard::new(PeerId(6), &source(), 3, 8).unwrap();
+    let options = SendOptions::default();
+    outbox
+        .stage_quote(
+            PeerId(6),
+            "my reply".into(),
+            MessageId(9),
+            guard,
+            options,
+            None,
+        )
+        .unwrap();
+    let stored = vault.load(id, Record::Outbox).unwrap().unwrap();
+    let mut journal: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    let opens = |journal: &serde_json::Value| {
+        vault
+            .commit(id, Record::Outbox, journal.to_string().as_bytes())
+            .unwrap();
+        Outbox::open(vault.clone(), id).is_ok()
+    };
+    assert!(opens(&journal));
+    let item = journal["pending"][0].as_object_mut().unwrap();
+    item["text"] = "".into();
+    let guard = item.remove("quote_guard").unwrap();
+    let rows = [serde_json::json!({"id": 1, "random_id": 2, "mark": 3})];
+    let forward = serde_json::json!({"source": 7, "hide": "Nothing", "rows": rows});
+    item.insert("forward".into(), forward);
+    assert!(opens(&journal));
+    journal["pending"][0]["quote_guard"] = guard;
+    assert!(!opens(&journal));
 }

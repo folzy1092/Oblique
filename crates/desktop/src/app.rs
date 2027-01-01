@@ -300,26 +300,30 @@ impl App {
         self.model
             .text_selection
             .secondary_resize(ctx.content_rect().width());
-        if self.photo_viewer_revoke
-            || !self.photo_can_show(ctx)
+        if !self.chats_in_front()
             || self.photo_viewer.is_open()
             || self.settings.theme.streamer.on()
             || self.model.global_search.is_open()
-            || crate::chats::global_search::privacy_lost(ctx)
         {
-            self.model.text_selection.revoke();
-        } else {
-            let mut state = std::mem::take(&mut self.model.text_selection);
-            state.revalidate_model(&self.model);
-            self.model.text_selection = state;
+            self.model.text_selection.cover();
+            return;
         }
+        let mut state = std::mem::take(&mut self.model.text_selection);
+        if self.unseen(ctx) || crate::chats::global_search::privacy_lost(ctx) {
+            state.pause();
+        }
+        state.revalidate_model(&self.model);
+        self.model.text_selection = state;
     }
 
     fn photo_can_show(&self, ctx: &egui::Context) -> bool {
+        self.chats_in_front() && !self.unseen(ctx)
+    }
+    /// Whether another window is above them is not asked.
+    fn chats_in_front(&self) -> bool {
         self.page == Page::Chats
             && self.model.shows_chats()
             && !self.desk.screen_locked
-            && !self.unseen(ctx)
             && self.pending.is_none()
             && self.protection.is_none()
             && self.shield.is_none()
@@ -338,7 +342,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
-            self.model.text_selection.revoke();
+            self.model.text_selection.cover();
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
             crate::chats::pinned_bar::close_all(&mut self.model);
@@ -929,6 +933,8 @@ impl App {
         let store = self.local.take();
         crate::chats::question::cancel(&mut self.model);
         crate::paste_guard::lock(&mut self.model);
+        // An answer can have settled it since the lock began.
+        self.advice.remove(&self.model.scope.account.0);
         self.keep_advice();
         self.keep_choices();
         self.model = Model::new(Scope {
@@ -982,7 +988,7 @@ impl App {
                         scope,
                         tg::Event::Forwarded {
                             request,
-                            result: Ok(()),
+                            outcome: tg::ForwardOutcome::Sent,
                         },
                     );
                 }
@@ -2612,7 +2618,7 @@ impl eframe::App for App {
             self.photo_viewer
                 .draw(&ctx, &mut self.model, self.settings.theme.streamer, allowed);
         if outcome != crate::photo_viewer_egui::Outcome::Hidden {
-            self.model.text_selection.revoke();
+            self.model.text_selection.cover();
             crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
             crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.typing.clear();
@@ -2873,7 +2879,7 @@ impl eframe::App for App {
             {
                 // A full photo modal hides the global-search list. Revoke
                 // its lease and editor before any subsequent worker poll.
-                self.model.text_selection.revoke();
+                self.model.text_selection.cover();
                 crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
                 crate::chats::pinned_bar::close_all(&mut self.model);
                 crate::chats::revoke_inline_copy(&ctx);
@@ -2974,6 +2980,7 @@ mod tests {
     mod dialog_order;
     mod enter;
     mod expiry;
+    mod forward;
     mod held;
     mod idle_lock;
     mod inline_copy;
@@ -5292,6 +5299,48 @@ mod tests {
         assert_eq!(cold.app.settings.active, 1);
         assert!(!cold.app.settings.paste_guard);
         assert_eq!(std::fs::read(source).unwrap(), bytes);
+    }
+
+    /// Many people press Enter and change the window in the same moment.
+    #[test]
+    fn a_sent_quote_goes_out_although_the_person_leaves_at_once() {
+        type Leave = fn(&mut Lab);
+        let ways: [(&str, Leave, usize); 4] = [
+            (
+                "another window",
+                |lab| {
+                    lab.draw_input(RawInput {
+                        events: vec![egui::Event::WindowFocused(false)],
+                        ..Default::default()
+                    });
+                },
+                1,
+            ),
+            ("another page", |lab| lab.app.go(Page::Settings), 1),
+            ("another chat", |lab| lab.app.model.open(tg::PeerId(2)), 1),
+            (
+                "another account",
+                |lab| lab.app.switch(&lab.ctx.clone(), 2),
+                0,
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (number, (name, leave, left)) in ways.into_iter().enumerate() {
+            let place = crate::lab_dir(&dir).unwrap().join(number.to_string());
+            let mut lab = Lab::new(place, false);
+            lab.app.settings.slots = vec![1, 2];
+            lab.app.go(Page::Chats);
+            let (model, peer, _) = crate::chats::text_selection::tests::staged_quote_model();
+            lab.app.model = model;
+            lab.app.model.request_send(peer);
+            let command = lab.app.model.commands.pop().unwrap();
+            let Command::SendQuote { ticket, .. } = &command else {
+                panic!("typed quote expected")
+            };
+            leave(&mut lab);
+            lab.app.sync_text_selection(&lab.ctx.clone());
+            assert_eq!(ticket.strong_count(), left, "{name}");
+        }
     }
 
     #[test]

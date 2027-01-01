@@ -247,6 +247,45 @@ Telegram не сообщает, исчезла ли копия на другой
 Удалить сразу несколько сообщений пока нельзя. В автономном стенде удаление
 сразу получает успешный ответ. На настоящих чатах оно ещё не проверено.
 
+## Пересылка сообщений
+
+Щёлкните правой кнопкой по сообщению любого вида и выберите «Переслать…». Из
+альбома уходят все его части, которые загружены в этом чате. Если рядом с ними
+загружено не всё, окно говорит, что это может быть не весь альбом. Тогда
+прокрутите чат к этому месту, подождите загрузки и начните заново. В списке
+первым стоит «Избранное», за ним загруженные чаты: люди, боты, группы и каналы,
+потом архив. Порядок не меняется, пока окно открыто. Чат, куда такое сообщение
+точно не отправить, показан серым, и рядом с именем стоит причина. Получателя
+можно найти по имени и выбрать стрелками и клавишей Enter.
+
+Затем сверьте имя и ID чата и то, что уйдёт. Флажки решают, видно ли в копии имя
+отправителя и подпись, и отключают звук. Копия без подписи всегда уходит и без
+имени. Ничего не отправляется, пока вы не нажмёте «Переслать» или Ctrl+Enter,
+а на Mac Command+Enter. С Shift сообщение уйдёт без звука. Простой Enter сначала
+нажимает «Отмена». Первые полсекунды и список, и вопрос не слушают ни мышь,
+ни эти клавиши, поэтому двойной щелчок ничего не выберет и не отправит. Если
+сообщение или получатель изменились или соединение прервалось, окно закроется
+и скажет почему. Другая программа впереди закрывает вопрос, но не отменяет
+пересылку, которую вы уже подтвердили.
+
+Перед отправкой Oblique заново спрашивает Telegram о сообщении и об обоих чатах.
+Не пересылаются защищённые, исчезающие и платные сообщения, сообщения
+с таймером удаления, истории, звонки и служебные строки. Чаты, которые берут
+плату за сообщения, и чаты с темами не принимают пересылку из Oblique. Если
+одно сообщение альбома переслать нельзя, не уйдёт ничего, а Oblique назовёт это
+сообщение и причину. Кнопки, карточка сайта без ссылки в тексте и картинки
+опроса уходят вместе с сообщением, и окно предупреждает о них.
+
+Если Telegram не ответил, пересылка ждёт строкой над полем ввода в чате
+получателя, даже после перезапуска. Сама она не повторяется. Проверьте этот чат
+и нажмите «Повторить» или уберите строку. Неудачный повтор ничего не говорит
+о первой попытке, и строка напоминает об этом. Если с тех пор изменились
+текст, вложение или адреса кнопок сообщения, оно не уйдёт. Закрытие окна не
+отзывает то, что уже отправлено.
+
+Переслать несколько отдельных сообщений сразу или добавить комментарий пока
+нельзя. На настоящих чатах пересылка ещё не проверена.
+
 ## Когда собеседник печатает
 
 В заголовке личного чата под именем вместо времени посещения появляется
@@ -298,7 +337,7 @@ Oblique сначала покажет адрес и спросит. Другие
 оформление не пропало. Это относится и к сообщению, для которого автор сам
 выбрал размер или адрес карточки сайта. Сами карточки Oblique пока не
 показывает, поэтому сообщение с карточкой другого сайта, чем в тексте, можно
-только прочитать и удалить.
+только прочитать, удалить и переслать, а окно пересылки предупредит о карточке.
 
 ## Ответы и пересланные сообщения
 
@@ -323,7 +362,17 @@ Oblique сначала покажет адрес и спросит. Другие
 непрочитанных. С клавишей Ctrl она сразу ведёт вниз. До кнопки можно дойти
 клавишей Tab.
 Сообщение из другого чата или историю отсюда открыть нельзя: видно только
-то, что пришло вместе с ответом. Ответить с цитатой пока нельзя.
+то, что пришло вместе с ответом.
+
+В личном чате можно ответить с цитатой: выделите мышью часть сообщения,
+нажмите на неё правой кнопкой и выберите «Ответить с цитатой». Цитата
+берётся из одного текстового сообщения, до 1024 знаков и без оформления. В
+группах и каналах, у сообщений со спойлером или таймером и вместе с отложенной
+отправкой это пока не работает. Перед отправкой Oblique сверяет сообщение с
+Telegram. Если оно изменилось, удалено или его нельзя копировать, ответ не
+уходит и не превращается в обычный, а текст остаётся у вас. Другое окно поверх
+Oblique выбранной цитате не мешает. Если же до отправки открыть другой чат или
+другую страницу, выберите её заново.
 
 У пересланного сообщения видно, от кого оно, а у публикации канала ещё
 и подпись. Скрытое имя остаётся просто именем. Режим стримера скрывает эти
@@ -721,7 +770,8 @@ Oblique этот файл не откроют. **Экспортировать н
 У входящих и исходящих сообщений есть отдельные действия
 по двойному щелчку. На обычном тексте в доступном чате можно открыть ответ,
 скопировать текст, начать правку своего сообщения или выбрать адресата
-для пересылки. Отправку нужно подтвердить отдельно. Реакции и правка
+для пересылки. Пересылка открывается и на сообщениях без текста, кроме файлов,
+которые открывает сам щелчок. Отправку нужно подтвердить отдельно. Реакции и правка
 входящих сообщений при таком выборе остаются отключёнными.
 
 В меню сообщения супергруппы есть пункт «Копировать ссылку на сообщение»,
@@ -750,7 +800,8 @@ Oblique этот файл не откроют. **Экспортировать н
 с перечёркнутым глазом для его выключения.
 
 Скрытые вложения и опросы не открываются, а снимок скрытого сообщения сделать нельзя.
-Чтобы переслать сообщение в чат со скрытым именем, сначала выключите режим.
+Чтобы переслать скрытое сообщение или выбрать чат со скрытым именем, сначала
+выключите режим. «Избранное» остаётся в списке получателей всегда.
 
 Режим меняет только показ. Поле ввода, поисковый запрос, текст открытой правки, сведения
 об аккаунтах и скопированный текст остаются видимыми. Oblique пока не отличает
@@ -796,14 +847,11 @@ Enter всегда начинает новую строку.
 
 ## Действия в личном чате
 
-* Щёлкните правой кнопкой по обычному тексту и выберите «Переслать…».
-  Найдите получателя среди загруженных личных чатов, сверьте имя и ID.
-  Можно включить «Без звука». После нажатия «Переслать» закрытие окна
-  не гарантирует отмену. Если подтверждение не пришло, проверьте чат получателя.
-* В том же меню откройте «Снимок сообщения…». Добавьте до семи предыдущих
-  обычных сообщений подряд, выберите тему, фон и отображение времени.
-  Имена скрыты, но личные сведения могут остаться в тексте. Перед копированием
-  изображения клиент заново проверит доступ. Сохранения на диск нет.
+* Щёлкните правой кнопкой по обычному тексту и выберите «Снимок сообщения…».
+  Добавьте до семи предыдущих обычных сообщений подряд, выберите тему, фон
+  и отображение времени. Имена скрыты, но личные сведения могут остаться
+  в тексте. Перед копированием изображения клиент заново проверит доступ.
+  Сохранения на диск нет.
 * В «Студии» на стенде выберите «Посмотреть изображение» у «Пейзаж.png».
   Для PNG и JPEG доступны масштабирование до 400% и перемещение мышью
   или стрелками. Если загрузка не удалась, её можно повторить.
@@ -940,6 +988,35 @@ Oblique warns if it may have stayed. After a break in the middle of the request
 the result is unknown. Oblique says so and does not repeat it. Several messages
 at once cannot be deleted yet, and none of this has been tried with real chats.
 
+**Переслать…** in the menu forwards a message of any kind. Of an album all parts go
+which are loaded in this chat. If not everything beside them is loaded, the dialog
+says that this may not be the whole album. Then scroll there, wait for the messages
+and begin again. The list begins with Saved Messages (**Избранное**), then come the
+loaded people, bots, groups and channels, and the archive last. Nobody moves in it
+while it is open. A chat which surely cannot take the message is grey, with the
+reason beside its name. Search by name, and choose with the arrows and Enter. Then
+compare the name and the ID, and see what goes. Boxes decide whether the copy shows
+the name of the sender and the caption, and whether it comes without a sound. A copy
+without its caption never shows the name either. Nothing is sent before
+**Переслать** or Ctrl+Enter (Command on macOS), with Shift silently. Enter alone
+first presses **Отмена**. Neither the list nor the question hears the mouse or these
+keys for its first half second, so a double click chooses and sends nothing. If the
+message or the recipient changes or the connection breaks, the dialog closes and
+says why. Another program in front closes the question, but it does not stop a
+forward which you have confirmed.
+Oblique first asks Telegram again about the message and both chats. Protected,
+one-time and paid messages, those with an auto-delete timer, stories, calls and
+service lines are not forwarded, and neither is anything to chats with topics or to
+chats which take money for messages. One message of an album which may not go stops
+them all, and Oblique names it with the reason. Buttons, the card of a site to
+which no link in the text leads and the pictures of a poll go along, and the dialog
+says so. Without an answer the forward waits as a line above the message field of
+the other chat, even after a restart, and only you can repeat it. Look into that
+chat first. A repetition which fails says nothing about the first attempt, and the
+line reminds of that. A message whose text, attachment or addresses of buttons
+have changed since then does not go. Several separate messages at once and a comment
+are not possible yet, and none of this has been tried with real chats.
+
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as
 well. Choosing a contact opens its chat. If the
@@ -996,8 +1073,8 @@ Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
 because it would lose its look. The same goes for a message whose author has
 chosen the size or the address of the card of a site. Oblique shows no cards yet,
-so a message with a card of another site than its text can only be read and
-deleted.
+so a message with a card of another site than its text can only be read,
+deleted and forwarded, and the forwarding dialog tells about the card.
 
 An answer shows the name and one line of the message it answers above its text,
 or the part which the sender has quoted, in at most two lines. A click there, or
@@ -1014,7 +1091,19 @@ sending, and the line above the message field says what you are answering. For
 messages which are not loaded, Oblique asks Telegram for that line by itself, but
 only for the answers on the screen, and tries again later if this fails. A
 message of another chat or a story cannot be opened from here, only what came
-with the answer is shown. You cannot answer with a quote yet. A forwarded message
+with the answer is shown.
+
+In a private chat you can answer with a quote: mark a part of a message with the
+mouse, press the right button on it and choose "Ответить с цитатой". The quote
+comes from one text message, has up to 1024 characters and no formatting. Groups
+and channels, messages with a spoiler or a timer, and scheduled sending are not
+supported yet. Before sending, Oblique compares the message with Telegram. If it
+has changed, is gone or must not be copied, the answer does not go out and does not
+turn into an ordinary one, and its text stays with you. Another window above
+Oblique does not disturb a chosen quote. If you open another chat or page before
+sending, choose it again.
+
+A forwarded message
 says from whom it is, and a channel post also its signature. A hidden name stays
 only a name. Streamer mode hides these names and lines together with the names
 and texts of the chat. A snapshot of a message does not contain them.
@@ -1146,8 +1235,7 @@ Older builds may reject queued messages with these options.
 **Отложить** schedules text in UTC. Choose a preset or use **Дата и время…**
 to select a day, hour and minute up to 30 days ahead. **Применить** updates
 the draft's schedule. Press Send separately. The context menu for ordinary direct
-text opens either a recipient picker with a separate forward confirmation
-or an image preview of up to eight adjacent messages. Clipboard copy
+text also opens an image preview of up to eight adjacent messages. Clipboard copy
 requires another access check. Select a small PNG or JPEG document to
 preview it in memory. In `--lab`, delivery is simulated locally.
 

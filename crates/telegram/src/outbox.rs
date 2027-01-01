@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use grammers_client::tl::{Identifiable, functions as f};
 use grammers_session::types::PeerId as Id;
 use oblique_store::{DraftMark, PruneDrafts};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,9 @@ use crate::{
 };
 
 const LIMIT: usize = 128;
+mod copies;
 mod limits;
+pub(crate) use copies::{Copied, Forwarding};
 pub(crate) use limits::Limits;
 
 #[derive(Serialize, Deserialize)]
@@ -30,6 +33,9 @@ pub(crate) struct Intent {
     // Original v1 journals have neither flag. Keep their shape for ordinary sends.
     #[serde(default, skip_serializing_if = "SendOptions::is_default")]
     pub(crate) options: SendOptions,
+    // Nor do they know forwards. Then the text is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forward: Option<Forwarding>,
 }
 
 impl SendOptions {
@@ -45,7 +51,24 @@ impl Drop for Intent {
 }
 
 impl Intent {
+    /// The request which sends it.
+    pub(crate) fn method(&self) -> u32 {
+        match self.forward {
+            Some(_) => f::messages::ForwardMessages::CONSTRUCTOR_ID,
+            None => f::messages::SendMessage::CONSTRUCTOR_ID,
+        }
+    }
+
     pub(crate) fn pending(&self, request: Option<u64>) -> Event {
+        if let Some(forward) = &self.forward {
+            return Event::ForwardPending {
+                request,
+                peer: self.peer,
+                random_id: self.random_id,
+                left: forward.rows.len(),
+                options: self.options,
+            };
+        }
         Event::Pending {
             request,
             peer: self.peer,
@@ -94,9 +117,12 @@ impl Outbox {
                         || Id::from_bot_api_dialog_id(item.peer.0).is_none()
                         // Expired dates remain visible for explicit local dismissal.
                         || item.options.schedule_date.is_some_and(|date| date <= 0 || date == i32::MAX)
-                        || !valid_text(&item.text)
+                        || !match &item.forward {
+                            Some(forward) => item.text.is_empty() && forward.valid(&mut ids),
+                            None => valid_text(&item.text),
+                        }
                         || item.reply_to.is_some_and(|id| id.0 <= 0)
-                        || item.quote_guard.is_some_and(|guard| !guard.valid() || item.reply_to.is_none() || item.peer.0 <= 0 || item.options.schedule_date.is_some())
+                        || item.quote_guard.is_some_and(|guard| !guard.valid() || item.forward.is_some() || item.reply_to.is_none() || item.peer.0 <= 0 || item.options.schedule_date.is_some())
                 })
             {
                 return Err(VaultError::Corrupt.into());
@@ -181,10 +207,22 @@ impl Outbox {
                 .map_err(|_| Failure::Stopped)?
                 .to_ne_bytes(),
         );
-        if id == 0 || self.lookup(id).is_some() {
+        if id == 0 || self.lookup(id).is_some() || self.copies(id) {
             return Err(Failure::Stopped);
         }
         Ok(id)
+    }
+
+    /// One for each message of a forward, all different.
+    pub(crate) fn fresh_ids(&self, count: usize) -> Result<Vec<i64>, Failure> {
+        let mut ids = Vec::with_capacity(count);
+        while ids.len() < count {
+            let id = self.fresh_id()?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     pub(crate) fn stage(
@@ -239,6 +277,7 @@ impl Outbox {
             quote_guard,
             options,
             random_id: id,
+            forward: None,
         });
         // Only a fresh composer send has a draft. Never retain its mark or
         // invoke its callback when retrying, deferring or finishing an intent.
