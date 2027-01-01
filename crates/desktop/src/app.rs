@@ -1,5 +1,9 @@
 use crate::{
-    Startup, chats,
+    Startup,
+    chats::{
+        self,
+        question::{meant, pressed, settled},
+    },
     model::Model,
     profile::{self, Local, Reply, Settings},
     theme::{Mode, Palette},
@@ -294,7 +298,7 @@ impl App {
 
     fn photo_can_show(&self, ctx: &egui::Context) -> bool {
         self.page == Page::Chats
-            && self.model.auth == Auth::Authorized
+            && self.model.shows_chats()
             && !self.desk.screen_locked
             && !self.unseen(ctx)
             && self.pending.is_none()
@@ -303,13 +307,6 @@ impl App {
             && !self.joining
             && !self.model.split_pick
             && (self.local.is_some() || self.startup.lab)
-    }
-    fn photo_texture<'a>(
-        m: &'a Model,
-        row: (tg::PeerId, tg::MessageId),
-        picture: &'a std::sync::Arc<tg::Picture>,
-    ) -> Option<&'a egui::TextureHandle> {
-        m.loads.viewer_texture(row, picture)
     }
     fn go(&mut self, page: Page) {
         if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
@@ -329,7 +326,7 @@ impl App {
             self.model.profile.forget();
             crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
-            crate::chats::removal::close(&mut self.model);
+            crate::chats::question::close(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
             crate::chats::message_link::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
@@ -406,8 +403,9 @@ impl App {
         self.model.draft_changed = false;
         true
     }
-    fn removing(&self) -> bool {
-        self.model.removal.as_ref().is_some_and(|r| r.busy())
+    /// Why the account has to stay until an answer arrives.
+    fn unanswered(&self) -> Option<&'static str> {
+        crate::chats::question::busy(&self.model)
     }
     fn keep_advice(&mut self) {
         if let Some(advice) = self.model.last_advice() {
@@ -525,7 +523,7 @@ impl App {
             self.model.typing.clear();
             crate::chats::shot::cancel(&mut self.model);
             crate::chats::forward::cancel(&mut self.model);
-            crate::chats::removal::withdraw(&mut self.model);
+            crate::chats::question::withdraw(&mut self.model);
             self.model.revoke_contact_change();
             crate::chats::poll::cancel(&mut self.model);
             crate::chats::message_link::cancel(&mut self.model);
@@ -534,8 +532,10 @@ impl App {
             self.model.invite.stop();
         }
         // The answer is told to the account which has asked for it.
-        if action.leaves() && self.removing() {
-            self.model.fail(crate::chats::removal::WAIT);
+        if action.leaves()
+            && let Some(reason) = self.unanswered()
+        {
+            self.model.fail(reason);
             return;
         }
         // Do not snapshot the still-editable composer while the worker may
@@ -696,7 +696,7 @@ impl App {
         self.entry.zeroize();
         self.repeat.zeroize();
         self.model.qr = None;
-        crate::chats::removal::cancel(&mut self.model);
+        crate::chats::question::cancel(&mut self.model);
         self.model.commands.clear();
         self.player = Default::default();
         forget_inputs(ctx);
@@ -747,7 +747,7 @@ impl App {
         self.model.profile.forget();
         self.model.shot = None;
         crate::chats::forward::cancel(&mut self.model);
-        crate::chats::removal::withdraw(&mut self.model);
+        crate::chats::question::withdraw(&mut self.model);
         self.model.revoke_contact_change();
         crate::chats::poll::cancel(&mut self.model);
         crate::chats::message_link::cancel(&mut self.model);
@@ -768,7 +768,8 @@ impl App {
             || self.job.is_some()
             || self.wizard.busy()
             || self.updates.busy()
-            || (self.client.is_some() && (!self.model.send_requested.is_empty() || self.removing()))
+            || (self.client.is_some()
+                && (!self.model.send_requested.is_empty() || self.unanswered().is_some()))
         {
             return;
         }
@@ -844,6 +845,29 @@ impl App {
             client.want(self.model.scope, pictures);
         }
     }
+    /// Whatever is on the screen, the account goes on. Nobody sees a chat which
+    /// is `covered` by an open photograph, so nothing says that it is read.
+    fn end_frame(&mut self, ctx: &egui::Context, covered: bool) {
+        self.ask_about_chats(ctx);
+        self.tell_drawn(ctx);
+        self.diagnostics.commands(self.model.commands.len());
+        for command in std::mem::take(&mut self.model.commands) {
+            match command {
+                Command::Typing(_) if covered => (),
+                Command::Read { .. } if covered => self.model.commands.push(command),
+                command => self.submit(command),
+            }
+        }
+        if self.local.is_some() {
+            self.model.capture_view();
+        }
+        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
+            self.dirty(ctx);
+        }
+        if self.job.is_some() || self.wizard.busy() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
         egui::CentralPanel::default().show(ui,|ui| {
             ui.vertical_centered(|ui| {
@@ -856,11 +880,13 @@ impl App {
                 }
                 if self.confirm_exit {
                     ui.colored_label(Color32::from_rgb(229,90,90), "Несохранённые изменения и черновики будут потеряны.");
-                    if ui.button("Подтверждаю выход без сохранения").clicked(){
+                    let ready = settled(ui.ctx(), "exit");
+                    let lose = egui::Button::new("Подтверждаю выход без сохранения");
+                    if pressed(&ui.add_enabled(ready, lose)) {
                         self.joining=true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    if ui.button("Отмена").clicked() {self.confirm_exit=false;}
+                    if meant(&ui.button("Отмена")) {self.confirm_exit=false;}
                 } else if action==AfterSave::Close && ui.button("Закрыть без сохранения…").clicked(){
                     self.confirm_exit=true;
                 }
@@ -873,7 +899,7 @@ impl App {
         self.diagnostics = Default::default();
         let client = self.client.take();
         let store = self.local.take();
-        crate::chats::removal::cancel(&mut self.model);
+        crate::chats::question::cancel(&mut self.model);
         crate::paste_guard::lock(&mut self.model);
         self.keep_advice();
         self.keep_choices();
@@ -1144,10 +1170,7 @@ impl App {
                                 row.peer == peer
                                     && row.id == id
                                     && row.text == *expected
-                                    && crate::actions::Change::eligible(
-                                        row,
-                                        crate::actions::Operation::Edit,
-                                    )
+                                    && crate::actions::Change::eligible(row)
                             })
                         });
                     let result = if valid {
@@ -1180,24 +1203,8 @@ impl App {
                         self.model.ingest(scope, tg::Event::Message(row));
                     }
                 }
-                Command::DeleteForMe {
-                    peer,
-                    id,
-                    ref expected,
-                } => {
-                    if self.model.timelines.get(&peer).is_some_and(|t| {
-                        t.rows
-                            .iter()
-                            .any(|v| v.id == id && v.outgoing && v.text == *expected)
-                    }) {
-                        self.model.ingest(
-                            scope,
-                            tg::Event::Deleted {
-                                peer: Some(peer),
-                                ids: vec![id],
-                            },
-                        );
-                    }
+                Command::CheckDeletion { .. } | Command::DeleteMessages { .. } => {
+                    crate::chats::deletion::stand(&mut self.model, &command);
                 }
                 Command::Archive { peer, archived } => self
                     .model
@@ -1960,7 +1967,7 @@ impl App {
                     // The worker answers only between two attempts.
                     self.stop_connection(ui.ctx());
                 } else {
-                    crate::chats::removal::withdraw(&mut self.model);
+                    crate::chats::question::withdraw(&mut self.model);
                     self.start.hold();
                     self.submit(Command::Disconnect);
                 }
@@ -2384,16 +2391,20 @@ impl App {
             Page::SignOut => {
                 ui.heading(format!("Завершить сеанс №{}?", self.settings.active));
                 ui.label("Для этого аккаунта в Oblique потребуется новый вход в Telegram. Локальные черновики сохранятся. Другие сеансы остаются открыты.");
-                if p.action(ui, "Отмена", true).clicked() {
+                if meant(&p.action(ui, "Отмена", true)) {
                     self.back();
                 }
                 if self.model.auth == Auth::Authorized && self.client.is_some() {
+                    let end = |ui: &mut Ui| {
+                        let ready = settled(ui.ctx(), "sign-out");
+                        ui.add_enabled_ui(ready, |ui| p.action(ui, "Завершить этот сеанс", false))
+                            .inner
+                    };
                     if !self.model.pending.is_empty() || !self.model.send_requested.is_empty() {
                         ui.label("Сначала проверьте неподтверждённые сообщения.");
-                    } else if p.action(ui, "Завершить этот сеанс", false).clicked()
-                    {
+                    } else if pressed(&end(ui)) {
                         self.model.drop_group();
-                        crate::chats::removal::withdraw(&mut self.model);
+                        crate::chats::question::withdraw(&mut self.model);
                         self.model.drop_channel();
                         self.model.drop_invite();
                         self.submit(Command::Logout);
@@ -2422,6 +2433,10 @@ impl eframe::App for App {
         self.diagnostics.begin_frame();
         if ctx.input(chats::message_link::left) {
             chats::message_link::interrupt(&mut self.model);
+        }
+        // A window which nobody sees draws no question which could end itself.
+        if self.unseen(ctx) {
+            chats::question::close(&mut self.model);
         }
         // A privacy boundary may be observed in logic even when eframe skips
         // the UI, or focus may leave and return within the same raw batch.
@@ -2515,6 +2530,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         let unseen = self.unseen(ctx);
+        self.photo_viewer.freeze(&mut self.model);
         self.model.loads.tidy(ctx, unseen);
         if let Some(account) = account {
             account.apply(self, ctx);
@@ -2536,23 +2552,20 @@ impl eframe::App for App {
         self.model.loads.begin(&ctx);
         let revoked = std::mem::take(&mut self.photo_viewer_revoke);
         let allowed = !revoked && self.photo_can_show(&ctx);
-        let drawn = self.photo_viewer.draw(
-            &ctx,
-            &self.model,
-            self.settings.theme.streamer,
-            allowed,
-            Self::photo_texture,
-        );
-        if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
+        let outcome =
+            self.photo_viewer
+                .draw(&ctx, &mut self.model, self.settings.theme.streamer, allowed);
+        if outcome != crate::photo_viewer_egui::Outcome::Hidden {
             crate::chats::pinned_bar::close_all(&mut self.model);
-            if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
-                self.model
-                    .loads
-                    .touch_viewer((keep.peer, keep.message), keep.photo, keep.texture);
-                ctx.request_repaint_after(Duration::from_secs(10));
-            }
             self.model.typing.clear();
-            self.tell_drawn(&ctx);
+            match outcome {
+                crate::photo_viewer_egui::Outcome::Showing => self.end_frame(&ctx, true),
+                // Nobody needs its larger file any more. The chats say in the
+                // next frame what they need.
+                crate::photo_viewer_egui::Outcome::Dismissed => ctx.request_repaint(),
+                // A lock may have closed it, and nothing leaves behind that.
+                _ => self.tell_drawn(&ctx),
+            }
             return;
         }
         // Not under an open photograph, so that the list behind it stays ready.
@@ -2774,6 +2787,7 @@ impl eframe::App for App {
             self.line_pressed(&ctx);
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
+            crate::chats::deletion::show(&ctx, &mut self.model, p);
             crate::chats::links::show(&ctx, &mut self.model, p);
             crate::chats::links::open_chosen(&ctx, &mut self.model, self.startup.lab);
             crate::contacts::new_group::report(&ctx, &mut self.model, p);
@@ -2795,13 +2809,10 @@ impl eframe::App for App {
                 None => (),
             }
             let allowed = self.photo_can_show(&ctx);
-            if self.photo_viewer.begin(
-                &ctx,
-                &self.model,
-                self.settings.theme.streamer,
-                allowed,
-                Self::photo_texture,
-            ) {
+            if self
+                .photo_viewer
+                .begin(&ctx, &mut self.model, self.settings.theme.streamer, allowed)
+            {
                 crate::chats::pinned_bar::close_all(&mut self.model);
                 crate::chats::revoke_inline_copy(&ctx);
             } else {
@@ -2858,7 +2869,6 @@ impl eframe::App for App {
         crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
-        self.ask_about_chats(&ctx);
         self.sync_inline_copy(&ctx);
         let pin_visible = self.photo_can_show(&ctx) && !self.photo_viewer.is_open();
         crate::chats::pinned_bar::auto_load_drawn(
@@ -2867,20 +2877,7 @@ impl eframe::App for App {
             self.settings.theme.streamer,
             pin_visible,
         );
-        self.tell_drawn(&ctx);
-        self.diagnostics.commands(self.model.commands.len());
-        for command in std::mem::take(&mut self.model.commands) {
-            self.submit(command);
-        }
-        if self.local.is_some() {
-            self.model.capture_view();
-        }
-        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
-            self.dirty(&ctx);
-        }
-        if self.job.is_some() || self.wizard.busy() {
-            ctx.request_repaint_after(Duration::from_millis(150));
-        }
+        self.end_frame(&ctx, false);
     }
     fn output_hook(&mut self, _: &egui::Context, _: &mut egui::FullOutput) {
         self.diagnostics.end_frame();
@@ -2909,6 +2906,7 @@ mod tests {
     mod chat_details;
     mod chat_removal;
     mod contacts;
+    mod deletion;
     mod desktop;
     mod dialog_order;
     mod enter;

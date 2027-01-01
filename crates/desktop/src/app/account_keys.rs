@@ -140,6 +140,7 @@ fn chat_busy(m: &Model, ctx: &Context) -> bool {
         || m.incoming_call.is_some()
         || m.change.is_some()
         || m.removal.is_some()
+        || m.deletion.is_some()
         || m.details.is_some()
         || m.guard.pending.is_some()
         || m.guard.has_transient()

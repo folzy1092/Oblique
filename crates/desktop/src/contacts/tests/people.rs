@@ -454,6 +454,34 @@ fn the_click_which_opens_a_window_never_confirms_it() {
     assert_eq!(page.m.commands.len(), 1);
 }
 
+/// The window was busy, and egui gives the click to the place where the pointer
+/// has gone in the meantime.
+#[test]
+fn a_click_on_another_button_never_removes_the_contact() {
+    let mut page = Page::listed();
+    let (row, field) = (page.row(PeerId(2)), page.field());
+    page.m.begin_removing(PeerId(2), row, field);
+    let texts = page.texts();
+    let (cancel, remove) = (at(&texts, "Отмена"), at(&texts, "Удалить"));
+    page.later();
+    let press = |pressed| Event::PointerButton {
+        pos: cancel,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    page.frame(vec![
+        Event::PointerMoved(cancel),
+        press(true),
+        press(false),
+        Event::PointerMoved(remove),
+    ]);
+    assert!(page.m.commands.is_empty());
+    assert!(has(&page.texts(), "Удалить из контактов?"));
+    page.click(remove);
+    assert_eq!(page.m.commands.len(), 1);
+}
+
 #[test]
 fn the_second_click_of_a_pair_does_not_close_the_window() {
     let mut page = Page::listed();
@@ -748,4 +776,38 @@ fn streamer_mode_hides_the_person_in_the_result_and_in_both_windows() {
     mask(&mut page);
     assert!(!private(&mut page, &name));
     assert!(has(&page.texts(), "Удалить из контактов?"));
+}
+
+#[test]
+fn a_click_beside_the_form_keeps_typed_names() {
+    const TITLE: &str = "Новый контакт";
+    let beside = pos2(4., 4.);
+    let mut page = Page::form();
+    page.later();
+    page.frame(vec![Event::Text(" Новая".into())]);
+    let texts = page.texts();
+    assert!(has(&texts, "Вера Новая"));
+    let name = at(&texts, "Вера Новая");
+    let press = |pressed| Event::PointerButton {
+        pos: name,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    // The window was busy, and the pointer has left it since the click.
+    let goes = Event::PointerMoved;
+    page.frame(vec![goes(name), press(true), press(false), goes(beside)]);
+    assert!(has(&page.texts(), "Вера Новая"));
+    page.later();
+    page.click(beside);
+    let texts = page.texts();
+    assert!(has(&texts, TITLE) && has(&texts, "Вера Новая"));
+    page.key(Key::Escape);
+    assert!(!has(&page.texts(), TITLE));
+    // The names of the card alone can be had again.
+    let mut page = Page::form();
+    page.later();
+    page.click(beside);
+    assert!(!has(&page.texts(), TITLE));
+    assert!(page.m.commands.is_empty());
 }

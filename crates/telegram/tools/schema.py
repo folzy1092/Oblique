@@ -38,6 +38,9 @@ ROUTES = {
         messages.getChats channels.getChannels messages.deleteChatUser channels.leaveChannel
         messages.deleteHistory
     """,
+    "account/message_delete.rs": """
+        help.getConfig messages.deleteMessages channels.deleteMessages
+    """,
     "contacts.rs": "contacts.getContacts",
     "profile.rs": "messages.getFullChat channels.getFullChannel updateUserStatus",
     "people_search.rs": "contacts.resolveUsername",
@@ -50,7 +53,7 @@ ROUTES = {
     "channel_create.rs": "channels.createChannel",
     "group_invite.rs": "messages.addChatUser channels.inviteToChannel",
     "actions.rs": """
-        messages.getMessages channels.getMessages messages.editMessage messages.deleteMessages
+        messages.getMessages channels.getMessages messages.editMessage
         messages.toggleDialogPin folders.editPeerFolders
     """,
 }

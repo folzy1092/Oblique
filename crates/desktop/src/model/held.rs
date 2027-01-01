@@ -159,7 +159,7 @@ impl Model {
         crate::chats::pinned_bar::close_all(self);
         // Each of them tells what it leaves in doubt.
         crate::chats::forward::cancel(self);
-        crate::chats::removal::cancel(self);
+        crate::chats::question::cancel(self);
         crate::chats::shot::cancel(self);
         if let Some(left) = crate::attachment::abandon(self) {
             self.fail_notice(left);
@@ -220,7 +220,7 @@ impl Model {
         }
     }
 
-    pub(super) fn is_open(&self, peer: PeerId) -> bool {
+    pub(crate) fn is_open(&self, peer: PeerId) -> bool {
         self.primary == Some(peer) || self.secondary == Some(peer)
     }
 

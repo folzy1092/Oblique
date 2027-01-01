@@ -13,7 +13,7 @@ fn export(expires: i32) -> (u32, Result<Vec<u8>, RpcFailure>) {
     )
 }
 
-fn config(date: i32) -> (u32, Result<Vec<u8>, RpcFailure>) {
+pub(super) fn config(date: i32) -> (u32, Result<Vec<u8>, RpcFailure>) {
     let mut raw = 0i32.to_bytes();
     raw.extend(date.to_bytes());
     raw.extend((date + 1200).to_bytes());

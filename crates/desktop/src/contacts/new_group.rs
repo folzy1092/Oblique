@@ -2,6 +2,7 @@
 //! Steps for one new ordinary group: people, name, explicit creation. After
 //! MawGram 0.7.0 boxes/add_contact_box.cpp and add_participants_box.cpp.
 use super::{Album, Choice, ROW, UNNAMED};
+pub(super) use crate::chats::question::pressed;
 use crate::model::{
     Model,
     contacts::{Contacts, State},
@@ -131,26 +132,6 @@ fn typing(ctx: &egui::Context) -> bool {
         _ => false,
     };
     ctx.input(|i| i.events.iter().any(typed))
-}
-
-/// Holding a key down must neither repeat a request nor dismiss its result.
-/// The second click of a double one belongs to whatever was there before.
-pub(super) fn pressed(response: &Response) -> bool {
-    let held = |event: &Event| {
-        matches!(
-            event,
-            Event::Key {
-                key: Key::Enter | Key::Space,
-                pressed: true,
-                repeat: true,
-                ..
-            }
-        )
-    };
-    response.clicked()
-        && !response.double_clicked()
-        && !response.triple_clicked()
-        && !response.ctx.input(|i| i.events.iter().any(held))
 }
 
 pub(super) fn primary(ui: &mut Ui, p: Palette, enabled: bool, text: &str) -> Response {

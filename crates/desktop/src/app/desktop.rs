@@ -404,11 +404,14 @@ impl App {
             self.desk.wanted = None;
             return;
         }
-        let busy = self.model.change.is_some() || ctx.memory(|m| m.top_modal_layer().is_some());
+        // An open photograph is no question. It closes and shows the chat.
+        let modal = ctx.memory(|m| m.top_modal_layer().is_some());
+        let busy = self.model.change.is_some() || modal && !self.photo_viewer.is_open();
         if busy || self.model.dialog(peer).is_none() {
             return;
         }
         self.desk.wanted = None;
+        self.photo_viewer_revoke = true;
         if self.page != Page::Chats {
             self.go(Page::Chats);
         }

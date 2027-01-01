@@ -237,3 +237,43 @@ fn a_poor_connection_does_not_end_the_attempts() {
     stand.load();
     assert_eq!(stand.faces.len(), 1);
 }
+
+#[test]
+fn a_picture_which_is_named_again_is_not_loaded_again() {
+    let mut stand = Stand::new();
+    stand.tell(&[(1, 10)]);
+    stand.load();
+    let texture = stand.faces[0].1;
+    // Other pages of the program are on the screen for a while.
+    let elsewhere = |stand: &mut Stand| {
+        for _ in 0..3 {
+            let mut out = stand.ctx.run_ui(RawInput::default(), |ui| {
+                stand.m.loads.begin(ui.ctx());
+                assert!(stand.m.loads.wanted(ui.ctx()).is_empty());
+            });
+            out.textures_delta.clear();
+        }
+    };
+    elsewhere(&mut stand);
+    stand.tell(&[(1, 10)]);
+    elsewhere(&mut stand);
+    assert_eq!(stand.look(), Vec::<i64>::new());
+    assert_eq!(stand.faces[0].1, texture);
+}
+
+#[test]
+fn a_picture_which_telegram_has_refused_is_tried_again_when_it_is_named_again() {
+    let mut stand = Stand::new();
+    stand.tell(&[(1, 10)]);
+    assert_eq!(stand.look(), [1]);
+    let event = Event::Picture {
+        photo: stand.wanted[0].picture.id(),
+        file: stand.wanted[0].file,
+        result: Err(oblique_telegram::PictureFailure::Gone),
+    };
+    stand.wanted.clear();
+    stand.m.ingest(stand.m.scope, event);
+    assert_eq!(stand.look(), Vec::<i64>::new());
+    stand.tell(&[(1, 10)]);
+    assert_eq!(stand.look(), [1]);
+}

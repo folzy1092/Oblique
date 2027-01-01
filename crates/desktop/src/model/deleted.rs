@@ -8,6 +8,15 @@ use super::{
 mod tests;
 
 impl Timeline {
+    /// The chat shows this part of its history, and the message is not in it.
+    pub(crate) fn lacks(&self, id: MessageId) -> bool {
+        let from = self.rows.front().map(|row| row.id.0);
+        !self.refreshing_head
+            && self.covered(id)
+            && !self.has(id)
+            && (self.end || from.is_some_and(|first| first < id.0))
+    }
+
     pub(super) fn remove_rows(
         &mut self,
         mut ids: &[MessageId],

@@ -162,10 +162,17 @@ fn commands(lab: &mut Lab) -> Vec<Command> {
             expected: expected(),
             text: "Привет".into(),
         },
-        Command::DeleteForMe {
+        Command::CheckDeletion {
+            request,
             peer,
-            id,
-            expected: expected(),
+            ids: [id].into(),
+            ticket: weak(),
+        },
+        Command::DeleteMessages {
+            request,
+            peer,
+            others: true,
+            ticket: weak(),
         },
         Command::PinDialog { peer, pinned: true },
         Command::Mute {
