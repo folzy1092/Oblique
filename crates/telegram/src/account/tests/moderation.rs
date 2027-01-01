@@ -961,3 +961,265 @@ async fn moderation_refusal_after_reserved_fence_blocks_delete_even_with_empty_q
     assert!(!c.wire.mutation_clear());
     assert!(v.can_remove(1)); // no lingering ambiguous mutation fence
 }
+
+#[tokio::test]
+async fn registered_moderation_receipts_recheck_exact_grant_after_backpressure() {
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        rc::Rc,
+    };
+    // Prove both paths against a real bounded actor event channel. Every case
+    // first receives a valid roster; later revocation happens only while the
+    // returned roster/accepted-removal receipt is waiting to publish.
+    for removing in [false, true] {
+        for mode in 0..6 {
+            let (mut owner, _) = account(Arc::new(TestVault::default()));
+            owner.generation = Some(1);
+            let (tx, mut events) = mpsc::channel(2);
+            owner.events = tx;
+            let id = 71130 + mode + i64::from(removing) * 10;
+            let peer = PeerId(-id);
+            let target = m::Target {
+                scope: scope(1),
+                peer,
+                secondary: false,
+                epoch: 1,
+            };
+            let completed = Rc::new(Cell::new(false));
+            let observed = completed.clone();
+            let mut steps = vec![reply(roster(id))];
+            if removing {
+                steps.extend([reply(roster(id)), terminal(), reply(after(id))]);
+            }
+            // Mode 2 is a genuine refusal from another lane, not fabricated
+            // actor recovery or an artificial nonempty raw queue.
+            if mode == 2 {
+                steps.push((
+                    f::updates::GetState::CONSTRUCTOR_ID,
+                    Err(RpcFailure::Other(Failure::Revoked)),
+                ));
+            }
+            let steps = Rc::new(RefCell::new(VecDeque::from(steps)));
+            let script = steps.clone();
+            let rpc: Script = Box::new(move |bytes| {
+                let (method, result) = script.borrow_mut().pop_front().expect("unexpected RPC");
+                assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), method);
+                if script.borrow().len() == usize::from(mode == 2) {
+                    observed.set(true);
+                }
+                result
+            });
+            let mut c = authorized_fixture(&owner, scripted(vec![])).await;
+            let (raw, updates) = mpsc::channel(2);
+            let mut raw = Some(raw);
+            c.wire = Wire::fixture_with(c.wire.session.clone(), rpc, updates);
+            let courier = c.wire.courier();
+            let session = c.wire.session.clone();
+            let e::messages::ChatFull::Full(full) = roster(id);
+            c.groups.watch(&[crate::Dialog {
+                peer,
+                group: Some(crate::GroupInfo::project(&full.chats[0]).into()),
+                title: "Synthetic".into(),
+                preview: String::new(),
+                head: Default::default(),
+                top_message: MessageId(0),
+                read_inbox_max_id: MessageId(0),
+                unread: 0,
+                unread_mark: None,
+                pinned: false,
+                mute: crate::dialog_mute::DialogMute::Unknown,
+                archived: false,
+            }]);
+            let consent = m::ModerationConsent::default();
+            owner
+                .moderation_view
+                .send_replace(Some(m::Foreground::pending(target, 1, &consent)));
+            let open = Command::OpenModeration {
+                request: 1,
+                target,
+                ticket: consent.ticket(),
+            };
+            let command = if removing {
+                c.command(open).await.unwrap();
+                let Event::ModerationViewed {
+                    result: Ok(view), ..
+                } = events.try_recv().unwrap()
+                else {
+                    panic!("initial authenticated roster")
+                };
+                let (seal, intent) = consent.select_removal(2, target, view, 1);
+                owner
+                    .moderation_view
+                    .send_replace(Some(m::Foreground::removing(target, 2, &consent, &seal)));
+                Command::RemoveBasicMember { intent }
+            } else {
+                open
+            };
+            assert!(c.wire.mutation_clear());
+            owner
+                .events
+                .try_send(Event::Auth(Auth::Authorized))
+                .unwrap();
+            owner
+                .events
+                .try_send(Event::Auth(Auth::Authorized))
+                .unwrap();
+            let release = async {
+                while !completed.get() {
+                    tokio::task::yield_now().await;
+                }
+                // The worker has parsed the final reply and reached its
+                // blocked publication path before injecting the revocation.
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(owner.events.capacity(), 0);
+                match mode {
+                    0 => (), // unchanged exact grant is the positive control
+                    1 => raw
+                        .as_ref()
+                        .unwrap()
+                        .try_send(UpdatesLike::Updates(e::Updates::TooLong))
+                        .unwrap(),
+                    2 => assert!(matches!(
+                        courier.ask(&f::updates::GetState {}).await,
+                        Err(RpcFailure::Other(Failure::Revoked))
+                    )),
+                    3 => drop(raw.take()),
+                    4 => {
+                        owner.moderation_view.send_replace(None);
+                    }
+                    5 => session.replace_owner(77),
+                    _ => unreachable!(),
+                }
+                assert!(matches!(events.recv().await, Some(Event::Auth(_))));
+                assert!(matches!(events.recv().await, Some(Event::Auth(_))));
+            };
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(c.command(command), release)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+            if removing {
+                let Event::ModerationRemoved {
+                    request: 2,
+                    result: Ok(outcome),
+                } = events.try_recv().unwrap()
+                else {
+                    panic!("terminal accepted removal must not be relabeled as refused")
+                };
+                assert_eq!(outcome.confirmed_absent, mode == 0);
+                assert_eq!(outcome.view.is_some(), mode == 0);
+                // The claim is terminal; no additional destructive request.
+                assert!(!consent.owns_pending(&consent.ticket()));
+            } else {
+                let Event::ModerationViewed { request: 1, result } = events.try_recv().unwrap()
+                else {
+                    panic!("exact scoped receipt")
+                };
+                if mode == 0 {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(Failure::Stale)));
+                }
+            }
+            assert!(steps.borrow().is_empty());
+            assert!(events.try_recv().is_err());
+            if mode == 1 {
+                assert_eq!(c.wire.waiting(), 1);
+                assert!(matches!(
+                    c.wire.next().await,
+                    Ok(UpdatesLike::Updates(e::Updates::TooLong))
+                ));
+            } else if mode == 2 {
+                assert_eq!(c.wire.waiting(), 0);
+                assert!(matches!(
+                    c.wire.next().await,
+                    Ok(UpdatesLike::ConnectionClosed)
+                ));
+            } else if mode == 3 {
+                assert!(matches!(c.wire.next().await, Err(Failure::Offline)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn moderation_preserves_preflight_refusal_but_never_replays_unknown_mutation() {
+    for mutation_sent in [false, true] {
+        let (mut owner, mut events) = account(Arc::new(TestVault::default()));
+        owner.generation = Some(1);
+        let id = 71160 + i64::from(mutation_sent);
+        let peer = PeerId(-id);
+        let target = m::Target {
+            scope: scope(1),
+            peer,
+            secondary: false,
+            epoch: 1,
+        };
+        let mut steps = vec![reply(roster(id))];
+        if mutation_sent {
+            steps.push(reply(roster(id)));
+        }
+        steps.push((
+            if mutation_sent { REMOVE } else { READ },
+            Err(RpcFailure::Other(Failure::Revoked)),
+        ));
+        let mut c = live_modal_fixture(&owner, scripted(steps)).await;
+        let e::messages::ChatFull::Full(full) = roster(id);
+        c.groups.watch(&[crate::Dialog {
+            peer,
+            group: Some(crate::GroupInfo::project(&full.chats[0]).into()),
+            title: "Synthetic".into(),
+            preview: String::new(),
+            head: Default::default(),
+            top_message: MessageId(0),
+            read_inbox_max_id: MessageId(0),
+            unread: 0,
+            unread_mark: None,
+            pinned: false,
+            mute: crate::dialog_mute::DialogMute::Unknown,
+            archived: false,
+        }]);
+        let consent = m::ModerationConsent::default();
+        owner
+            .moderation_view
+            .send_replace(Some(m::Foreground::pending(target, 1, &consent)));
+        c.command(Command::OpenModeration {
+            request: 1,
+            target,
+            ticket: consent.ticket(),
+        })
+        .await
+        .unwrap();
+        let Event::ModerationViewed {
+            result: Ok(view), ..
+        } = events.try_recv().unwrap()
+        else {
+            panic!("initial authenticated roster")
+        };
+        let (seal, intent) = consent.select_removal(2, target, view.clone(), 1);
+        owner
+            .moderation_view
+            .send_replace(Some(m::Foreground::removing(target, 2, &consent, &seal)));
+        let result = c.command(Command::RemoveBasicMember { intent }).await;
+        if mutation_sent {
+            result.unwrap();
+            assert!(matches!(
+                events.try_recv(),
+                Ok(Event::ModerationRemoved {
+                    request: 2,
+                    result: Err(Failure::Unconfirmed),
+                })
+            ));
+            assert!(!view.can_remove(1)); // terminally ambiguous: never retry
+        } else {
+            assert_eq!(result, Err(Failure::Revoked));
+            assert!(view.can_remove(1)); // no destructive RPC or retained fence
+        }
+        assert_eq!(consent.owns_pending(&consent.ticket()), !mutation_sent);
+        assert!(events.try_recv().is_err());
+    }
+}

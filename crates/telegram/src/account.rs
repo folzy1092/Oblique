@@ -1231,9 +1231,25 @@ impl<'a> Connected<'a> {
             scope: active,
             peer: target.peer,
             allowed,
-            ordered: !self.search_sync_uncertain(),
+            ordered: !self.search_sync_uncertain() && self.wire.mutation_clear(),
         })
     }
+
+    fn moderation_current(
+        &self,
+        target: crate::moderation::Target,
+        removal: bool,
+        owner: i64,
+    ) -> bool {
+        self.moderation_admission(target, removal)
+            .is_ok_and(|current| current.allowed && current.ordered)
+            && self
+                .wire
+                .session
+                .owner()
+                .is_ok_and(|current| current == Some(owner))
+    }
+
     async fn execute(&mut self, mut command: Command) -> Result<(), Failure> {
         let event = match command {
             Command::LoginQr if matches!(self.auth, Auth::Login | Auth::Qr) => {
@@ -1404,25 +1420,45 @@ impl<'a> Connected<'a> {
                 {
                     return Err(Failure::Stale);
                 }
-                let result = Box::pin(crate::moderation::open(&self.wire, admission, ticket)).await;
+                let owner = self.wire.session.owner()?.ok_or(Failure::Denied)?;
+                let mut result =
+                    Box::pin(crate::moderation::open(&self.wire, admission, ticket)).await;
+                if matches!(
+                    result,
+                    Err(Failure::Revoked
+                        | Failure::ConflictingSession
+                        | Failure::Identity
+                        | Failure::Protocol
+                        | Failure::Vault(_))
+                ) {
+                    return result.map(|_| ());
+                }
                 if let Err(Failure::FloodWait(seconds)) = result {
                     self.scoped_wait(seconds, Some(target.peer))?;
                 }
-                let current = self.moderation_admission(target, false)?;
-                let result = if current.allowed
-                    && current.ordered
-                    && self
-                        .account
-                        .moderation_view
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|v| v.admits_open(target, request, ticket))
+                // A full UI event queue can delay the receipt while raw rights
+                // updates, a side-lane refusal or a closed view revoke it.
+                let slot = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if result.is_ok()
+                    && !(self.moderation_current(target, false, owner)
+                        && self
+                            .account
+                            .moderation_view
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|v| v.admits_open(target, request, ticket)))
                 {
-                    result
-                } else {
-                    Err(Failure::Stale)
-                };
-                Event::ModerationViewed { request, result }
+                    result = Err(Failure::Stale);
+                }
+                slot.send(Event::ModerationViewed { request, result });
+                self.account.notify();
+                return Ok(());
             }
             Command::RemoveBasicMember { ref intent } => {
                 let target = *intent.target();
@@ -1438,7 +1474,8 @@ impl<'a> Connected<'a> {
                 if !owns() {
                     return Err(Failure::Stale);
                 }
-                let result = Box::pin(crate::moderation::remove_with(
+                let owner = self.wire.session.owner()?.ok_or(Failure::Denied)?;
+                let mut result = Box::pin(crate::moderation::remove_with(
                     &self.wire,
                     intent,
                     admission,
@@ -1448,19 +1485,53 @@ impl<'a> Connected<'a> {
                     },
                 ))
                 .await;
+                // Only the pre-dispatch read can return a fatal transport or
+                // identity error here. A failed mutation reply is already
+                // mapped to Unconfirmed and must keep its process fence.
+                if matches!(
+                    result,
+                    Err(Failure::Revoked
+                        | Failure::ConflictingSession
+                        | Failure::Identity
+                        | Failure::Protocol
+                        | Failure::Vault(_))
+                ) {
+                    return result.map(|_| ());
+                }
                 if let Err(Failure::FloodWait(seconds)) = result {
                     self.scoped_wait(seconds, Some(target.peer))?;
                 }
-                if let Ok(outcome) = &result
-                    && let Some(seconds) = outcome.refresh_wait
+                let persisted = match &result {
+                    Ok(outcome) => match outcome.refresh_wait {
+                        Some(seconds) => self.scoped_wait(seconds, Some(target.peer)),
+                        None => Ok(()),
+                    },
+                    Err(_) => Ok(()),
+                };
+                let slot = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if let Ok(outcome) = &mut result
+                    && !(self.moderation_current(target, true, owner)
+                        && self
+                            .account
+                            .moderation_view
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|v| v.admits_removal_receipt(intent)))
                 {
-                    let persisted = self.scoped_wait(seconds, Some(target.peer));
-                    self.account
-                        .emit(Event::ModerationRemoved { request, result })
-                        .await?;
-                    return persisted;
+                    // The server already accepted the destructive action. Only
+                    // the later observation lost its authority, not the action.
+                    outcome.view = None;
+                    outcome.confirmed_absent = false;
                 }
-                Event::ModerationRemoved { request, result }
+                slot.send(Event::ModerationRemoved { request, result });
+                self.account.notify();
+                return persisted;
             }
             Command::OpenPoll {
                 request,

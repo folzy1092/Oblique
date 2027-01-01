@@ -54,6 +54,9 @@ impl ModerationTicket {
     fn pending(&self) -> bool {
         self.0.load(Ordering::SeqCst) == 0
     }
+    fn claimed(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == 1
+    }
     fn claim(&self) -> bool {
         self.0
             .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -114,11 +117,15 @@ impl Foreground {
     pub fn target(&self) -> Target {
         self.target
     }
-    fn matches_pending(&self, target: Target, request: u64, ticket: &ModerationTicket) -> bool {
+    fn matches_ticket(&self, target: Target, request: u64, ticket: &ModerationTicket) -> bool {
         self.target == target
-            && self.pending.as_ref().is_some_and(|(own, owned)| {
-                *own == request && Arc::ptr_eq(&owned.0, &ticket.0) && ticket.pending()
-            })
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|(own, owned)| *own == request && Arc::ptr_eq(&owned.0, &ticket.0))
+    }
+    fn matches_pending(&self, target: Target, request: u64, ticket: &ModerationTicket) -> bool {
+        ticket.pending() && self.matches_ticket(target, request, ticket)
     }
     pub(crate) fn admits_open(
         &self,
@@ -128,12 +135,20 @@ impl Foreground {
     ) -> bool {
         self.seal.is_none() && self.matches_pending(target, request, ticket)
     }
-    pub(crate) fn admits_remove(&self, intent: &RemovalIntent<Target>) -> bool {
-        self.matches_pending(*intent.target(), intent.request(), &intent.0.ticket)
+    fn matches_removal(&self, intent: &RemovalIntent<Target>) -> bool {
+        self.matches_ticket(*intent.target(), intent.request(), &intent.0.ticket)
             && self
                 .seal
                 .as_ref()
                 .is_some_and(|s| std::ptr::eq(s.0.as_ptr(), Arc::as_ptr(&intent.0)))
+    }
+    pub(crate) fn admits_remove(&self, intent: &RemovalIntent<Target>) -> bool {
+        intent.0.ticket.pending() && self.matches_removal(intent)
+    }
+    // The mutation already happened: its claimed ticket may admit the fresh
+    // roster receipt, but must never authorize a second mutation dispatch.
+    pub(crate) fn admits_removal_receipt(&self, intent: &RemovalIntent<Target>) -> bool {
+        intent.0.ticket.claimed() && self.matches_removal(intent)
     }
 }
 /// The UI creates this immutable packet at confirmation. It is the only
