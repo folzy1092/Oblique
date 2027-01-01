@@ -51,3 +51,9 @@ UTC | task_id | event | author_id | reviewer_id | exact SHA / PR | evidence / ne
 2027-01-01T16:47:47.932Z | OB-MENTION-BADGE | APPROVE | mention lane | draft lane | local c760dd0d0e16a4db3bead6bbdefd755044d96a0f | delay/owner correction; exact full overlay tests pending
 2027-01-01T16:47:47.932Z | OB-CALL-DECLINE | REVIEW_CLAIMED | call lane | moderation/search/reaction lanes | local fec63efc3a803ad791ff051bb37f40037a0180ee | revised UI consent, no native call; exact gates and review pending
 ```
+
+```text
+2027-01-01T17:24:14.093Z | OB-PROFILE-POLL | MERGED | profile/search lanes | independent reviewers | a810fca2e01a673111a0c9546af13c0a46f3c399 / #113 | exact hosted green; 3200 local native pass, no formal real device acceptance
+2027-01-01T17:24:14.093Z | OB-MENTION-BADGE | MERGED | mention lane | draft/moderation lanes | 7b9e51977bd216c6712bcbaafd62302dfe852db6 / #114 | exact hosted green; 107 combined native pass, prior complete native suite green
+2027-01-01T17:24:14.093Z | OB-CALL-DECLINE | APPROVE | call lane | independent reviewers | local a12cf62049c8ea2387c359d13ce96be5a0433f1e | minimal decline, 108 unique targeted, strict both lint; remote candidate pending, no audio/native proof
+```
