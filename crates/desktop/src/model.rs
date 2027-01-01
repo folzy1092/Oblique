@@ -426,6 +426,7 @@ pub struct Model {
     pub save_document: Option<crate::attachment::Save>,
     shared_history: Option<shared_history::SharedHistory>,
     pub forward: Option<crate::chats::forward::Forward>,
+    pub(crate) forward_selection: crate::chats::forward::selection::host::Host,
     /// Their answers may still come.
     pub(crate) forwards_closed: Vec<crate::chats::forward::Closed>,
     pub message_link: Option<crate::chats::message_link::PendingLink>,
@@ -566,6 +567,7 @@ impl Model {
             save_document: None,
             shared_history: None,
             forward: None,
+            forward_selection: Default::default(),
             forwards_closed: vec![],
             message_link: None,
             shot: None,
@@ -2832,6 +2834,9 @@ impl Model {
         crate::attachment::revoke_if_stale(self);
         crate::chats::forum_topics::revoke_if_stale(self);
         crate::chats::shot::revoke(self);
+        let mut selection = std::mem::take(&mut self.forward_selection);
+        selection.reconcile_model(self);
+        self.forward_selection = selection;
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
         crate::chats::moderation::revoke(self);

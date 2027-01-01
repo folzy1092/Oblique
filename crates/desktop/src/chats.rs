@@ -1228,8 +1228,23 @@ fn show_answered(
     }
 }
 
+#[cfg(test)]
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
-    if moderation::background_blocked(m) || m.reaction_picker.blocking() {
+    history_with_forward(ui, m, peer, p, theme, true);
+}
+
+fn history_with_forward(
+    ui: &mut Ui,
+    m: &mut Model,
+    peer: PeerId,
+    p: Palette,
+    theme: crate::theme::Theme,
+    forward_allowed: bool,
+) {
+    if moderation::background_blocked(m)
+        || m.reaction_picker.blocking()
+        || m.forward_selection.blocking()
+    {
         return;
     }
     if m.group_unavailable(peer) {
@@ -1240,6 +1255,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let dialog = m.dialog(peer);
     let can_copy = may_copy(m, peer);
+    let select_allowed = forward_allowed
+        && !p.streamer.on()
+        && !privacy_lost(ui.ctx())
+        && m.forward_selection.can_begin(m, peer);
     let waits = m.waits(peer);
     let direct = can_copy && peer.0 > 0 && dialog.is_some_and(|d| d.group.is_none());
     let hide = p
@@ -1362,6 +1381,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
+    let mut multi_hit = None;
     let mut link_id = None;
     let mut delete_id = None;
     let mut link_press = None;
@@ -1952,6 +1972,18 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     forward_id = Some(message.id);
                     ui.close();
                 }
+                if select_allowed && ready && can_copy && forward::goes(message)
+                    && message.extra.mark > 0 && !message.extra.scheduled
+                    && t.confirmed(message.id)
+                {
+                    let select = ui.button("Выбрать сообщения");
+                    if select.clicked() {
+                        multi_hit = Some((select, message.id));
+                        selection_owned = true;
+                        activate_history = false;
+                        ui.close();
+                    }
+                }
                 if can_copy
                     && shot::candidate(message)
                     && veil(ui.add_enabled(
@@ -2151,6 +2183,19 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         ui.ctx().request_repaint();
     }
     let older = older::wanted(ui, t, &scroll, wheel);
+    if let Some((response, id)) = multi_hit {
+        forward::selection::host::begin_model(
+            &response,
+            m,
+            peer,
+            id,
+            forward_allowed,
+            !p.streamer.on(),
+        );
+        // The exact menu action owns this frame, even when its source expired.
+        // No paging, reply, read or other hidden row action follows it.
+        return;
+    }
     if let Some(target) = reaction_target {
         reaction_picker::begin(m, target, ui.ctx());
         if m.reaction_picker.is_open() {
@@ -2284,6 +2329,7 @@ struct ChatAppearance<'a> {
     palette: Palette,
     wallpaper: &'a mut oblique_wallpaper::Wallpaper,
     cloud: Option<crate::app::cloud_draft::Surface<'a>>,
+    forward_allowed: bool,
 }
 
 fn pane(
@@ -2295,7 +2341,7 @@ fn pane(
     s: &mut Settings,
     wide: bool,
 ) -> Option<Route> {
-    if m.reaction_picker.blocking() {
+    if m.reaction_picker.blocking() || m.forward_selection.blocking() {
         // The first pane opened a modal in this same frame.
         return None;
     }
@@ -2694,12 +2740,13 @@ fn pane(
             // moves into the primary panel at the same bubble width.
             let id = egui::Id::unique(("history-pane", m.scope, peer));
             ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| {
-                history(
+                history_with_forward(
                     ui,
                     m,
                     peer,
                     p.over_wallpaper(wallpaper.is_active()),
                     s.theme,
+                    style.forward_allowed,
                 );
             });
         });
@@ -2758,7 +2805,7 @@ pub fn render(
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
     // Ordinary stand/appearance preview has no real durable editor host.
-    render_with_cloud(ui, m, s, p, wallpaper, None)
+    render_with_cloud(ui, m, s, p, wallpaper, None, true)
 }
 
 pub(crate) fn render_with_cloud<'a>(
@@ -2768,7 +2815,21 @@ pub(crate) fn render_with_cloud<'a>(
     p: Palette,
     wallpaper: &'a mut oblique_wallpaper::Wallpaper,
     cloud: Option<crate::app::cloud_draft::Surface<'a>>,
+    forward_allowed: bool,
 ) -> Option<Route> {
+    forward::selection::host::sync_model(m, ui.ctx(), forward_allowed, !p.streamer.on());
+    if m.forward_selection.blocking() {
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.surface).inner_margin(8))
+            .show(ui, |ui| {
+                forward::selection::host::show_model(ui, m, p, forward_allowed);
+            });
+        m.discard_hidden_chat_reads();
+        m.text_selection.cover();
+        m.shared_history_cancel();
+        revoke_inline_copy(ui.ctx());
+        return None;
+    }
     // App resets drawn panes before this pass; the actual current pane is
     // measured below. App logic separately requires the prior drawn pane.
     reconcile_inline_copy(ui.ctx(), m, false);
@@ -2982,6 +3043,7 @@ pub(crate) fn render_with_cloud<'a>(
         palette: p,
         wallpaper,
         cloud,
+        forward_allowed,
         dock_details: ui.available_width() >= 710. && !(split && m.secondary.is_some()),
     };
     let panel = s.profile && style.dock_details;
@@ -3009,6 +3071,14 @@ pub(crate) fn render_with_cloud<'a>(
             });
     }
     let mut route = pane(ui, m, peer, false, &mut style, s, split).or(route);
+    if m.forward_selection.blocking() {
+        m.drawn = [None; 2];
+        m.discard_hidden_chat_reads();
+        m.text_selection.cover();
+        m.shared_history_cancel();
+        revoke_inline_copy(ui.ctx());
+        return None;
+    }
     crate::attachment::show_preview(ui.ctx(), m, split, p.streamer);
     m.take_focus = None;
     details::modal(ui.ctx(), m, p, split, panel);
