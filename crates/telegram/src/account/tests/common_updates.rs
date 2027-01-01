@@ -483,6 +483,129 @@ async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
     assert!(c.boxes.get_difference().is_none());
 }
 
+fn short(date: i32, update: e::Update) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date }))
+}
+
+/// The form in which Telegram sends most private messages.
+fn short_message(id: i32, pts: i32, date: i32) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::UpdateShortMessage(t::UpdateShortMessage {
+        out: false,
+        mentioned: false,
+        media_unread: false,
+        silent: false,
+        id,
+        user_id: 100_001,
+        message: "test".into(),
+        pts,
+        pts_count: 1,
+        date,
+        fwd_from: None,
+        via_bot_id: None,
+        reply_to: None,
+        entities: None,
+        ttl_period: None,
+    }))
+}
+
+/// The same message as a packet with a part for everything.
+fn long_message(id: i32, pts: i32, date: i32) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::Updates(t::Updates {
+        updates: vec![new(id, pts)],
+        users: vec![],
+        chats: vec![],
+        date,
+        seq: 0,
+    }))
+}
+
+fn told(events: &mut mpsc::Receiver<Event>) -> Vec<i32> {
+    let rows = std::iter::from_fn(|| events.try_recv().ok());
+    rows.filter_map(|event| match event {
+        Event::Message(row) => Some(row.id.0),
+        _ => None,
+    })
+    .collect()
+}
+
+/// Grammers asks for missed updates after every start and after a quiet quarter
+/// of an hour as well. If Telegram refuses that, the live messages still come.
+#[tokio::test]
+async fn short_messages_do_not_wait_if_nothing_is_known_to_be_lost() {
+    for start in [true, false] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let refused = Box::new(|_| Err(RpcFailure::Other(Failure::FloodWait(3600))));
+        let mut c = authorized_fixture(&a, refused).await;
+        if start {
+            c.boxes = MessageBoxes::load(c.boxes.session_state());
+            c.recovery = Default::default();
+        } else {
+            // The deadline of Grammers cannot be moved. This asks as well.
+            let chat = t::EncryptedMessageService {
+                random_id: 1,
+                chat_id: 1,
+                date: 5,
+                bytes: vec![],
+            };
+            let secret = t::UpdateNewEncryptedMessage {
+                message: chat.into(),
+                qts: 9,
+            };
+            let input = Input::Update(Box::new(short(6, secret.into())));
+            c.process(input).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        c.next_difference = Instant::now();
+        c.sync().await.unwrap();
+        assert!(c.boxes.get_difference().is_some());
+        let before = c.boxes.session_state().date;
+        for n in 0..3 {
+            let (id, pts) = (70 + 2 * n, 11 + 2 * n);
+            for packet in [
+                short_message(id, pts, 90),
+                long_message(id + 1, pts + 1, 90),
+            ] {
+                c.process(Input::Update(Box::new(packet))).await.unwrap();
+            }
+            assert_eq!(told(&mut events), [id, id + 1], "{start}");
+            let now = c.boxes.session_state();
+            assert_eq!(
+                (now.pts, now.date),
+                (if start { 10 } else { pts + 1 }, before)
+            );
+        }
+    }
+}
+
+/// For half a second a gap only waits for its packets. What has no pts can be
+/// lost with them.
+#[tokio::test]
+async fn a_gap_which_is_still_open_does_not_move_the_date_either() {
+    for closes in [true, false] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, scripted(vec![])).await;
+        for packet in [long_message(62, 12, 6), short(90, e::Update::Config)] {
+            c.process(Input::Update(Box::new(packet))).await.unwrap();
+        }
+        assert!(told(&mut events).is_empty());
+        let now = c.boxes.session_state();
+        assert_eq!((now.pts, now.date), (10, 5));
+        if closes {
+            for packet in [short_message(61, 11, 91), short(92, e::Update::Config)] {
+                c.process(Input::Update(Box::new(packet))).await.unwrap();
+            }
+            assert_eq!(told(&mut events), [61, 62]);
+            let now = c.boxes.session_state();
+            assert_eq!((now.pts, now.date), (12, 92));
+        } else {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            c.difference_deadline();
+            let asked = c.boxes.get_difference().unwrap();
+            assert_eq!((asked.pts, asked.date), (10, 5));
+        }
+    }
+}
+
 /// What has no pts is found by the date alone, and a channel by its hint.
 #[tokio::test]
 async fn later_packets_do_not_move_the_place_from_which_missed_updates_are_asked() {
@@ -498,9 +621,6 @@ async fn later_packets_do_not_move_the_place_from_which_missed_updates_are_asked
             saved_peer_id: None,
         }
         .into()
-    };
-    let short = |date, update| {
-        UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date }))
     };
     for lost_connection in [false, true] {
         let (a, mut events) = account(Arc::new(TestVault::default()));
@@ -578,24 +698,7 @@ async fn later_packets_do_not_move_the_place_from_which_missed_updates_are_asked
             seq_start: 4,
             seq: 4,
         });
-        let message = e::Updates::UpdateShortMessage(t::UpdateShortMessage {
-            out: false,
-            mentioned: false,
-            media_unread: false,
-            silent: false,
-            id: 63,
-            user_id: 100_001,
-            message: "test".into(),
-            pts: 15,
-            pts_count: 1,
-            date: 50,
-            fwd_from: None,
-            via_bot_id: None,
-            reply_to: None,
-            entities: None,
-            ttl_period: None,
-        });
-        for later in [UpdatesLike::Updates(row), UpdatesLike::Updates(message)] {
+        for later in [UpdatesLike::Updates(row), short_message(63, 15, 50)] {
             c.process(Input::Update(Box::new(later))).await.unwrap();
         }
         c.process(Input::Update(Box::new(short(55, e::Update::Config))))
