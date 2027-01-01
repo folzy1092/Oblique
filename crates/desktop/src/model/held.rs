@@ -146,6 +146,7 @@ impl Model {
             (!self.marking.is_empty()).then_some(super::chat_menu::MARK_UNKNOWN),
             crate::chats::poll::interrupt(self),
             crate::chats::message_link::cut_off(self),
+            crate::chats::forward::close(self).then_some(crate::chats::forward::CUT_OFF),
         ];
         for (peer, submitted) in cut_off {
             self.restore_submission(peer, submitted);

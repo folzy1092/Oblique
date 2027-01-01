@@ -1063,7 +1063,6 @@ impl Model {
     }
     fn fail_action(&mut self, message: impl Into<String>) {
         self.connection_failure = None;
-        crate::chats::forward::cancel(self);
         crate::chats::shot::cancel(self);
         let mut message = message.into();
         if let Some(left) = crate::attachment::abandon(self) {
@@ -1699,6 +1698,7 @@ impl Model {
                     self.sync_delayed = false;
                     self.muting.clear();
                     self.marking.clear();
+                    let asked = crate::chats::forward::close(self);
                     crate::chats::forward::cancel(self);
                     crate::chats::question::cancel(self);
                     crate::chats::poll::cancel(self);
@@ -1708,6 +1708,9 @@ impl Model {
                         && auth == Auth::Offline
                     {
                         self.fail_notice(left);
+                    }
+                    if asked && auth == Auth::Offline {
+                        self.fail_notice(crate::chats::forward::CUT_OFF);
                     }
                     self.typing.clear();
                     if auth == Auth::Offline {

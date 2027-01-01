@@ -74,7 +74,7 @@ impl Forward {
         self.recipient.is_some() && self.pending.is_none()
     }
 
-    fn source(&self) -> PeerId {
+    pub(crate) fn source(&self) -> PeerId {
         self.rows[0].peer
     }
 
@@ -96,8 +96,11 @@ impl Forward {
         if !shot::ready(m, source) {
             return Some(String::new());
         }
+        // The worker reads a confirmed message again, so it need not be here.
+        let gone = |id| m.timelines.get(&source).is_some_and(|t| t.lacks(id));
         let row = |seen: &Message| match shot::loaded(m, source, seen.id) {
             Some((_, now)) if same(seen, now) => now.extra.bar(),
+            None if self.pending.is_some() && !gone(seen.id) => None,
             _ => Some(SourceBar::Changed),
         };
         if let Some(bar) = self.rows.iter().find_map(row) {
@@ -179,6 +182,10 @@ pub(crate) const EARLIER_WAITING: &str = "Одна из прошлых пере�
 /// Behind the time which Telegram wants. This one is no doubt.
 pub(crate) const PAUSED: &str = "Пересылка ждёт над полем ввода в чате получателя.";
 
+/// Why a question has gone which the person has not closed.
+pub(crate) const CUT_OFF: &str = "Окно пересылки закрыто: нет соединения. Ничего не переслано.";
+pub(crate) const CLOSED: &str = "Окно пересылки закрыто. Ничего не переслано.";
+
 const NOT_FORWARDED: &str = "Ничего не переслано.";
 const MORE: &str =
     "Вместе с сообщением уйдёт и то, чего здесь не видно: кнопки, страница, картинка или файл.";
@@ -191,12 +198,10 @@ pub(crate) fn cancel(m: &mut Model) {
     end(m, None);
 }
 
-/// Oblique or the chat is out of sight. That ends a question, but not what the
-/// person has confirmed.
-pub(super) fn close(m: &mut Model) {
-    if m.forward.as_ref().is_some_and(|f| f.pending.is_none()) {
-        m.forward = None;
-    }
+/// Nobody can answer the question any more. That does not end what the person
+/// has confirmed. Whether there was a question.
+pub(crate) fn close(m: &mut Model) -> bool {
+    m.forward.take_if(|f| f.pending.is_none()).is_some()
 }
 
 /// Nothing stops a stored forward any more, so its window stays.
@@ -919,17 +924,71 @@ mod tests {
     }
 
     #[test]
-    fn network_failure_keeps_the_receipt_warning_with_or_without_offline_first() {
-        for offline in [true, false] {
+    fn a_failure_after_the_break_keeps_the_receipt_warning() {
+        for held in [true, false] {
             let (mut m, mut f) = picked();
             f.confirm(&mut m);
             m.forward = Some(f);
-            if offline {
-                m.ingest(m.scope, Event::Auth(Auth::Offline));
-            }
+            m.ingest(
+                m.scope,
+                if held {
+                    Event::Repairing
+                } else {
+                    Event::Auth(Auth::Offline)
+                },
+            );
             m.fail("Сбой.");
             assert!(m.forward.is_none());
             assert_eq!(m.notice.unwrap(), format!("Сбой. {UNCERTAIN}"));
+        }
+    }
+
+    #[test]
+    fn a_break_says_that_it_has_closed_the_window() {
+        type News = fn() -> Event;
+        let events: [(News, &str); 3] = [
+            (|| Event::Repairing, CUT_OFF),
+            (|| Event::Auth(Auth::Offline), CUT_OFF),
+            // The person sees that nobody is signed in.
+            (|| Event::Auth(Auth::Login), ""),
+        ];
+        for (event, text) in events {
+            for asks in [false, true] {
+                let (mut m, mut f) = picked();
+                f.recipient.take_if(|_| !asks);
+                m.forward = Some(f);
+                m.ingest(m.scope, event());
+                assert!(m.forward.is_none() && m.commands.is_empty());
+                assert_eq!(notice(&m), text);
+                if !text.is_empty() {
+                    m.ingest(m.scope, Event::Failed(Failure::Offline));
+                    assert!(m.error && notice(&m) == text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_failure_of_something_else_ends_nothing() {
+        for failed in [Event::Failed, Event::ActionFailed] {
+            let failure = crate::errors::network(Failure::Timeout);
+            let (mut m, f) = picked();
+            m.forward = Some(f);
+            m.ingest(m.scope, failed(Failure::Timeout));
+            revoke(&mut m);
+            assert!(m.forward.as_ref().is_some_and(|f| f.asks()));
+            assert_eq!(notice(&m), failure);
+
+            let (mut m, _, ticket) = sent();
+            m.ingest(m.scope, failed(Failure::Timeout));
+            revoke(&mut m);
+            assert!(m.forward.is_some() && ticket.strong_count() == 1);
+            assert_eq!(notice(&m), failure);
+            // The worker is lost.
+            m.ingest(m.scope, Event::Auth(Auth::Offline));
+            m.ingest(m.scope, failed(Failure::Stopped));
+            assert!(m.forward.is_none() && ticket.strong_count() == 0);
+            assert!(notice(&m).contains(UNCERTAIN));
         }
     }
 
@@ -1046,12 +1105,16 @@ mod tests {
                 },
             );
             assert!(m.forward.is_none());
+            // The window has waited for another press.
+            let waited = outcome != ForwardOutcome::Unknown;
+            let notice = if waited { CUT_OFF } else { &notice };
+            assert_eq!(m.notice.as_deref(), Some(notice));
             told(
                 &mut m,
                 request,
                 ForwardOutcome::NotSent(ForwardStop::Failed(Failure::Timeout)),
             );
-            assert_eq!(m.notice, Some(notice));
+            assert_eq!(m.notice.as_deref(), Some(notice));
         }
     }
 
