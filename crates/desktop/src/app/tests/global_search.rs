@@ -628,12 +628,17 @@ fn whoever_was_writing_goes_on_in_the_message_after_the_search() {
 fn the_search_waits_for_the_connection_and_says_so() {
     let (_dir, mut lab) = results();
     lab.app.model.hold();
-    assert!(says(&mut lab, "Повторите поиск") && says(&mut lab, "второй чай"));
+    assert!(says(
+        &mut lab,
+        "Нет соединения. Найденное могло измениться."
+    ));
+    assert!(says(&mut lab, "второй чай") && !says(&mut lab, "Повторите поиск"));
     lab.click("Найти");
     assert!(waits(&lab).is_none() && lab.app.model.notice.is_none());
     lab.app
         .model
         .ingest(lab.app.model.scope, tg::Event::Auth(Auth::Authorized));
+    assert!(says(&mut lab, "История обновилась. Повторите поиск."));
     lab.click("Найти");
     assert!(waits(&lab).is_some());
 }

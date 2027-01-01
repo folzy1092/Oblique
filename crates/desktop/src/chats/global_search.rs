@@ -81,7 +81,7 @@ fn take(ui: &Ui, key: Key) -> Option<bool> {
     })
 }
 
-fn status(search: &Search) -> Cow<'static, str> {
+fn status(search: &Search, online: bool) -> Cow<'static, str> {
     let found = search.rows.len();
     match &search.stage {
         _ if search.too_long() => "Слишком длинный запрос. Сократите его.".into(),
@@ -103,6 +103,7 @@ fn status(search: &Search) -> Cow<'static, str> {
         }
         Stage::Partial => format!("Показано {found}. Если нужного нет, уточните запрос.").into(),
         Stage::Failed { error, .. } => crate::errors::network(*error).into(),
+        Stage::Outdated if !online => "Нет соединения. Найденное могло измениться.".into(),
         Stage::Outdated => "История обновилась. Повторите поиск.".into(),
     }
 }
@@ -157,7 +158,7 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
             if matches!(search.stage, Stage::Waits { .. }) || search.opens() {
                 ui.spinner();
             }
-            let status = ui.label(status(search));
+            let status = ui.label(status(search, waits.is_none()));
             // Nobody has to look for what an answer says.
             ui.ctx().accesskit_node_builder(status.id, |node| {
                 node.set_live(egui::accesskit::Live::Polite);
