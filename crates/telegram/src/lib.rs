@@ -31,6 +31,7 @@ mod link;
 mod mute;
 mod mute_change;
 mod notify_defaults;
+mod pinned_state;
 pub use calls::IncomingCall;
 pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
@@ -43,9 +44,11 @@ pub use group_create::{
 };
 pub use group_invite::{GroupInvitation, InviteRefusal, Invited, SHOWN_MESSAGES, invite_portion};
 pub use groups::{GroupAction, GroupDetails, GroupInfo, GroupKind, GroupRole, Limits};
+mod message_delete;
 mod message_link;
 pub use headers::{Answered, Headers, Reply, Target};
 pub use link::Link;
+pub use message_delete::{Deletion, DeletionOffer, Reach};
 pub use message_link::MessageLink;
 pub use mute_change::MuteChange;
 pub use notify_defaults::NotifyDefaults;
@@ -81,6 +84,7 @@ mod unread_mark;
 mod vault;
 mod wire;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
@@ -245,6 +249,9 @@ pub const FOLDER_CHATS: usize = 100;
 /// The most messages of one `Command::Answered`.
 pub const ANSWERED: usize = 100;
 
+/// The most messages of one `Command::CheckDeletion`, as in MawGram.
+pub const DELETED_AT_ONCE: usize = 100;
+
 /// This interface is for trusted native UI actions. Do not deserialize untrusted
 /// links, plugin input, or chat contents as commands.
 pub enum Command {
@@ -371,6 +378,21 @@ pub enum Command {
         request: u64,
         ticket: std::sync::Weak<()>,
     },
+    /// Explicit read of a visible pinned bar. Each pane owns one strong lease.
+    ReadPins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
+    },
+    ClosePins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        ticket: std::sync::Weak<()>,
+    },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
     SearchContext {
         peer: PeerId,
@@ -454,12 +476,24 @@ pub enum Command {
         expected: String,
         text: String,
     },
-    /// Confirm in the native UI first. Removes one own text message from
-    /// this user's cloud history only. No channel, Saved Messages or revoke.
-    DeleteForMe {
+    /// Read these messages of one chat and tell for whom they can go. Nothing is
+    /// deleted. At most `DELETED_AT_ONCE`, each of them once. A dropped ticket
+    /// stops a command which is still waiting.
+    CheckDeletion {
+        request: u64,
         peer: PeerId,
-        id: MessageId,
-        expected: String,
+        ids: Box<[MessageId]>,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Delete exactly the messages of the last `DeletionOffer`, which has to be
+    /// the answer to this `request`. `others` only for a `Reach::Choice` whose
+    /// `others` is not zero. A dropped ticket stops it until it is sent. One
+    /// offer is good for one write.
+    DeleteMessages {
+        request: u64,
+        peer: PeerId,
+        others: bool,
+        ticket: std::sync::Weak<()>,
     },
     PinDialog {
         peer: PeerId,
@@ -533,6 +567,21 @@ pub enum Auth {
     Qr,
     Password,
     Authorized,
+}
+
+/// Text-only, bounded presentation for an admitted pinned ID. No sender, media,
+/// entities, actions or peer metadata cross this separate read-only boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PinPreview {
+    pub id: MessageId,
+    pub text: String,
+}
+impl std::fmt::Debug for PinPreview {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("PinPreview")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 pub enum Event {
@@ -672,6 +721,23 @@ pub enum Event {
         peer: PeerId,
         result: Result<bool, Failure>,
     },
+    /// The answer to one `Command::CheckDeletion`. `Failure::Changed` means that
+    /// none of these messages is there any more, or that they belong elsewhere.
+    /// Those which are gone have already come with `Deleted`.
+    DeletionOffer {
+        request: u64,
+        peer: PeerId,
+        result: Result<DeletionOffer, Failure>,
+    },
+    /// The answer to one `Command::DeleteMessages`. What is gone has already
+    /// come with `Deleted`. After `Stale`, `Changed`, `Input`, `Unsupported`,
+    /// `UnknownPeer`, `Denied` and `FloodWait` nothing was deleted. Every other
+    /// error can also come after the request was sent and leaves the outcome open.
+    MessagesDeleted {
+        request: u64,
+        peer: PeerId,
+        result: Result<Deletion, Failure>,
+    },
     DialogPinned {
         peer: PeerId,
         pinned: bool,
@@ -744,6 +810,27 @@ pub enum Event {
         request: u64,
         error: Failure,
         retryable: bool,
+    },
+    /// Read-only pin IDs with bounded admitted text previews. Unknown differs from empty.
+    /// Ordered invalidations carry the last request ID, not a new request.
+    Pins {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        ids: Option<Vec<MessageId>>,
+        rows: Vec<PinPreview>,
+        complete: bool,
+        needs_refresh: bool,
+        /// True only while a bounded same-request revalidation is queued. No IDs or text.
+        deferred: bool,
+    },
+    PinsFailed {
+        scope: Scope,
+        pane: u8,
+        request: u64,
+        peer: PeerId,
+        error: Failure,
     },
     /// The answer to one `Command::Answered`, with every message it asked for.
     /// None for one which is deleted or cannot be reached.
@@ -1263,6 +1350,7 @@ impl Telegram {
             || matches!(&command, Command::StartGlobalSearch { scope: sent, .. }
                 | Command::ContinueGlobalSearch { scope: sent, .. }
                 | Command::CancelGlobalSearch { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::ReadPins { scope: sent, .. } | Command::ClosePins { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
         }
@@ -1402,6 +1490,8 @@ pub enum FailureScope {
     Mute(u64, PeerId),
     UnreadMark(u64, PeerId),
     Removal(u64, PeerId),
+    DeletionOffer(u64, PeerId),
+    Deletion(u64, PeerId),
     Contacts(u64),
     Profile(PeerId, u64),
     PeerDialog(u64),
@@ -1413,6 +1503,7 @@ pub enum FailureScope {
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
     GlobalSearch(Scope, u64, u64),
+    Pins(Scope, u8, u64, PeerId),
     Answered(PeerId, u64),
     Send(PeerId, u64),
     Read(PeerId, u64, MessageId),
@@ -1463,6 +1554,13 @@ impl FailureScope {
                 error,
                 retryable: false,
             },
+            Self::Pins(scope, pane, request, peer) => Event::PinsFailed {
+                scope,
+                pane,
+                request,
+                peer,
+                error,
+            },
             Self::Answered(peer, request) => Event::Answered {
                 request,
                 peer,
@@ -1490,6 +1588,16 @@ impl FailureScope {
                 result: Err(error),
             },
             Self::Removal(request, peer) => Event::ChatRemoved {
+                request,
+                peer,
+                result: Err(error),
+            },
+            Self::DeletionOffer(request, peer) => Event::DeletionOffer {
+                request,
+                peer,
+                result: Err(error),
+            },
+            Self::Deletion(request, peer) => Event::MessagesDeleted {
                 request,
                 peer,
                 result: Err(error),
@@ -1545,6 +1653,7 @@ impl Event {
             | Self::EditFailed { error, .. }
             | Self::SearchFailed { error, .. }
             | Self::GlobalSearchFailed { error, .. }
+            | Self::PinsFailed { error, .. }
             | Self::DialogsFailed { error, .. }
             | Self::ContactsFailed { error, .. }
             | Self::PeerDialogFailed { error, .. }
@@ -1575,6 +1684,12 @@ impl Event {
                 result: Err(error), ..
             }
             | Self::ChatRemoved {
+                result: Err(error), ..
+            }
+            | Self::DeletionOffer {
+                result: Err(error), ..
+            }
+            | Self::MessagesDeleted {
                 result: Err(error), ..
             }
             | Self::Profile {
@@ -1612,6 +1727,8 @@ impl Command {
             Self::Mute { request, peer, .. } => FailureScope::Mute(request, peer),
             Self::MarkUnread { request, peer, .. } => FailureScope::UnreadMark(request, peer),
             Self::RemoveChat { request, peer, .. } => FailureScope::Removal(request, peer),
+            Self::CheckDeletion { request, peer, .. } => FailureScope::DeletionOffer(request, peer),
+            Self::DeleteMessages { request, peer, .. } => FailureScope::Deletion(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
@@ -1619,11 +1736,9 @@ impl Command {
             Self::CreateChannel { request, .. } => FailureScope::ChannelCreation(request),
             Self::InviteToGroup { request, .. } => FailureScope::GroupInvitation(request),
             Self::Person { request, .. } => FailureScope::Person(request),
-            Self::Retry(_)
-            | Self::Abort(_)
-            | Self::Archive { .. }
-            | Self::PinDialog { .. }
-            | Self::DeleteForMe { .. } => FailureScope::Action,
+            Self::Retry(_) | Self::Abort(_) | Self::Archive { .. } | Self::PinDialog { .. } => {
+                FailureScope::Action
+            }
             Self::History { peer, request, .. } => FailureScope::History(peer, request),
             Self::Edit {
                 peer, id, request, ..
@@ -1659,6 +1774,20 @@ impl Command {
                 request,
                 ..
             } => FailureScope::GlobalSearch(scope, search, request),
+            Self::ReadPins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            }
+            | Self::ClosePins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            } => FailureScope::Pins(scope, pane, request, peer),
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
             Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
             Self::Read {
@@ -1732,6 +1861,20 @@ impl Command {
                     && *search > 0
                     && *request > 0
             }
+            Self::ReadPins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            }
+            | Self::ClosePins {
+                scope,
+                pane,
+                request,
+                peer,
+                ..
+            } => *pane < 2 && *request > 0 && pinned_state::actor::key(*scope, *peer).is_some(),
             Self::SearchContext { around, .. } => around.0 > 0,
             Self::Answered { request, peer, ids } => {
                 *request > 0
@@ -1814,7 +1957,16 @@ impl Command {
                 expected,
                 ..
             } => *request > 0 && id.0 > 0 && valid_text(expected),
-            Self::DeleteForMe { id, expected, .. } => id.0 > 0 && valid_text(expected),
+            Self::DeleteMessages { request, peer, .. } => *request > 0 && peer.0 != 0,
+            Self::CheckDeletion {
+                request, peer, ids, ..
+            } => {
+                *request > 0
+                    && peer.0 != 0
+                    && (1..=DELETED_AT_ONCE).contains(&ids.len())
+                    && ids.iter().all(|id| id.0 > 0)
+                    && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+            }
             Self::History {
                 request, before, ..
             } => *request > 0 && before.is_none_or(|id| id.0 > 0),
@@ -1842,9 +1994,6 @@ impl Drop for Command {
             | Self::Search { query: value, .. }
             | Self::StartGlobalSearch { query: value, .. }
             | Self::CheckEdit {
-                expected: value, ..
-            }
-            | Self::DeleteForMe {
                 expected: value, ..
             }
             | Self::CreateGroup { title: value, .. }

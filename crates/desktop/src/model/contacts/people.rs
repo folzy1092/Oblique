@@ -99,6 +99,8 @@ pub enum Note {
 pub struct Form {
     pub first: Zeroizing<String>,
     pub last: Zeroizing<String>,
+    /// These names are no longer only the ones from the card.
+    pub typed: bool,
     pub share_phone: bool,
     /// Whether this choice exists for this person at all.
     pub asks_phone: bool,
@@ -112,6 +114,7 @@ impl Form {
         Self {
             first: Zeroizing::new(card.first),
             last: Zeroizing::new(card.last),
+            typed: false,
             share_phone: false,
             asks_phone: card.asks_phone,
             removed,

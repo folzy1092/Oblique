@@ -516,7 +516,7 @@ async fn a_document_does_not_go_on_when_a_picture_has_been_told_to_wait() {
     run(answer, ui).await;
 }
 
-fn note(size: usize) -> t::MessageMediaDocument {
+pub(in crate::account::tests) fn note(size: usize) -> t::MessageMediaDocument {
     let file = t::Document {
         id: 42,
         access_hash: 81,

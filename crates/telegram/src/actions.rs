@@ -1,6 +1,6 @@
 //! Explicit native actions. A displayed row is only a candidate. Telegram's
-//! non-channel message lookup and deletion take account-global IDs without a
-//! peer, so every destructive request needs a fresh binding to this dialog.
+//! non-channel message lookup takes account-global IDs without a peer, so
+//! every change needs a fresh binding to this dialog.
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
@@ -20,7 +20,6 @@ type Key = (PeerId, MessageId);
 enum Intent {
     CheckEdit,
     Edit,
-    Delete,
 }
 
 // Two generations of metadata only. Re-opening a conversation refreshes old
@@ -34,7 +33,7 @@ pub(crate) struct Targets {
     current: HashMap<Key, u64>,
     previous: HashMap<Key, u64>,
     // At most one modal can ask to refresh a consumed revision. This hash
-    // can authorize a read only, never another edit or deletion.
+    // can authorize a read only, never another edit.
     consumed_edit: Option<(Key, u64)>,
     hasher: RandomState,
 }
@@ -49,7 +48,7 @@ fn own_message(m: &t::Message, owner: i64) -> bool {
 }
 
 fn own_text(m: &t::Message, owner: i64) -> bool {
-    own_message(m, owner) && text_kind(m) != TextKind::Other
+    own_message(m, owner) && text_kind(m) == TextKind::Plain
 }
 
 /// A visible string may be a caption or a rich/paid post. Do not infer
@@ -202,17 +201,16 @@ impl Targets {
         }
     }
 
-    fn revision(&self, text: &str, kind: TextKind) -> u64 {
-        let formatted = kind == TextKind::Formatted;
-        self.hasher.hash_one((text, formatted))
+    fn revision(&self, text: &str) -> u64 {
+        self.hasher.hash_one(text)
     }
 
-    pub(crate) fn remember(&mut self, key: Key, text: &str, kind: TextKind) {
+    pub(crate) fn remember(&mut self, key: Key, text: &str) {
         self.forget(key);
         if self.current.len() >= WINDOW {
             self.previous = std::mem::take(&mut self.current);
         }
-        self.current.insert(key, self.revision(text, kind));
+        self.current.insert(key, self.revision(text));
     }
 
     pub(crate) fn observe(&mut self, raw: &e::Message, owner: i64) -> Result<(), Failure> {
@@ -220,7 +218,7 @@ impl Targets {
         match raw {
             e::Message::Message(m) if own_text(m, owner) => {
                 let key = (peer_id(&m.peer_id)?, MessageId(m.id));
-                self.remember(key, &m.message, text_kind(m));
+                self.remember(key, &m.message);
             }
             raw => {
                 if let (Some(peer), id) = row_key(raw) {
@@ -244,9 +242,6 @@ impl Targets {
         let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
         let reference = resolve(wire, peer).await?;
         let channel = reference.id.kind() == PeerKind::Channel;
-        if intent == Intent::Delete && (channel || peer.0 == owner) {
-            return Err(Failure::Unsupported);
-        }
         if channel
             && !matches!(
                 wire.session.peer(reference.id).await?,
@@ -268,16 +263,10 @@ impl Targets {
                     .filter(|(candidate, _)| intent == Intent::CheckEdit && *candidate == key)
                     .map(|(_, hash)| hash)
             })
-            .filter(|hash| {
-                *hash == self.revision(expected, TextKind::Plain)
-                    || intent == Intent::Delete
-                        && *hash == self.revision(expected, TextKind::Formatted)
-            })
+            .filter(|hash| *hash == self.revision(expected))
             .ok_or(Failure::Changed)?;
         self.forget(key);
-        if intent != Intent::Delete {
-            self.consumed_edit = Some((key, revision));
-        }
+        self.consumed_edit = Some((key, revision));
         let ids = vec![t::InputMessageId { id: id.0 }.into()];
         let response = if channel {
             wire.invoke(&f::channels::GetMessages {
@@ -290,9 +279,7 @@ impl Targets {
         };
         // After a reply that contradicts or cannot confirm the original,
         // only a new observation can make this revision eligible again.
-        if intent != Intent::Delete {
-            self.consumed_edit = None;
-        }
+        self.consumed_edit = None;
         let mut rows = match response {
             e::messages::Messages::Messages(batch) => batch.messages,
             e::messages::Messages::Slice(batch) => batch.messages,
@@ -307,10 +294,9 @@ impl Targets {
         };
         if row.id != id.0
             || peer_id(&row.peer_id)? != peer
+            // The new text would come without the look of the old one.
             || !own_text(&row, owner)
             || row.message != expected
-            // The new text would come without the look of the old one.
-            || intent != Intent::Delete && text_kind(&row) != TextKind::Plain
         {
             return Err(Failure::Changed);
         }
@@ -339,7 +325,7 @@ impl Targets {
         if ticket.strong_count() == 0 {
             return Err(Failure::Stale);
         }
-        self.remember((peer, id), &verified.message, TextKind::Plain);
+        self.remember((peer, id), &verified.message);
         Ok(())
     }
 
@@ -398,27 +384,6 @@ impl Targets {
             return Err(Failure::Unconfirmed);
         }
         crate::content::row(raw, None, &self.names, owner)?.ok_or(Failure::Unconfirmed)
-    }
-
-    pub(crate) async fn delete_for_me(
-        &mut self,
-        wire: &Wire,
-        peer: PeerId,
-        id: MessageId,
-        expected: &str,
-    ) -> Result<(), Failure> {
-        self.preflight(wire, (peer, id), expected, Intent::Delete)
-            .await?;
-        let e::messages::AffectedMessages::Messages(ack) = wire
-            .invoke(&f::messages::DeleteMessages {
-                revoke: false,
-                id: vec![id.0],
-            })
-            .await?;
-        if ack.pts <= 0 || ack.pts_count != 1 {
-            return Err(Failure::Unconfirmed);
-        }
-        Ok(())
     }
 }
 
@@ -593,7 +558,6 @@ mod tests {
             targets.remember(
                 (if id % 2 == 0 { channel } else { direct }, MessageId(id)),
                 "fixture",
-                TextKind::Plain,
             );
         }
         targets.reset_history(Some(channel));
@@ -609,7 +573,7 @@ mod tests {
     fn target_metadata_has_a_fixed_bound_and_purges_old_rows() {
         let mut targets = Targets::default();
         for id in 1..=(WINDOW * 3 + 1) as i32 {
-            targets.remember((PeerId(6), MessageId(id)), "test", TextKind::Plain);
+            targets.remember((PeerId(6), MessageId(id)), "test");
             assert!(targets.current.len() + targets.previous.len() <= 2 * WINDOW);
         }
         assert!(!targets.current.contains_key(&(PeerId(6), MessageId(1))));

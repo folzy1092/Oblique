@@ -130,13 +130,17 @@ fn chat_busy(m: &Model, ctx: &Context) -> bool {
     // target or a volatile edit in *any* pane would be lost on reset.
     !m.drafts_ready
         || m.qr.is_some()
-        || !m.commands.is_empty()
+        // A pin lookup has only a weak view lease and cannot mutate or mark
+        // history. The account switch revokes it; all other queued work still blocks.
+        || m.commands.iter().any(|command| !matches!(command,
+            oblique_telegram::Command::ReadPins { .. } | oblique_telegram::Command::ClosePins { .. }))
         || !m.send_requested.is_empty()
         || !m.pending.is_empty()
         || m.save_document.is_some()
         || m.incoming_call.is_some()
         || m.change.is_some()
         || m.removal.is_some()
+        || m.deletion.is_some()
         || m.details.is_some()
         || m.guard.pending.is_some()
         || m.guard.has_transient()

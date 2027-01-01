@@ -10,16 +10,17 @@ use tg::{Event as Update, MessageId, News, PeerId};
 mod arrivals;
 mod away;
 mod connection;
+mod photograph;
 
 const PEER: PeerId = PeerId(1);
 
 /// Both ways to have no picture. eframe calls only `logic` for the first.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Unseen {
+pub(super) enum Unseen {
     Minimized,
     Hidden,
 }
-const UNSEEN: [Unseen; 2] = [Unseen::Minimized, Unseen::Hidden];
+pub(super) const UNSEEN: [Unseen; 2] = [Unseen::Minimized, Unseen::Hidden];
 
 fn lab(temp: &tempfile::TempDir) -> Lab {
     Lab::new(crate::lab_dir(temp).unwrap().join("desktop"), true)
@@ -63,7 +64,7 @@ const MISSED: News = News {
 };
 
 /// The input of a focused window, so that only the picture is missing.
-fn unseen(lab: &mut Lab, how: Unseen) {
+pub(super) fn unseen(lab: &mut Lab, how: Unseen) {
     let mut raw = RawInput {
         focused: true,
         ..Default::default()
@@ -80,7 +81,7 @@ fn unseen(lab: &mut Lab, how: Unseen) {
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx, &mut frame));
 }
 
-fn seen(lab: &mut Lab) {
+pub(super) fn seen(lab: &mut Lab) {
     lab.app.desk.hidden = false;
     for _ in 0..3 {
         lab.draw_input(RawInput {

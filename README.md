@@ -209,6 +209,44 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 В автономном стенде эти действия сразу получают успешный ответ. В чате
 «Фотоклуб» вы владелец, поэтому выйти из него нельзя.
 
+## Удаление сообщения
+
+Щёлкните сообщение правой кнопкой мыши и выберите **Удалить…**. Пункт есть
+у своих и чужих сообщений любого вида. В супергруппе и канале чужие сообщения
+удаляют только владелец и администраторы с таким правом.
+
+Сначала Oblique спрашивает у Telegram, у кого сообщение можно удалить. Затем
+вопрос говорит, у кого оно исчезнет:
+
+- В личном чате и обычной группе можно удалить сообщение у себя или у всех.
+  Если Telegram разрешает второе, флажок «Также удалить у собеседника» или
+  «Удалить у всех участников» сразу установлен, и его можно снять.
+- В чате с ботом сообщение исчезает только из вашей истории. Ваше сообщение бот
+  уже получил.
+- В супергруппе и канале сообщение исчезает у всех.
+- Из «Избранного» оно исчезает на всех ваших устройствах.
+
+Из альбома удаляется только выбранное сообщение. Отменить удаление нельзя.
+Публикацию, за которую ещё не пришла оплата, Oblique не удаляет.
+
+Кнопка «Удалить» включается через полсекунды, а Enter сразу после открытия
+окна выбирает «Отмена». Если окно на миг зависло и непонятно, какую кнопку вы
+нажали, Oblique ничего не удаляет и ждёт нового ответа. Флажок он при этом может
+снять, чтобы не удалить лишнего. Вопрос закрывается, если сообщение изменилось
+или уже удалено, окно стало неактивным, экран заблокирован или связь пропала.
+Если сообщение изменилось ещё до вопроса, Oblique скажет об этом. Если имя чата
+или текст скрыты режимом стримера, подтвердить удаление нельзя.
+
+Сообщение остаётся на экране, пока Telegram не ответит. До ответа нельзя удалить
+другое сообщение или сменить аккаунт, а блокировка и закрытие программы ждут его.
+Telegram не сообщает, исчезла ли копия на другой стороне. Если она могла
+остаться, Oblique предупредит об этом. Если связь прервалась во время запроса,
+результат неизвестен. Oblique скажет об этом и не повторит запрос: проверьте
+чат, прежде чем пробовать ещё раз.
+
+Удалить сразу несколько сообщений пока нельзя. В автономном стенде удаление
+сразу получает успешный ответ. На настоящих чатах оно ещё не проверено.
+
 ## Когда собеседник печатает
 
 В заголовке личного чата под именем вместо времени посещения появляется
@@ -260,7 +298,7 @@ Oblique сначала покажет адрес и спросит. Другие
 оформление не пропало. Это относится и к сообщению, для которого автор сам
 выбрал размер или адрес карточки сайта. Сами карточки Oblique пока не
 показывает, поэтому сообщение с карточкой другого сайта, чем в тексте, можно
-только прочитать.
+только прочитать и удалить.
 
 ## Ответы и пересланные сообщения
 
@@ -328,7 +366,22 @@ Oblique хранит загруженные фотографии только в
 загружаются снова. Пока загружаются не все фотографии: Telegram хранит их
 в разных центрах данных, а Oblique загружает только из того, где находится
 ваш аккаунт. Для остальных виден размытый предпросмотр и подсказка с причиной.
-Открыть фотографию на весь экран, сохранить её или скопировать пока нельзя.
+
+Щелчок по загруженной фотографии открывает её поверх чатов. Сначала видна та
+же картинка, что в чате, а затем, если окну нужно больше точек, загружается
+файл крупнее, до 1280 точек по стороне. При выключенной автоматической
+загрузке он загружается по этому же щелчку. Пока его нет, рядом с размером в
+процентах написано почему. Маленькая фотография остаётся в своём размере, а
+кнопка **По размеру окна** растягивает её. Приблизить фотографию можно колесом
+мыши, жестом, кнопками или клавишами Ctrl+плюс и Ctrl+минус, а потом сдвинуть
+её мышью или стрелками. Ctrl+0 возвращает размер окна. На Mac вместо Ctrl
+нажимайте Command. С клавиатуры фотографию открывает Enter, а если в подписи
+есть ссылка или скрытый текст, то Shift+Enter. Закрывают её Esc, кнопка **Закрыть** и щелчок рядом. Она
+закрывается и сама, когда окно теряет фокус. Чат под открытой фотографией не
+считается прочитанным. Если вы были в его конце, после закрытия он начинается
+с первого нового сообщения. Фотографии с таймером удаления, защищённые от
+копирования и из чатов, где копирование запрещено, пока не открываются.
+Сохранить фотографию или скопировать её пока нельзя.
 
 Вместо букв в списке чатов, в сведениях о чате и в контактах видны фотографии
 людей, групп и каналов. Сначала появляется размытый предпросмотр, затем сама
@@ -843,6 +896,29 @@ most two more times, then a button beside the tabs does. Folders cannot be
 created or edited here yet, and there are no unread counters on the tabs and no
 shortcuts between them.
 
+**Удалить…** in the menu of a message deletes it, whoever has written it and
+whatever kind it is. In a supergroup or a channel the messages of others need
+the right to delete them. Oblique first asks Telegram who can lose the message,
+and the question then says it. In a private chat or an ordinary group a box
+decides whether the other side loses it too. The box is there only if Telegram
+allows that, and it is ticked at first. In a chat with a bot the message only
+leaves your own history, and the bot has already got what you wrote.
+A supergroup or a channel loses it for everyone, and Saved Messages on all your
+devices. Of an album only the chosen message goes. A post whose payment has not
+arrived yet is not deleted here. **Удалить** works after half a second, and Enter
+right after the question has opened means no. If the window was stuck and it is
+unclear which button a click was meant for, nothing is deleted, the box may be
+unticked, and the question waits for a new answer. The question closes when the
+message changes, the window loses the focus, the screen is locked or the
+connection breaks. If the message has changed before the question could come,
+Oblique says so. It cannot be confirmed while streamer mode hides the chat or the
+text. The message stays on the screen until Telegram answers. Until then no other
+message can be deleted, the account cannot be changed, and a lock waits.
+Telegram does not tell whether the other side has really lost its copy, so
+Oblique warns if it may have stayed. After a break in the middle of the request
+the result is unknown. Oblique says so and does not repeat it. Several messages
+at once cannot be deleted yet, and none of this has been tried with real chats.
+
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as
 well. Choosing a contact opens its chat. If the
@@ -899,7 +975,8 @@ Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
 because it would lose its look. The same goes for a message whose author has
 chosen the size or the address of the card of a site. Oblique shows no cards yet,
-so a message with a card of another site than its text can only be read.
+so a message with a card of another site than its text can only be read and
+deleted.
 
 An answer shows the name and one line of the message it answers above its text,
 or the part which the sender has quoted, in at most two lines. A click there, or
@@ -937,8 +1014,20 @@ message. Then the photo itself is loaded, but only while it is on the screen.
 Without **Загружать фотографии автоматически** in the settings it is loaded
 after a click. A spoiler needs a click to open first. Loaded photos stay in memory only, up to
 8 MiB of files and 24 MiB of pictures. Oblique loads them only from the data
-centre of your account, the others keep their preview and say why. There is no
-larger view, saving or copying yet. Streamer mode hides photos together with the
+centre of your account, the others keep their preview and say why. A click on a
+loaded photo opens it over the chats. At first it is the same picture as in the
+chat. If the window needs more points, a larger file follows, up to 1280 points a
+side, and without automatic loading that click loads it too. While it is missing, a
+word beside the percentage says why. A small photo keeps its own size until the
+button **По размеру окна** makes it fill the window. The mouse wheel, a pinch, the
+buttons or Ctrl with plus and minus (Command on macOS) bring it closer, and then
+the mouse or the arrow keys move it. With 0 it fits the window again. From the
+keyboard Enter opens it, or Shift+Enter if the caption has a link or hidden text. Esc, **Закрыть** and a click beside it close it, and it
+also closes when the window loses the focus. The chat below an open photo does
+not count as read. If you were at its end, it begins with the first new message
+after the photo is closed. Photos with an auto-delete timer, protected ones and
+those in chats that forbid copying do not open yet. Photos cannot be saved or copied yet.
+Streamer mode hides photos together with the
 texts of a chat and requests nothing for them. The chat list, the details of a
 chat and the contacts show the pictures of people, groups and channels in place
 of letters. They have the same limits and need no click, because they are small.
