@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Integration boundary for the message-photo modal.
-//!
-//! The App owns one Session; the history click supplies identity and opener
-//! only. The caller supplies the real Loads accessor, which must check the
-//! exact current row/Arc, spoiler state, current sharp texture and cache.
-//! Nothing here asks for media, clones a texture or reads a hidden image.
+//! From the click on a photograph of the history to its large view and back.
+//! The row is looked up again in every frame, with everything that decides
+//! whether it may be shown. Its texture belongs to the `Loads` of the chats.
 
 use crate::{
     chats,
-    model::Model,
+    model::{Model, Timeline, held::Waits},
     photo_viewer_egui::{self, Outcome},
-    photo_viewer_state::{Current, Key, Viewer},
+    photo_viewer_state::Viewer,
     streamer::Streamer,
 };
-use eframe::egui::{self, Context, Id, TextureHandle, TextureId};
-use oblique_telegram::{Auth, Kind, MessageId, PeerId, PhotoId, Picture, Scope};
+use eframe::egui::{self, Context, Id, TextureHandle};
+use oblique_telegram::{Kind, Message, MessageId, PeerId, PhotoId, Picture, Scope};
 use std::sync::Arc;
 
 /// Identity/timing only. Capture these from the actual painted row, never
@@ -30,29 +27,14 @@ pub(crate) struct Intent {
     pub opener: Id,
 }
 
-/// A transient checked identity returned for the existing loader's optional
-/// keep-alive. The caller must not create demand, fetch bytes or retain a
-/// texture; merely touch the exact admitted current cache entry.
-#[derive(Clone, Copy)]
-pub(crate) struct Keep {
-    pub scope: Scope,
-    pub peer: PeerId,
-    pub message: MessageId,
-    pub photo: PhotoId,
-    pub texture: TextureId,
+/// What the message itself says. Its chat can still forbid it.
+pub(crate) fn may_open(row: &Message) -> bool {
+    !row.extra.protected
+        && row.extra.expires.is_none()
+        && !row.extra.scheduled
+        && row.document.is_none()
+        && matches!(row.extra.kind, Kind::Photo)
 }
-
-pub(crate) struct Drawn {
-    pub outcome: Outcome,
-    pub keep: Option<Keep>,
-}
-
-/// Inject only the existing, narrow read-only cache/accessor. Its contract:
-/// return a current sharp texture iff the exact row/Arc is still admitted,
-/// the spoiler is uncovered for this row and the cache identity still
-/// corresponds to it. Never call Loads::draw/wanted or request a new file.
-pub(crate) type TextureFor =
-    for<'a> fn(&'a Model, (PeerId, MessageId), &'a Arc<Picture>) -> Option<&'a TextureHandle>;
 
 fn intent_id() -> Id {
     Id::unique("oblique-photo-viewer-click")
@@ -60,45 +42,6 @@ fn intent_id() -> Id {
 
 fn modal_id() -> Id {
     Id::unique("oblique-photo-viewer-modal")
-}
-
-fn focus_expected_id() -> Id {
-    Id::unique("oblique-photo-viewer-return-expected")
-}
-
-fn focus_drawn_id() -> Id {
-    Id::unique("oblique-photo-viewer-return-drawn")
-}
-
-fn quiet_input(ctx: &Context) -> bool {
-    ctx.input(|i| {
-        !i.pointer.any_down()
-            && i.keys_down.is_empty()
-            && i.raw.events.iter().all(|e| {
-                matches!(
-                    e,
-                    egui::Event::PointerMoved(_)
-                        | egui::Event::MouseMoved(_)
-                        | egui::Event::PointerGone
-                )
-            })
-    })
-}
-
-/// The history must call this only after creating the current admitted,
-/// visibly painted photo row's response. A remembered response from an
-/// earlier egui pass cannot be proof that the opener still exists.
-pub(crate) fn note_opener(response: &egui::Response) {
-    if !response.visible() || !response.enabled() {
-        return;
-    }
-    let ctx = &response.ctx;
-    let current = (ctx.cumulative_pass_nr(), response.id);
-    ctx.data_mut(|d| {
-        if d.get_temp::<(u64, Id)>(focus_expected_id()) == Some(current) {
-            d.insert_temp(focus_drawn_id(), current);
-        }
-    });
 }
 
 /// A click offer has a lifetime of exactly one UI frame. Multiple offers
@@ -130,21 +73,18 @@ pub(crate) fn take_offer(ctx: &Context) -> Option<Intent> {
 impl Intent {
     fn picture<'a>(&self, model: &'a Model, streamer: Streamer) -> Option<&'a Arc<Picture>> {
         if model.scope != self.scope
-            || model.auth != Auth::Authorized
             || [model.primary, model.secondary] != self.panes
             || !self.panes.contains(&Some(self.peer))
             || self.message.0 <= 0
             || model.group_unavailable(self.peer)
             || model.removing(self.peer)
-            || !chats::may_copy(model, self.peer)
+            || !chats::could_copy(model, self.peer)
         {
             return None;
         }
         let dialog = model.dialog(self.peer)?;
         let timeline = model.timelines.get(&self.peer)?;
-        if timeline.history_epoch != self.history_epoch
-            || self.history_epoch.checked_add(1).is_none()
-        {
+        if timeline.history_epoch != self.history_epoch {
             return None;
         }
         let index = timeline
@@ -154,13 +94,7 @@ impl Intent {
         let row = timeline.rows.get(index)?;
         let hide = streamer.elsewhere(self.peer, dialog.group.as_deref());
         if row.peer != self.peer
-            || row.extra.protected
-            || row.extra.expires.is_some()
-            || row.extra.scheduled
-            || row.document.is_some()
-            // Telegram's ordinary_text projection explicitly excludes media;
-            // a real photo normally has TextKind::Other, not Plain.
-            || !matches!(row.extra.kind, Kind::Photo)
+            || !may_open(row)
             || hide.text
             || (row.extra.kind.names_people() && streamer.authors())
         {
@@ -170,28 +104,29 @@ impl Intent {
         (picture.id() == self.photo).then_some(picture)
     }
 
-    fn witness<'a>(
+    /// In the best texture there is. If it is not good enough for the window,
+    /// a better one is asked for like any other photograph on the screen, and
+    /// a word says why it is not here.
+    fn texture<'a>(
         &self,
-        model: &'a Model,
+        ctx: &Context,
+        viewer: &Viewer,
+        model: &'a mut Model,
         streamer: Streamer,
-        texture_for: TextureFor,
-    ) -> Option<Current<'a, PhotoId, TextureId, TextureHandle>> {
-        let picture = self.picture(model, streamer)?;
-        let handle = texture_for(model, (self.peer, self.message), picture)?;
-        let [w, h] = handle.resolution();
-        Some(Current {
-            key: Key {
-                account: self.scope.account.0,
-                generation: self.scope.generation,
-                scene: self.history_epoch.checked_add(1)?,
-                peer: self.peer.0,
-                message: self.message.0,
-                photo: self.photo,
-                texture: handle.id(),
-            },
-            pixels: [u32::try_from(w).ok()?, u32::try_from(h).ok()?],
-            handle,
-        })
+    ) -> Option<(&'a TextureHandle, Option<&'static str>)> {
+        let picture = self.picture(model, streamer)?.clone();
+        let size = photo_viewer_egui::detail(viewer, ctx)?;
+        let row = (self.peer, self.message);
+        self.freeze(model);
+        model.loads.enlarge(ctx, row, &picture, size)
+    }
+
+    /// What has been shown stays. But nothing new of it is shown as long as
+    /// nobody knows what the group allows and whether the message is still there.
+    fn freeze(&self, model: &mut Model) {
+        let waits = model.waits_for(self.peer, self.message);
+        model.loads.waits = waits;
+        model.loads.frozen = (self.peer.0 < 0 && waits.is_some()).then_some(self.photo);
     }
 
     fn ordinary_modal_free(model: &Model) -> bool {
@@ -208,24 +143,13 @@ impl Intent {
     }
 }
 
-/// One session owned by App, never stored in Model/persistence. Target and
-/// delayed focus contain identities only; texture handles never survive draw.
+/// Which photograph is open. No texture is kept here.
 #[derive(Default)]
 pub(crate) struct Session {
-    viewer: Viewer<PhotoId, TextureId>,
+    viewer: Viewer,
     target: Option<Intent>,
+    /// Its row gets the focus back.
     return_to: Option<Intent>,
-    /// Secondary target was visibly drawn at this width on the opening frame.
-    /// No new chat layout runs while the modal fills the window.
-    secondary_width: Option<f32>,
-}
-
-fn same_width(old: f32, current: f32) -> bool {
-    old.is_finite()
-        && current.is_finite()
-        && old > 0.0
-        && current > 0.0
-        && (old - current).abs() <= 0.5
 }
 
 impl Session {
@@ -233,32 +157,21 @@ impl Session {
         self.viewer.is_open()
     }
 
-    /// The secondary pane can disappear on a narrow resize. App must revoke
-    /// if this is true and it cannot guarantee both panes remain visible.
-    /// Session records the actual viewport width at entry, and revokes on
-    /// resize rather than guessing split visibility from a fixed cutoff.
-    pub(crate) fn requires_secondary(&self) -> bool {
-        self.target.or(self.return_to).is_some_and(|intent| {
-            intent.panes[1] == Some(intent.peer) && intent.panes[0] != Some(intent.peer)
-        })
+    /// After new events and before the loader looks at what it has.
+    pub(crate) fn freeze(&self, model: &mut Model) {
+        model.loads.frozen = None;
+        if let Some(intent) = &self.target {
+            intent.freeze(model);
+        }
     }
 
-    fn secondary_layout_current(&self, ctx: &Context) -> bool {
-        !self.requires_secondary()
-            || self
-                .secondary_width
-                .is_some_and(|width| same_width(width, ctx.content_rect().width()))
-    }
-
-    /// Called only after regular Chats rendering for the same frame has
-    /// reported the explicit intent. A visible current pane is mandatory.
+    /// After the chats have been drawn, and with them the row of the click.
     pub(crate) fn begin(
         &mut self,
         ctx: &Context,
-        model: &Model,
+        model: &mut Model,
         streamer: Streamer,
         allowed: bool,
-        texture_for: TextureFor,
     ) -> bool {
         let Some(intent) = take_offer(ctx) else {
             return false;
@@ -273,145 +186,126 @@ impl Session {
         {
             return false;
         }
-        let secondary =
-            intent.panes[1] == Some(intent.peer) && intent.panes[0] != Some(intent.peer);
-        let width = ctx.content_rect().width();
-        if secondary && !same_width(width, width) {
+        let Some(picture) = intent.picture(model, streamer) else {
+            return false;
+        };
+        self.viewer.open(picture.size());
+        model
+            .loads
+            .click_large(intent.photo, (intent.peer, intent.message));
+        if intent.texture(ctx, &self.viewer, model, streamer).is_none() {
+            self.viewer.close();
             return false;
         }
-        let witness = intent.witness(model, streamer, texture_for);
-        if !self.viewer.open(witness.as_ref()) {
-            return false;
+        photo_viewer_egui::opened(ctx, modal_id());
+        (self.target, self.return_to) = (Some(intent), None);
+        for peer in model.drawn.into_iter().flatten() {
+            if let Some(t) = model.timelines.get_mut(&peer) {
+                t.cover((peer == intent.peer).then_some(intent.message));
+            }
         }
-        self.return_to = None;
-        self.target = Some(intent);
-        self.secondary_width = secondary.then_some(width);
+        if model.waits_for(intent.peer, intent.message) == Some(Waits::Message) {
+            // Its larger file may be asked for only when the pages of the chat
+            // have reached it, and after a long break they stop before.
+            model.renew_more(intent.peer);
+        }
         ctx.request_repaint();
         true
     }
 
-    /// App calls this before ordinary UI/chat shortcuts, after logic has
-    /// polled, expired, applied route/security signals and tidied the cache.
-    /// allowed must include Chats + authorized + visible, unlocked, no
-    /// pending/protection/shield and no superseding window/modal.
-    ///
-    /// Non-Hidden means skip normal chat interaction/rendering and report
-    /// empty drawn/wanted. No additional read or typing while a photo fills
-    /// the window. Revoked means discard stale opener, never restore it.
+    /// Before anything else is drawn. `allowed` says that the chats are open
+    /// and that nothing covers them. After any outcome except Hidden they are
+    /// not drawn in this frame, so they count as not seen.
     pub(crate) fn draw(
         &mut self,
         ctx: &Context,
-        model: &Model,
+        model: &mut Model,
         streamer: Streamer,
         allowed: bool,
-        texture_for: TextureFor,
-    ) -> Drawn {
-        let allowed = allowed
-            && ctx.input(chats::active_window)
-            && Intent::ordinary_modal_free(model)
-            && self.secondary_layout_current(ctx);
-        if self
-            .return_to
-            .is_some_and(|intent| !allowed || intent.picture(model, streamer).is_none())
-        {
-            self.return_to = None;
-        }
-        let current = self
+    ) -> Outcome {
+        let allowed =
+            allowed && ctx.input(chats::active_window) && Intent::ordinary_modal_free(model);
+        let admitted =
+            |intent: &Intent, model: &Model| allowed && intent.picture(model, streamer).is_some();
+        self.return_to = self.return_to.filter(|intent| admitted(intent, model));
+        let texture = self
             .target
             .filter(|_| allowed)
-            .and_then(|intent| intent.witness(model, streamer, texture_for));
-        let outcome = photo_viewer_egui::show(&mut self.viewer, ctx, modal_id(), current.as_ref());
-        let keep = match (outcome, current, self.target) {
-            (Outcome::Showing, Some(current), Some(intent)) => Some(Keep {
-                scope: intent.scope,
-                peer: intent.peer,
-                message: intent.message,
-                photo: intent.photo,
-                texture: current.key.texture,
-            }),
-            _ => None,
-        };
+            .and_then(|intent| intent.texture(ctx, &self.viewer, model, streamer));
+        let outcome = photo_viewer_egui::show(&mut self.viewer, ctx, modal_id(), texture);
+        if outcome != Outcome::Showing && self.target.is_some() {
+            model.timelines.values_mut().for_each(Timeline::uncover);
+        }
         match outcome {
+            Outcome::Showing => {}
             Outcome::Dismissed => {
                 if let Some(intent) = self.target.take() {
-                    if allowed && intent.picture(model, streamer).is_some() {
-                        self.return_to = Some(intent);
-                    } else {
-                        self.return_to = None;
-                    }
+                    self.return_to = Some(intent).filter(|intent| admitted(intent, model));
                 }
             }
-            Outcome::Revoked => {
-                self.target = None;
-                self.return_to = None;
-                self.secondary_width = None;
-            }
+            Outcome::Revoked => (self.target, self.return_to) = (None, None),
             Outcome::Hidden => {
                 self.target = None;
-                if !quiet_input(ctx) {
-                    // A fresh user choice wins over deferred focus recovery.
+                let fresh = |e: &egui::Event| {
+                    use egui::Event::{Key, PointerButton};
+                    matches!(
+                        e,
+                        PointerButton { pressed: true, .. }
+                            | Key {
+                                pressed: true,
+                                repeat: false,
+                                ..
+                            }
+                    )
+                };
+                if ctx.input(|i| i.events.iter().any(fresh)) {
+                    // Whatever the person does now chooses the focus.
                     self.return_to = None;
                 }
-                if let Some(intent) = self.return_to {
-                    let expected = (ctx.cumulative_pass_nr(), intent.opener);
-                    ctx.data_mut(|d| d.insert_temp(focus_expected_id(), expected));
-                }
             }
-            Outcome::Showing => {}
         }
-        if self.target.is_none() && self.return_to.is_none() {
-            self.secondary_width = None;
-        }
-        Drawn { outcome, keep }
+        outcome
     }
 
-    /// Call after the normal Chats layout on a quiet Hidden frame. Do not
-    /// recover an opener from a departed, unpainted or privacy-revoked row.
-    /// Egui remembers the previous modal until the end of one pass, so give
-    /// it one quiet repaint before attempting focus rather than stealing it.
+    /// After the chats have been drawn again.
     pub(crate) fn restore_focus(
         &mut self,
         ctx: &Context,
         model: &Model,
         streamer: Streamer,
         allowed: bool,
-    ) -> bool {
+    ) {
         let Some(intent) = self.return_to else {
-            return false;
+            return;
         };
-        if !allowed
-            || !ctx.input(chats::active_window)
-            || !quiet_input(ctx)
-            || !self.secondary_layout_current(ctx)
-            || !Intent::ordinary_modal_free(model)
-            || egui::Popup::is_any_open(ctx)
-            || intent.picture(model, streamer).is_none()
-            || !model.drawn.contains(&Some(intent.peer))
-        {
-            self.return_to = None;
-            self.secondary_width = None;
-            return false;
-        }
         let layer = ctx.memory(|m| m.top_modal_layer());
         if layer == Some(egui::LayerId::new(egui::Order::Foreground, modal_id())) {
+            // egui knows only after this pass that the view has gone.
             ctx.request_repaint();
-            return false;
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty()) {
+            // Esc takes every focus away as long as it is held, and Enter
+            // presses whatever has it.
+            return;
         }
         self.return_to = None;
-        self.secondary_width = None;
-        let expected = (ctx.cumulative_pass_nr(), intent.opener);
-        let drawn = ctx.data_mut(|d| d.get_temp::<(u64, Id)>(focus_drawn_id()));
-        if layer.is_some()
-            || drawn != Some(expected)
-            || !ctx
+        if allowed
+            && layer.is_none()
+            && ctx.input(chats::active_window)
+            && Intent::ordinary_modal_free(model)
+            && !egui::Popup::is_any_open(ctx)
+            && intent.picture(model, streamer).is_some()
+            && model.drawn.contains(&Some(intent.peer))
+            // egui also knows the rows of the frame before.
+            && ctx.viewport(|v| v.this_pass.widgets.contains(intent.opener))
+            && ctx
                 .read_response(intent.opener)
                 .is_some_and(|r| r.enabled() && r.visible())
         {
-            return false;
+            ctx.memory_mut(|m| m.request_focus(intent.opener));
+            ctx.request_repaint();
         }
-        ctx.memory_mut(|m| m.request_focus(intent.opener));
-        ctx.request_repaint();
-        true
     }
 }
 
@@ -475,23 +369,6 @@ mod tests {
         assert!(Intent::ordinary_modal_free(&model));
         model.split_pick = true;
         assert!(!Intent::ordinary_modal_free(&model));
-
-        let mut session = Session {
-            target: Some(Intent {
-                panes: [Some(PeerId(2)), Some(intent.peer)],
-                ..intent
-            }),
-            ..Default::default()
-        };
-        assert!(session.requires_secondary());
-        session.return_to = session.target.take();
-        assert!(session.requires_secondary());
-        session.return_to = None;
-        assert!(!session.requires_secondary());
-        assert!(same_width(1250.0, 1250.0));
-        assert!(same_width(1250.0, 1250.5));
-        assert!(!same_width(1250.0, 1249.4));
-        assert!(!same_width(1250.0, f32::NAN));
     }
 
     #[test]
@@ -547,15 +424,38 @@ mod tests {
     }
 
     #[test]
-    fn a_valid_row_without_current_texture_cannot_open() {
-        fn absent<'a>(
-            _: &'a Model,
-            _: (PeerId, MessageId),
-            _: &'a Arc<Picture>,
-        ) -> Option<&'a TextureHandle> {
-            None
-        }
+    fn only_a_row_of_the_same_frame_gets_the_focus_back() {
         let (model, intent) = fixture();
+        for shown in [false, true] {
+            let ctx = Context::default();
+            let mut session = Session::default();
+            let mut frame = |shown: bool, back: bool| {
+                let input = egui::RawInput {
+                    focused: true,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    if shown {
+                        let place =
+                            egui::Rect::from_min_size(Default::default(), egui::vec2(50., 20.));
+                        ui.interact(place, intent.opener, egui::Sense::click());
+                    }
+                    if back {
+                        session.return_to = Some(intent);
+                        session.restore_focus(ui.ctx(), &model, Streamer::default(), true);
+                    }
+                });
+                out.textures_delta.clear();
+                ctx.memory(|m| m.focused())
+            };
+            assert_eq!(frame(true, false), None);
+            assert_eq!(frame(shown, true), shown.then_some(intent.opener));
+        }
+    }
+
+    #[test]
+    fn a_valid_row_without_current_texture_cannot_open() {
+        let (mut model, intent) = fixture();
         let ctx = Context::default();
         let mut session = Session::default();
         let mut output = ctx.run_ui(
@@ -566,7 +466,7 @@ mod tests {
             |ui| {
                 if ui.ctx().current_pass_index() == 0 {
                     offer(ui.ctx(), intent);
-                    assert!(!session.begin(ui.ctx(), &model, Streamer::default(), true, absent));
+                    assert!(!session.begin(ui.ctx(), &mut model, Streamer::default(), true));
                     assert!(take_offer(ui.ctx()).is_none());
                 }
             },

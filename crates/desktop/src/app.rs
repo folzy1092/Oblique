@@ -294,7 +294,7 @@ impl App {
 
     fn photo_can_show(&self, ctx: &egui::Context) -> bool {
         self.page == Page::Chats
-            && self.model.auth == Auth::Authorized
+            && self.model.shows_chats()
             && !self.desk.screen_locked
             && !self.unseen(ctx)
             && self.pending.is_none()
@@ -303,13 +303,6 @@ impl App {
             && !self.joining
             && !self.model.split_pick
             && (self.local.is_some() || self.startup.lab)
-    }
-    fn photo_texture<'a>(
-        m: &'a Model,
-        row: (tg::PeerId, tg::MessageId),
-        picture: &'a std::sync::Arc<tg::Picture>,
-    ) -> Option<&'a egui::TextureHandle> {
-        m.loads.viewer_texture(row, picture)
     }
     fn go(&mut self, page: Page) {
         if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
@@ -845,6 +838,29 @@ impl App {
         if let Some(client) = &self.client {
             client.show(self.model.scope, drawn);
             client.want(self.model.scope, pictures);
+        }
+    }
+    /// Whatever is on the screen, the account goes on. Nobody sees a chat which
+    /// is `covered` by an open photograph, so nothing says that it is read.
+    fn end_frame(&mut self, ctx: &egui::Context, covered: bool) {
+        self.ask_about_chats(ctx);
+        self.tell_drawn(ctx);
+        self.diagnostics.commands(self.model.commands.len());
+        for command in std::mem::take(&mut self.model.commands) {
+            match command {
+                Command::Typing(_) if covered => (),
+                Command::Read { .. } if covered => self.model.commands.push(command),
+                command => self.submit(command),
+            }
+        }
+        if self.local.is_some() {
+            self.model.capture_view();
+        }
+        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
+            self.dirty(ctx);
+        }
+        if self.job.is_some() || self.wizard.busy() {
+            ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
@@ -2531,6 +2547,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         let unseen = self.unseen(ctx);
+        self.photo_viewer.freeze(&mut self.model);
         self.model.loads.tidy(ctx, unseen);
         if let Some(account) = account {
             account.apply(self, ctx);
@@ -2553,24 +2570,21 @@ impl eframe::App for App {
         self.model.loads.begin(&ctx);
         let revoked = std::mem::take(&mut self.photo_viewer_revoke);
         let allowed = !revoked && self.photo_can_show(&ctx);
-        let drawn = self.photo_viewer.draw(
-            &ctx,
-            &self.model,
-            self.settings.theme.streamer,
-            allowed,
-            Self::photo_texture,
-        );
-        if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
+        let outcome =
+            self.photo_viewer
+                .draw(&ctx, &mut self.model, self.settings.theme.streamer, allowed);
+        if outcome != crate::photo_viewer_egui::Outcome::Hidden {
             crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
             crate::chats::pinned_bar::close_all(&mut self.model);
-            if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
-                self.model
-                    .loads
-                    .touch_viewer((keep.peer, keep.message), keep.photo, keep.texture);
-                ctx.request_repaint_after(Duration::from_secs(10));
-            }
             self.model.typing.clear();
-            self.tell_drawn(&ctx);
+            match outcome {
+                crate::photo_viewer_egui::Outcome::Showing => self.end_frame(&ctx, true),
+                // Nobody needs its larger file any more. The chats say in the
+                // next frame what they need.
+                crate::photo_viewer_egui::Outcome::Dismissed => ctx.request_repaint(),
+                // A lock may have closed it, and nothing leaves behind that.
+                _ => self.tell_drawn(&ctx),
+            }
             return;
         }
         // Not under an open photograph, so that the list behind it stays ready.
@@ -2813,13 +2827,10 @@ impl eframe::App for App {
                 None => (),
             }
             let allowed = self.photo_can_show(&ctx);
-            if self.photo_viewer.begin(
-                &ctx,
-                &self.model,
-                self.settings.theme.streamer,
-                allowed,
-                Self::photo_texture,
-            ) {
+            if self
+                .photo_viewer
+                .begin(&ctx, &mut self.model, self.settings.theme.streamer, allowed)
+            {
                 // A full photo modal hides the global-search list. Revoke
                 // its lease and editor before any subsequent worker poll.
                 crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
@@ -2879,7 +2890,6 @@ impl eframe::App for App {
         crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
-        self.ask_about_chats(&ctx);
         self.sync_inline_copy(&ctx);
         let pin_visible = self.photo_can_show(&ctx) && !self.photo_viewer.is_open();
         crate::chats::pinned_bar::auto_load_drawn(
@@ -2888,20 +2898,7 @@ impl eframe::App for App {
             self.settings.theme.streamer,
             pin_visible,
         );
-        self.tell_drawn(&ctx);
-        self.diagnostics.commands(self.model.commands.len());
-        for command in std::mem::take(&mut self.model.commands) {
-            self.submit(command);
-        }
-        if self.local.is_some() {
-            self.model.capture_view();
-        }
-        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
-            self.dirty(&ctx);
-        }
-        if self.job.is_some() || self.wizard.busy() {
-            ctx.request_repaint_after(Duration::from_millis(150));
-        }
+        self.end_frame(&ctx, false);
     }
     fn output_hook(&mut self, _: &egui::Context, _: &mut egui::FullOutput) {
         self.diagnostics.end_frame();

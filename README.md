@@ -328,7 +328,22 @@ Oblique хранит загруженные фотографии только в
 загружаются снова. Пока загружаются не все фотографии: Telegram хранит их
 в разных центрах данных, а Oblique загружает только из того, где находится
 ваш аккаунт. Для остальных виден размытый предпросмотр и подсказка с причиной.
-Открыть фотографию на весь экран, сохранить её или скопировать пока нельзя.
+
+Щелчок по загруженной фотографии открывает её поверх чатов. Сначала видна та
+же картинка, что в чате, а затем, если окну нужно больше точек, загружается
+файл крупнее, до 1280 точек по стороне. При выключенной автоматической
+загрузке он загружается по этому же щелчку. Пока его нет, рядом с размером в
+процентах написано почему. Маленькая фотография остаётся в своём размере, а
+кнопка **По размеру окна** растягивает её. Приблизить фотографию можно колесом
+мыши, жестом, кнопками или клавишами Ctrl+плюс и Ctrl+минус, а потом сдвинуть
+её мышью или стрелками. Ctrl+0 возвращает размер окна. На Mac вместо Ctrl
+нажимайте Command. С клавиатуры фотографию открывает Enter, а если в подписи
+есть ссылка или скрытый текст, то Shift+Enter. Закрывают её Esc, кнопка **Закрыть** и щелчок рядом. Она
+закрывается и сама, когда окно теряет фокус. Чат под открытой фотографией не
+считается прочитанным. Если вы были в его конце, после закрытия он начинается
+с первого нового сообщения. Фотографии с таймером удаления, защищённые от
+копирования и из чатов, где копирование запрещено, пока не открываются.
+Сохранить фотографию или скопировать её пока нельзя.
 
 Вместо букв в списке чатов, в сведениях о чате и в контактах видны фотографии
 людей, групп и каналов. Сначала появляется размытый предпросмотр, затем сама
@@ -946,8 +961,20 @@ message. Then the photo itself is loaded, but only while it is on the screen.
 Without **Загружать фотографии автоматически** in the settings it is loaded
 after a click. A spoiler needs a click to open first. Loaded photos stay in memory only, up to
 8 MiB of files and 24 MiB of pictures. Oblique loads them only from the data
-centre of your account, the others keep their preview and say why. There is no
-larger view, saving or copying yet. Streamer mode hides photos together with the
+centre of your account, the others keep their preview and say why. A click on a
+loaded photo opens it over the chats. At first it is the same picture as in the
+chat. If the window needs more points, a larger file follows, up to 1280 points a
+side, and without automatic loading that click loads it too. While it is missing, a
+word beside the percentage says why. A small photo keeps its own size until the
+button **По размеру окна** makes it fill the window. The mouse wheel, a pinch, the
+buttons or Ctrl with plus and minus (Command on macOS) bring it closer, and then
+the mouse or the arrow keys move it. With 0 it fits the window again. From the
+keyboard Enter opens it, or Shift+Enter if the caption has a link or hidden text. Esc, **Закрыть** and a click beside it close it, and it
+also closes when the window loses the focus. The chat below an open photo does
+not count as read. If you were at its end, it begins with the first new message
+after the photo is closed. Photos with an auto-delete timer, protected ones and
+those in chats that forbid copying do not open yet. Photos cannot be saved or copied yet.
+Streamer mode hides photos together with the
 texts of a chat and requests nothing for them. The chat list, the details of a
 chat and the contacts show the pictures of people, groups and channels in place
 of letters. They have the same limits and need no click, because they are small.

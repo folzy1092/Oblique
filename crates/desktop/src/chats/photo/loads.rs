@@ -27,6 +27,10 @@ const LATE: Duration = Duration::from_secs(5);
 const SLOW: Duration = Duration::from_secs(1);
 const TEXTURES: usize = 24 * 1024 * 1024;
 const FILES: usize = 8 * 1024 * 1024;
+const LATER: &str = "Позже";
+const LOADING: &str = "Загрузка…";
+const STALE: &str = "Не обновлено";
+const MISSING: &str = "Недоступно";
 /// Then only a click tries again.
 const RETRIES: [Duration; 3] = [
     Duration::from_secs(5),
@@ -59,6 +63,9 @@ pub(crate) struct Loads {
     /// There is no memory for all photographs on the screen.
     crowded: bool,
     decoding: Option<Decoding>,
+    /// The large view shows it, and nobody knows yet what its chat allows. Its
+    /// texture stays as it is.
+    pub(crate) frozen: Option<PhotoId>,
     #[cfg(test)]
     pub ahead: Duration,
     /// A clock which only `ahead` moves.
@@ -93,9 +100,9 @@ struct Photo {
     /// `WantedPicture::answers`.
     answers: u32,
     /// With the number of failures before it.
-    failed: Option<(PictureFailure, usize, Instant)>,
+    failed: Option<(PictureFile, PictureFailure, usize, Instant)>,
     /// The file has come and is no picture.
-    unreadable: bool,
+    unreadable: Option<PictureFile>,
     /// Somebody has clicked for it.
     asked: bool,
     /// The messages whose spoiler has been opened.
@@ -116,7 +123,6 @@ pub(in crate::chats) enum Action {
 #[derive(Clone, Copy, Default)]
 pub(in crate::chats) struct State {
     pub action: Option<Action>,
-    pub viewer_ready: bool,
     pub word: Option<&'static str>,
     pub hint: Option<&'static str>,
 }
@@ -150,6 +156,25 @@ impl Photo {
         of.width >= file.width && fits.0 * 5 >= pixels.0 * 4 && fits.1 * 5 >= pixels.1 * 4
     }
 
+    /// Made for the large view, or for a much wider chat. The threshold keeps
+    /// a window which changes its size from decoding all the time.
+    fn oversized(&self) -> bool {
+        let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+        self.texture.is_some() && area(self.fits) > 2 * area(self.pixels)
+    }
+
+    /// Of the file which is needed now. When a large one does not come, a
+    /// small one still can. A demanded wait is for all files.
+    fn failure(&self) -> Option<(PictureFailure, usize, Instant)> {
+        let (file, failure, tries, at) = self.failed?;
+        let same = self.file == Some(file) || matches!(failure, PictureFailure::Wait(_));
+        same.then_some((failure, tries, at))
+    }
+
+    fn unreadable(&self) -> bool {
+        self.unreadable.is_some() && self.unreadable == self.file
+    }
+
     fn has_bytes(&self) -> bool {
         let known = |file: PictureFile| {
             let known = self.bytes.as_ref().map(|(of, _)| of.width);
@@ -160,7 +185,7 @@ impl Photo {
 
     /// None if it is not tried by itself any more.
     fn retry(&self) -> Option<Instant> {
-        match self.failed? {
+        match self.failure()? {
             (PictureFailure::Later, tries, at) => {
                 let face = self.file.is_some_and(|file| file.is_face());
                 let pause = RETRIES.get(tries).copied();
@@ -184,13 +209,12 @@ impl Photo {
     ) -> State {
         let of = |action, word, hint| State {
             action: Some(action),
-            viewer_ready: false,
             word: Some(word),
             hint: Some(hint),
         };
         // Without the pointer nobody reads a hint, and a click needs an answer.
         let only = |hint| State {
-            word: (self.asked || clicked).then_some("Недоступно"),
+            word: (self.asked || clicked).then_some(MISSING),
             hint: Some(hint),
             ..Default::default()
         };
@@ -208,13 +232,13 @@ impl Photo {
                 State::default()
             };
         }
-        if self.unreadable {
+        if self.unreadable() {
             return only("Виден только предпросмотр: Oblique не смог прочитать эту фотографию.");
         }
         if self.file.is_none() {
             return only("Виден только предпросмотр: фотография слишком большая.");
         }
-        match self.failed {
+        match self.failure() {
             Some((PictureFailure::Elsewhere, ..)) => only(
                 "Виден только предпросмотр. Эта фотография хранится в другом центре данных \
                  Telegram, загружать оттуда Oblique пока не умеет.",
@@ -223,7 +247,7 @@ impl Photo {
                 only("Виден только предпросмотр: Telegram не отдал эту фотографию.")
             }
             Some((PictureFailure::Wait(_), ..)) => State {
-                word: Some("Позже"),
+                word: Some(LATER),
                 hint: Some("Telegram просит подождать. Потом фотография загрузится сама."),
                 ..Default::default()
             },
@@ -240,14 +264,14 @@ impl Photo {
             None if now.saturating_duration_since(self.since) < SLOW => State::default(),
             None => {
                 let (word, hint) = match waits {
-                    None => ("Загрузка…", None),
+                    None => (LOADING, None),
                     Some(Waits::Connection) => {
                         let hint = "Фотография загрузится, когда вернётся соединение.";
                         (OFFLINE, Some(hint))
                     }
                     Some(_) => {
                         let hint = "Фотография загрузится, когда обновится её сообщение.";
-                        ("Не обновлено", Some(hint))
+                        (STALE, Some(hint))
                     }
                 };
                 State {
@@ -257,6 +281,31 @@ impl Photo {
                 }
             }
         }
+    }
+
+    /// Why the large view is not sharp yet, in the words of `state`. There is
+    /// nothing to click for: what can come comes by itself.
+    fn lack(&self, frozen: bool, waits: Option<Waits>, now: Instant) -> Option<&'static str> {
+        if self.sharp() || self.has_bytes() && !frozen {
+            return None;
+        }
+        let failure = self.failure().map(|(failure, ..)| failure);
+        let ended = failure.is_some_and(|failure| match failure {
+            PictureFailure::Wait(_) => false,
+            _ => self.retry().is_none(),
+        });
+        if ended || self.unreadable() || self.file.is_none() {
+            return Some(MISSING);
+        }
+        if now.saturating_duration_since(self.since) < SLOW {
+            return None;
+        }
+        Some(match (waits, failure) {
+            (Some(Waits::Connection), _) => OFFLINE,
+            (Some(_), _) => STALE,
+            (None, Some(PictureFailure::Wait(_))) => LATER,
+            (None, _) => LOADING,
+        })
     }
 }
 
@@ -307,7 +356,7 @@ impl Loads {
             }
             // A new page can bring the same photograph in another row. Only
             // after the next look it is clear that its message has gone.
-            let told = photo.failed.is_some() || photo.unreadable;
+            let told = photo.failed.is_some() || photo.unreadable.is_some();
             let clicked = photo.asked || !photo.open.is_empty();
             let kept = told || photo.bytes.is_some() || clicked;
             (photo.alive() || latest && !unseen) && (kept || !rest.is_zero())
@@ -370,7 +419,7 @@ impl Loads {
             fits: (0, 0),
             answers: 0,
             failed: None,
-            unreadable: false,
+            unreadable: None,
             asked: false,
             open: Vec::new(),
             plain: false,
@@ -390,13 +439,7 @@ impl Loads {
         let covered = picture.spoiler && !open;
         photo.plain = !covered || photo.plain && photo.frame == frame;
         (photo.frame, photo.drawn) = (frame, now);
-        let mut state = photo.state((covered, open), by_hand, waits, crowded, now);
-        state.viewer_ready = !covered
-            && photo.sharp()
-            && photo
-                .picture
-                .upgrade()
-                .is_some_and(|p| Arc::ptr_eq(&p, picture));
+        let state = photo.state((covered, open), by_hand, waits, crowded, now);
         let texture = photo.texture.as_ref().filter(|_| !covered);
         (texture.map(|(_, texture)| texture), state)
     }
@@ -420,48 +463,50 @@ impl Loads {
         photo.since = photo.since.checked_sub(LOOK).unwrap_or(photo.since);
     }
 
-    /// Existing sharp texture for exactly this visible/authorized message.
-    /// The caller checks scope, row and policy before calling; neither this
-    /// accessor nor a viewer keep-alive creates network demand.
-    pub(crate) fn viewer_texture(
-        &self,
-        row: (PeerId, MessageId),
-        picture: &Arc<Picture>,
-    ) -> Option<&TextureHandle> {
-        let photo = self.photos.get(&key(picture))?;
-        if !photo.sharp()
-            || !photo
-                .picture
-                .upgrade()
-                .is_some_and(|p| Arc::ptr_eq(&p, picture))
-            || (picture.spoiler && !photo.open.contains(&row))
-        {
-            return None;
-        }
-        photo.texture.as_ref().map(|(_, handle)| handle)
+    /// A click which opens the large view is one for its file as well, also
+    /// without automatic loading and after a failure.
+    pub(crate) fn click_large(&mut self, photo: PhotoId, row: (PeerId, MessageId)) {
+        self.click(photo, row, Action::Load);
     }
 
-    pub(crate) fn touch_viewer(
+    /// The row of the large view, which stands alone on the screen. `area` is
+    /// the size of its photograph there. With a word if the texture is not good
+    /// enough for that and a better file is not here, or may not be used yet.
+    pub(crate) fn enlarge(
         &mut self,
+        ctx: &Context,
         row: (PeerId, MessageId),
-        id: PhotoId,
-        texture: eframe::egui::TextureId,
-    ) {
-        let now = self.clock();
-        if let Some(photo) = self.photos.get_mut(&(id, false))
-            && photo.sharp()
-            && photo
-                .picture
-                .upgrade()
-                .is_some_and(|picture| !picture.spoiler || photo.open.contains(&row))
-            && photo
-                .texture
-                .as_ref()
-                .is_some_and(|(_, handle)| handle.id() == texture)
+        picture: &Arc<Picture>,
+        area: Vec2,
+    ) -> Option<(&TextureHandle, Option<&'static str>)> {
+        let id = key(picture);
+        let file = self.photos.get(&id).and_then(|photo| photo.file);
+        self.draw(ctx, row, picture, area).0?;
+        let now = self.now.unwrap_or_else(|| self.clock());
+        let photo = self.photos.get_mut(&id)?;
+        if photo.file != file {
+            // The person waits for this one only from now on.
+            photo.since = photo.since.max(now.checked_sub(LOOK).unwrap_or(now));
+        }
+        let frozen = self.frozen == Some(picture.id());
+        let word = photo.lack(frozen, self.waits, now);
+        photo.texture.as_ref().map(|(_, texture)| (texture, word))
+    }
+
+    /// The worker has named this picture again, for example in an edited
+    /// message. If the old row alone has shown it, everything which has been
+    /// loaded goes over to the new one. `picture` can still be thrown away.
+    pub fn named(&mut self, picture: &Arc<Picture>) {
+        if let Some(photo) = self.photos.get_mut(&key(picture))
+            && !photo.alive()
         {
-            // Keep the admitted cache entry while viewed. Do not mark the
-            // history row as drawn or schedule a file request.
-            photo.drawn = now;
+            photo.picture = Arc::downgrade(picture);
+            // The person can be asked for by now.
+            if picture.is_face() {
+                photo.failed = photo
+                    .failed
+                    .filter(|(_, why, ..)| *why != PictureFailure::Gone);
+            }
         }
     }
 
@@ -488,7 +533,7 @@ impl Loads {
                 || photo.sharp()
                 || photo.has_bytes()
                 || !photo.plain
-                || photo.unreadable
+                || photo.unreadable()
                 || self.by_hand && !photo.asked && !face
             {
                 continue;
@@ -497,7 +542,7 @@ impl Loads {
                 continue;
             };
             let looked = photo.since + LOOK;
-            let due = match photo.failed {
+            let due = match photo.failure() {
                 Some(_) => match photo.retry() {
                     Some(at) => at.max(looked),
                     None => continue,
@@ -556,12 +601,12 @@ impl Loads {
             }
             Err(failure) => {
                 // A demanded wait is no failure of this picture.
-                let tries = match photo.failed {
-                    Some((PictureFailure::Wait(_), tries, _)) => tries,
-                    Some((_, tries, _)) => tries + 1,
+                let tries = match photo.failed.filter(|(of, ..)| *of == file) {
+                    Some((_, PictureFailure::Wait(_), tries, _)) => tries,
+                    Some((_, _, tries, _)) => tries + 1,
                     None => 0,
                 };
-                photo.failed = Some((failure, tries, now));
+                photo.failed = Some((file, failure, tries, now));
             }
         }
     }
@@ -573,18 +618,31 @@ impl Loads {
             return;
         }
         // If all pictures on the screen are too many, the upper ones stay
-        // blurred.
+        // blurred. The large view is drawn last, so it goes first.
         let frame = self.frame;
-        let ready = |p: &&Photo| p.frame == frame && !p.sharp() && p.plain && p.has_bytes();
-        self.crowded = false;
-        let next = self.photos.values().filter(ready).max_by_key(|p| p.place);
-        let Some((id, need)) = next.and_then(|p| {
-            let need = p.pixels.0 as usize * p.pixels.1 as usize * 4;
-            Some((
-                key(&*p.picture.upgrade()?),
-                need.saturating_sub(p.texture_bytes()),
-            ))
-        }) else {
+        let need = |p: &Photo| {
+            let (mut w, mut h) = p.pixels;
+            if let Some((file, _)) = &p.bytes {
+                // It can have fewer points than its place.
+                (w, h) = (w.min(file.width.into()), h.min(file.height.into()));
+            }
+            (w as usize * h as usize * 4).saturating_sub(p.texture_bytes())
+        };
+        let (mut shown, mut ready) = (0, Vec::new());
+        for (id, photo) in self.photos.iter().filter(|(_, p)| p.frame == frame) {
+            shown += photo.texture_bytes();
+            let wrong = !photo.sharp() || photo.oversized();
+            if wrong && photo.plain && !self.is_frozen(id) && photo.has_bytes() {
+                ready.push(photo);
+            }
+        }
+        // One without room must not hold up the smaller ones.
+        let waiting = ready.len();
+        ready.retain(|p| need(p) == 0 || shown + need(p) <= TEXTURES);
+        self.crowded = ready.len() < waiting;
+        let next = ready.into_iter().max_by_key(|p| p.place);
+        let Some((id, need)) = next.and_then(|p| Some((key(&*p.picture.upgrade()?), need(p))))
+        else {
             return;
         };
         let mut used = self
@@ -592,11 +650,10 @@ impl Loads {
             .values()
             .map(Photo::texture_bytes)
             .sum::<usize>();
-        while used + need > TEXTURES {
-            let Some(old) = self.oldest(|p| p.texture.is_some() && p.frame != frame) else {
-                self.crowded = true;
-                return;
-            };
+        while need > 0
+            && used + need > TEXTURES
+            && let Some(old) = self.oldest(|p| p.texture.is_some() && p.frame != frame)
+        {
             used -= old.texture_bytes();
             old.texture = None;
         }
@@ -630,7 +687,17 @@ impl Loads {
         }
     }
 
+    fn is_frozen(&self, (id, face): &Key) -> bool {
+        self.frozen == Some(*id) && !face
+    }
+
     fn decoded(&mut self, ctx: &Context) {
+        if let Some(late) = &self.decoding
+            && self.is_frozen(&late.photo)
+        {
+            // Begun before. It is made anew from the same file.
+            self.decoding = None;
+        }
         let Some(Decoding {
             photo,
             file,
@@ -655,7 +722,7 @@ impl Loads {
                 let texture = ctx.load_texture("photo", image, TextureOptions::LINEAR);
                 (photo.texture, photo.fits) = (Some((file, texture)), pixels);
             }
-            None => (photo.bytes, photo.unreadable) = (None, true),
+            None => (photo.bytes, photo.unreadable) = (None, Some(file)),
         }
     }
 }
