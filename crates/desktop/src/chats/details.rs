@@ -244,6 +244,9 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                 invite = p.action(ui, label, false).clicked();
                 ui.add_space(8.);
             }
+            if super::moderation::available(m, peer, p.streamer) {
+                members = p.action(ui, "Участники", false).clicked();
+            }
             again = profile::show(ui, m, p, peer, hide);
             if group.is_none() && peer.0 > 0 {
                 contact = crate::contacts::window::chat_button(ui, m, p, peer);
@@ -275,9 +278,6 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                             .to_string(),
                     );
                 });
-            }
-            if super::moderation::available(m, peer, p.streamer) {
-                members = p.action(ui, "Участники", false).clicked();
             }
             if close || jump.is_some() || invite || contact.is_some() || members {
                 super::forum_topics::close(m);

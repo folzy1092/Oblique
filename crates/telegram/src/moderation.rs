@@ -133,7 +133,7 @@ impl Foreground {
             && self
                 .seal
                 .as_ref()
-                .is_some_and(|s| s.0.as_ptr() == Arc::as_ptr(&intent.0))
+                .is_some_and(|s| std::ptr::eq(s.0.as_ptr(), Arc::as_ptr(&intent.0)))
     }
 }
 /// The UI creates this immutable packet at confirmation. It is the only
@@ -226,7 +226,8 @@ impl<T, V> RemovalIntent<T, V> {
 }
 impl<T, V> RemovalSeal<T, V> {
     pub fn admits(&self, intent: &RemovalIntent<T, V>, consent: &ModerationConsent) -> bool {
-        self.0.as_ptr() == Arc::as_ptr(&intent.0) && consent.owns_pending(&intent.0.ticket)
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&intent.0))
+            && consent.owns_pending(&intent.0.ticket)
     }
 }
 /// The ordered worker supplies the actual current view/account and group

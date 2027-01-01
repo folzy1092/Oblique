@@ -76,7 +76,40 @@ fn actual_two_panes_never_publish_behind_member_modal_or_its_closing_frame() {
     );
     let read_through = |m: &Model| [primary, peer].map(|p| m.dialog(p).unwrap().read_inbox_max_id);
     let before = read_through(&lab.app.model);
-    lab.app.model.details = Some((peer, egui::Id::new("synthetic details")));
+    lab.app.model.details = Some((peer, egui::Id::unique("synthetic details")));
+    assert!(
+        chats::moderation::available(&lab.app.model, peer, lab.app.settings.theme.streamer),
+        "fixture available: offline={} away={} sync={} copy={} waits={} primary={:?} secondary={:?}",
+        lab.app.model.offline_fixture,
+        lab.app.model.away,
+        lab.app.model.sync_delayed,
+        chats::may_copy(&lab.app.model, peer),
+        lab.app.model.waits(peer).is_some(),
+        lab.app.model.primary,
+        lab.app.model.secondary
+    );
+    let mut visible = false;
+    let mut labels = Vec::new();
+    for _ in 0..4 {
+        let out = lab.draw(vec![]);
+        labels = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        if labels.iter().any(|label| label == "Участники") {
+            visible = true;
+            break;
+        }
+    }
+    assert!(
+        visible,
+        "details present={} labels={labels:?}",
+        lab.app.model.details.is_some()
+    );
     lab.click("Участники");
     for _ in 0..4 {
         lab.draw(vec![]);

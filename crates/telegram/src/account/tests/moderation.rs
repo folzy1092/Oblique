@@ -781,6 +781,16 @@ async fn registered_actor_scopes_and_dispatch_history_barriers_preserve_other_ch
     owner
         .moderation_view
         .send_replace(Some(m::Foreground::pending(target, 3, &consent)));
+    let open_dispatch = Dispatch {
+        observed: 0,
+        history_seen: c.reads.issued,
+        command: Command::OpenModeration {
+            request: 3,
+            target,
+            ticket: consent.ticket(),
+        },
+    };
+    assert!(!c.reads.stale(&open_dispatch));
     c.command(Command::OpenModeration {
         request: 3,
         target,
