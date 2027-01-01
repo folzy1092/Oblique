@@ -62,6 +62,33 @@ as the single source of truth for task ownership, handoffs and current work.
 
 **Worker capacity reporting.** In each meaningful bridge update, and at least every 15–30 minutes while actively working, publish a machine-readable current-wave count: `AGENTS total=N active=N completed=N blocked=N`. Use actual unique launched workers only; categories are mutually exclusive and sum to total (use `?` for truly unknown, not invented numbers). Do not combine lifetime counts, separate projects or model guesses. Include active chapter IDs, exact source/PR, evidence and next free work. When an independent worker finishes, claim the next genuinely free useful task, while other branches await CI. Assign independent coding and review roles as capacity permits, but never fabricate activity or duplicate ownership. The coordinator's local dashboard consumes the count; preserve the one shared bridge and do not write empty heartbeat commits.
 
+## Authorized local compute and build acceleration
+
+- When a suitable owner-authorized computer is connected, use it for native
+  builds and tests instead of waiting idly for GitHub Actions. Cloud work,
+  independent reviews, local native tests and hosted CI may run concurrently.
+  Keep hosted required checks intact; a local pass is not a hosted CI result
+  or a real-account/device acceptance claim.
+- Verify the actual OS/toolchain, available RAM, disk type and free space.
+  Prefer the owner's authorized fast NVMe for uniquely named, isolated
+  checkouts and build targets; preserve existing files, use existing
+  dependency caches, and avoid re-downloading or recompiling unrelated work.
+  Never let parallel checkouts write the same build target.
+- On the owner's Windows PC, use Normal or AboveNormal for the build process
+  only; start with four jobs when about 8 GiB is available, scale toward six
+  when measurements show memory/CPU headroom, reduce load if paging or
+  available memory below roughly 2.5–3 GiB. Never use Realtime, change
+  unrelated process priorities, alter system/security settings, or install
+  large toolchains without authorization. Report measured time, exact SHA,
+  platform, test counts and resource constraints rather than claimed speedup.
+- Use synthetic data and separate test profiles; do not read credentials,
+  personal files or production account data. Never weaken a security gate to
+  fit the execution environment. Use the existing shared review queue and
+  commit only fully checked work; keep independent tasks moving.
+- Product branding is Oblique. Ordinary commit messages and PR descriptions
+  describe the implemented Oblique behavior; preserve required copyright,
+  license and technical source attribution. Do not rewrite history.
+
 ## Scope and evidence-driven execution
 
 - The newest explicit owner request defines scope, priorities and release
