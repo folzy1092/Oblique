@@ -7,7 +7,7 @@ use super::*;
 /// one data centre after the other.
 async fn scroll(w: &mut Window, seconds: u64) {
     let mut done = Vec::new();
-    for now in (0..seconds * 1000).step_by(20) {
+    for now in (0..seconds * 1000).step_by(50) {
         while let Ok(event) = w.events.try_recv() {
             match event {
                 Event::Picture { photo, .. } => done.push(photo),
@@ -22,7 +22,7 @@ async fn scroll(w: &mut Window, seconds: u64) {
             .filter(|want| !done.contains(&want.picture.id()))
             .collect();
         w.want(&list);
-        sleep(Duration::from_millis(20)).await;
+        sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -34,15 +34,25 @@ fn some(id: i32) -> WantedPicture {
     want_from(PeerId(6), id, dc, SIZE)
 }
 
-/// How long the last command took, after the person has scrolled or while the
-/// screen is still.
-async fn longest(rate: usize, later: Option<usize>, scrolls: bool) -> Duration {
+/// How long the slowest command took, after the person has scrolled or while
+/// the screen is still, and the parts which have been asked for elsewhere. All
+/// data centres have been used before.
+async fn longest(rate: usize, later: Option<usize>, scrolls: bool) -> (Duration, usize) {
+    let vault = Arc::new(TestVault::default());
+    let ui = async |w: &mut Window| {
+        w.want(&[1, 3, 4, 5].map(|dc| far(dc, dc)));
+        for _ in 0..4 {
+            assert!(w.picture().await.1.is_ok());
+        }
+    };
+    visit_with(&vault, &Town::new(|_, _, _| None), |_| None, ui).await;
     let town = Town::on(Street::new(rate), SIZE, |_, _, _| None);
+    town.signed.lock().unwrap().extend(1..5);
     let most = Rc::new(Cell::new(Duration::ZERO));
     let (seen, told) = (town.clone(), most.clone());
     let ui = async move |w: &mut Window| {
         if let Some(later) = later {
-            // Every data centre is signed in, and the parts have grown.
+            // The parts have grown.
             let all: Vec<_> = (900..906).map(some).collect();
             w.want(&all);
             for _ in &all {
@@ -53,7 +63,7 @@ async fn longest(rate: usize, later: Option<usize>, scrolls: bool) -> Duration {
             let street = seen.street.as_ref().unwrap();
             street.rate.store(later, Ordering::Relaxed);
         }
-        for seconds in [10, 7, 13, 20] {
+        for seconds in [10, 7, 13, 20, 3, 9, 11, 5, 17, 8] {
             if scrolls {
                 scroll(w, seconds).await;
             } else {
@@ -64,29 +74,53 @@ async fn longest(rate: usize, later: Option<usize>, scrolls: bool) -> Duration {
             told.set(told.get().max(answered(w).await));
         }
     };
-    visit(&town, ui).await;
-    most.get()
+    visit_with(&vault, &town, |_| None, ui).await;
+    let parts = [1, 3, 4, 5].map(|dc| town.count(dc, File));
+    assert_eq!([1, 3, 4, 5].map(|dc| town.count(dc, Import)), [0; 4]);
+    (most.get(), parts.iter().sum())
 }
 
-#[tokio::test(start_paused = true)]
-async fn pictures_of_all_centres_leave_room_for_commands() {
-    for (rate, most) in [(5_000, 30), (8_000, 18), (32_000, 9), (125_000, 4)] {
-        for scrolls in [false, true] {
-            let late = longest(rate, None, scrolls).await;
-            assert!(
-                late < Duration::from_secs(most),
-                "{rate}, {scrolls}: {late:?}"
-            );
+/// Bytes a second, perhaps what becomes of them, and the seconds within which
+/// every command has to be answered.
+type Row = (usize, Option<usize>, u64);
+
+/// Each on a clock of its own. The loop of the account does not bear a paused
+/// one for 15 minutes.
+fn check(rows: &[Row]) {
+    let check = |(rate, later, most), scrolls| {
+        let clock = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build();
+        let (late, parts) = clock.unwrap().block_on(longest(rate, later, scrolls));
+        assert!(
+            late < Duration::from_secs(most) && parts > 5,
+            "{rate}, {scrolls}: {late:?}, {parts}"
+        );
+    };
+    std::thread::scope(|scope| {
+        for row in rows {
+            for scrolls in [false, true] {
+                scope.spawn(move || check(*row, scrolls));
+            }
         }
-    }
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_command_is_answered_when_a_fast_line_becomes_slow() {
-    for scrolls in [false, true] {
-        let late = longest(1_250_000, Some(12_500), scrolls).await;
-        assert!(late < Duration::from_secs(28), "{scrolls}: {late:?}");
-    }
+#[test]
+fn pictures_of_all_centres_leave_room_for_commands() {
+    check(&[
+        (4_000, None, 30),
+        (5_000, None, 21),
+        (8_000, None, 13),
+        (32_000, None, 4),
+        (125_000, None, 3),
+    ]);
+}
+
+#[test]
+fn a_command_is_answered_when_a_fast_line_becomes_slow() {
+    check(&[(1_250_000, Some(12_500), 18)]);
 }
 
 /// Everybody needs a new key first, which takes six answers through the line,
