@@ -25,6 +25,8 @@ pub(crate) struct Forward {
     scope: Scope,
     /// One message or a whole album, as the person has seen it.
     rows: Vec<Message>,
+    /// Nobody knows whether more of the album is above them.
+    part: bool,
     targets: Targets,
     recipient: Option<Recipient>,
     /// Since the last step, which can be the first half of a double click.
@@ -141,24 +143,30 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
     let Some((_, row)) = shot::loaded(m, peer, id) else {
         return;
     };
-    // As in MawGram, an album goes as a whole.
-    let rows = match row.extra.album {
-        None => vec![row.clone()],
-        album => {
-            let rows = m.timelines.get(&peer).map(|t| &t.rows);
-            let own = rows.into_iter().flatten();
-            own.filter(|row| row.extra.album == album)
-                .cloned()
-                .collect()
+    // As in MawGram, an album goes as far as it is loaded.
+    let mut rows = vec![row.clone()];
+    let mut part = false;
+    if let Some(t) = m.timelines.get(&peer).filter(|_| row.extra.album.is_some()) {
+        let own = t.rows.iter().filter(|r| r.extra.album == row.extra.album);
+        rows = own.cloned().collect();
+        part = t.gap_beside(&rows);
+    }
+    for row in &rows {
+        if let Some(waits) = m.waits_for(peer, row.id) {
+            return m.not_yet(waits);
         }
-    };
-    let free = |row: &Message| row.peer == peer && m.confirmed(peer, row.id) && goes(row);
-    if !rows.iter().all(free) {
+        if let Some(bar) = row.extra.bar() {
+            let which = options::which(&rows, row.id).unwrap_or_default();
+            return m.warn(format!("{NOT_FORWARDED} {which} {}", source_bar(bar)));
+        }
+    }
+    if !rows.iter().all(|row| row.peer == peer && goes(row)) {
         return;
     }
     m.forward = Some(Forward {
         scope: m.scope,
         rows,
+        part,
         targets: Default::default(),
         recipient: None,
         pause: Default::default(),
@@ -187,6 +195,7 @@ pub(crate) const CUT_OFF: &str = "Окно пересылки закрыто: н
 pub(crate) const CLOSED: &str = "Окно пересылки закрыто. Ничего не переслано.";
 
 const NOT_FORWARDED: &str = "Ничего не переслано.";
+const PART: &str = "Возможно, загружен не весь альбом. Уйдёт только то, что показано здесь.";
 const MORE: &str =
     "Вместе с сообщением уйдёт и то, чего здесь не видно: кнопки, страница, картинка или файл.";
 const PAID: &str = "Этот чат берёт плату за сообщения. Oblique не платит.";
@@ -568,7 +577,7 @@ fn question(ui: &mut egui::Ui, m: &Model, f: &mut Forward, p: &Palette, frame: &
     ui.label(options::what(&f.rows));
     let more = f.rows.iter().any(|row| row.extra.more);
     // Room for what stands below.
-    let notes = [f.trouble.is_some(), more].map(|note| if note { 45. } else { 0. });
+    let notes = [f.trouble.is_some(), more, f.part].map(|note| if note { 45. } else { 0. });
     let taken = 270. + notes.iter().sum::<f32>();
     egui::ScrollArea::vertical()
         .max_height((ui.ctx().content_rect().height() - taken).clamp(40., 350.))
@@ -582,6 +591,9 @@ fn question(ui: &mut egui::Ui, m: &Model, f: &mut Forward, p: &Palette, frame: &
                 ui.add(egui::Label::new(text).wrap().selectable(false));
             }
         });
+    if f.part {
+        ui.weak(PART);
+    }
     if more {
         ui.weak(MORE);
     }
@@ -857,13 +869,24 @@ mod tests {
         assert_eq!(m.notice.as_deref(), Some(text));
         assert_eq!(m.forward.take().unwrap().trouble.as_deref(), Some(text));
 
-        for change in [
-            (|row| row.extra.protected = row.id.0 == 7) as fn(&mut Message),
-            |row| row.extra.expires = (row.id.0 == 5).then_some(9),
-        ] {
+        type Change = fn(&mut Message);
+        // The person has pressed on another one, so they read which one it is.
+        let cases: [(Change, &str); 2] = [
+            (
+                |row| row.extra.protected = row.id.0 == 7,
+                "Мешает фотография, 3 из 3. Из этого чата пересылать запрещено.",
+            ),
+            (
+                |row| (row.extra.protected, row.extra.expires) = (false, Some(9)),
+                "Мешает фотография, 1 из 3. Сообщения с таймером удаления не пересылаются.",
+            ),
+        ];
+        for (change, reason) in cases {
             album(&mut m, change);
+            m.notice = None;
             begin(&mut m, PeerId(1), MessageId(6));
             assert!(m.forward.is_none());
+            assert_eq!(notice(&m), format!("{NOT_FORWARDED} {reason}"));
         }
         // One of them disappears below the question.
         album(&mut m, |row| {
@@ -877,6 +900,32 @@ mod tests {
         };
         m.ingest(m.scope, gone);
         assert!(m.forward.is_none() && m.commands.is_empty());
+    }
+
+    #[test]
+    fn an_album_at_the_edge_of_what_is_loaded_may_have_more_parts() {
+        for (above, end, part) in [
+            (true, false, false),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let (mut m, _) = picked();
+            album(&mut m, |_| ());
+            let t = m.timelines.get_mut(&PeerId(1)).unwrap();
+            t.end = end;
+            if !above {
+                t.rows.drain(..4);
+            }
+            begin(&mut m, PeerId(1), MessageId(6));
+            let f = m.forward.as_ref().unwrap();
+            assert_eq!((f.rows.len(), f.part), (3, part));
+            // A single message is always whole.
+            m.forward = None;
+            m.timelines.get_mut(&PeerId(1)).unwrap().rows[0].extra.album = None;
+            let first = m.timelines[&PeerId(1)].rows[0].id;
+            begin(&mut m, PeerId(1), first);
+            assert!(!m.forward.unwrap().part);
+        }
     }
 
     #[test]

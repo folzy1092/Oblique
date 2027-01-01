@@ -678,6 +678,9 @@ fn a_copy_without_its_caption_never_names_the_sender() {
     row.text = long.clone();
     let f = m.forward.as_mut().unwrap();
     f.rows[0].text = long;
+    assert!(!chat.texts().iter().any(|t| t == PART));
+    let f = chat.model.forward.as_mut().unwrap();
+    f.part = true;
     let trouble = not_sent(ForwardStop::Failed(Failure::ConflictingSession));
     f.trouble = Some(trouble.clone());
     chat.texts();
@@ -687,6 +690,7 @@ fn a_copy_without_its_caption_never_names_the_sender() {
         "ID 2",
         "1 фотография",
         MORE,
+        PART,
         names,
         captions,
         "Без звука",

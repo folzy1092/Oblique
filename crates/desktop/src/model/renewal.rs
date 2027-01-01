@@ -139,15 +139,32 @@ impl Timeline {
         self.anchor = Some((above, f32::MAX));
     }
 
+    /// Whether a hole lies between these two rows.
+    fn torn(&self, above: MessageId, below: MessageId) -> bool {
+        let mut holes = self.holes.after.iter();
+        holes.any(|after| (above.0..below.0).contains(&after.0))
+    }
+
+    fn above(&self, id: MessageId) -> Option<MessageId> {
+        let before = self.rows.partition_point(|row| row.id.0 < id.0);
+        before.checked_sub(1).map(|i| self.rows[i].id)
+    }
+
+    /// Whether something between these rows or right beside them may not be
+    /// loaded.
+    pub(crate) fn gap_beside(&self, rows: &[Message]) -> bool {
+        let [Some(first), Some(last)] = [rows.first(), rows.last()].map(|r| r.map(|r| r.id)) else {
+            return false;
+        };
+        let above = self.above(first);
+        let below = self.rows.partition_point(|row| row.id.0 <= last.0);
+        let below = self.rows.get(below).map_or(MessageId(i32::MAX), |r| r.id);
+        above.is_none() && !self.end || self.torn(above.unwrap_or(first), below)
+    }
+
     /// The view goes to this new message, or to the hole right above it.
     pub(crate) fn begin_at_new(&mut self, id: MessageId) {
-        let before = self.rows.partition_point(|row| row.id.0 < id.0);
-        let before = before.checked_sub(1).map(|i| self.rows[i].id);
-        let hole = |above: &MessageId| {
-            let mut holes = self.holes.after.iter();
-            holes.any(|after| (above.0..id.0).contains(&after.0))
-        };
-        match before.filter(hole) {
+        match self.above(id).filter(|above| self.torn(*above, id)) {
             Some(above) => self.show_hole(above),
             None => self.begin_at(id),
         }

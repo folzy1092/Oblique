@@ -519,6 +519,58 @@ fn an_old_row_offers_no_action_until_the_page_has_confirmed_it() {
 }
 
 #[test]
+fn an_album_at_a_hole_goes_only_as_far_as_it_is_known() {
+    let mut s = stand(300);
+    s.climb(15);
+    s.cut();
+    s.back(60);
+    for (_, row) in s.server.range_mut(309..=312) {
+        row.extra.album = Some(7);
+    }
+    s.serve();
+    // The hole goes on above the page, and so may the album. The last row before
+    // the break can also have a part behind it.
+    let gap = |s: &mut Stand, ids: std::ops::RangeInclusive<i32>| {
+        let rows = s.t().rows.iter().filter(|row| ids.contains(&row.id.0));
+        let rows: Vec<_> = rows.cloned().collect();
+        assert!(!rows.is_empty());
+        s.t().gap_beside(&rows)
+    };
+    assert!(gap(&mut s, 309..=312) && !gap(&mut s, 312..=313));
+    assert!(gap(&mut s, 299..=300) && !gap(&mut s, 298..=299));
+    chats::forward::begin(&mut s.m, PEER, MessageId(312));
+    assert!(s.m.forward.take().is_some());
+    s.serve_all();
+    assert!(!gap(&mut s, 309..=312) && !gap(&mut s, 299..=300));
+
+    // The other half is an old copy, and the person reads that.
+    let mut s = stand(900);
+    for _ in 0..4 {
+        s.climb(60);
+        s.serve();
+    }
+    s.cut();
+    s.back(2);
+    s.serve();
+    let ids = s.ids();
+    let new = |id: &&i32| s.m.confirmed(PEER, MessageId(**id));
+    let from = *ids.iter().find(new).unwrap();
+    assert!(ids[0] < from - 2 && from < 900, "{} {from}", ids[0]);
+    for row in &mut s.t().rows {
+        let half = (from - 2..from + 2).contains(&row.id.0);
+        row.extra.album = half.then_some(7);
+    }
+    s.m.notice = None;
+    chats::forward::begin(&mut s.m, PEER, MessageId(from));
+    assert!(s.m.forward.is_none());
+    let told = s.m.notice.as_deref();
+    assert_eq!(
+        told,
+        Some("Сообщение ещё не обновлено. Повторите чуть позже.")
+    );
+}
+
+#[test]
 fn a_failed_renewal_keeps_the_old_rows_without_actions() {
     let mut s = stand(300);
     let place = s.top();
