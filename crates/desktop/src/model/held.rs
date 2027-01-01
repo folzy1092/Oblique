@@ -155,6 +155,7 @@ impl Model {
 
         // The worker has dropped it too.
         let _ = self.global_search.close();
+        crate::chats::pinned_bar::close_all(self);
         // Each of them tells what it leaves in doubt.
         crate::chats::forward::cancel(self);
         crate::chats::removal::cancel(self);
