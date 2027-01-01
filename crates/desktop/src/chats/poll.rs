@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Explicit ordinary poll dialog. No automatic vote/retry or voter identities.
-use super::{active_window, may_copy, shot};
+use super::{active_window, may_copy, question::meant, shot};
 use crate::model::Model;
 use eframe::egui;
 use oblique_telegram::{Auth, Command, Failure, MessageId, PeerId, PollView, Scope, TextKind};
@@ -279,19 +279,11 @@ pub(super) fn show(
                 });
             let has_vote = view.chosen().is_some_and(|v| !v.is_empty());
             let different = view.chosen().is_some_and(|v| v != panel.selection);
-            if ui
-                .add_enabled(
-                    enabled && different && !panel.selection.is_empty(),
-                    egui::Button::new("Голосовать"),
-                )
-                .clicked()
-            {
+            let ready = enabled && different && !panel.selection.is_empty();
+            if meant(&ui.add_enabled(ready, egui::Button::new("Голосовать"))) {
                 action = Some(true);
             }
-            if has_vote
-                && ui
-                    .add_enabled(enabled, egui::Button::new("Отозвать голос"))
-                    .clicked()
+            if has_vote && meant(&ui.add_enabled(enabled, egui::Button::new("Отозвать голос")))
             {
                 panel.selection.clear();
                 action = Some(true);
