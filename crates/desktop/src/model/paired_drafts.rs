@@ -93,10 +93,14 @@ impl Model {
     // Only the last successful snapshot can release the barrier. A delayed
     // pair would otherwise let a later prune promote the second draft twice.
     pub(crate) fn confirm_saved_pairs(&mut self) {
+        if !self.pairs.saving.is_empty() {
+            self.cloud_draft_bump();
+        }
         self.pairs.saving.clear();
     }
 
     pub(super) fn retire_sent_draft(&mut self, peer: PeerId) {
+        self.cloud_draft_bump();
         self.resume.view.promote_second(peer, &mut self.drafts);
         self.draft_changed = true;
         if self.pairs.snapshotted.contains(&peer) {
@@ -105,6 +109,7 @@ impl Model {
     }
 
     pub(crate) fn erase_next_during_submission(&mut self, peer: PeerId) {
+        self.cloud_draft_bump();
         self.resume.view.drop_second(peer);
         self.draft_changed = true;
         if self.pairs.snapshotted.contains(&peer) {
@@ -139,6 +144,7 @@ impl Model {
     }
 
     pub(super) fn restore_submission(&mut self, peer: PeerId, s: Sending) {
+        self.cloud_draft_bump();
         if s.persistent && self.resume.view.second(peer).is_some() {
             let mut first = Choices::from(&s);
             first.check_reply |= s.was_reply && s.reply.is_none();
@@ -159,6 +165,7 @@ impl Model {
     }
 
     pub(super) fn suspend_pairs(&mut self, next: Auth) {
+        self.cloud_draft_bump();
         if next != Auth::Offline {
             self.pairs.first.clear();
             return;
@@ -202,6 +209,7 @@ impl Model {
     }
 
     fn finish_pair(&mut self, peer: PeerId) {
+        self.cloud_draft_bump();
         self.guard.forget(peer);
         self.wait_for_pair_save(peer);
         if let Some(t) = self.timelines.get_mut(&peer) {

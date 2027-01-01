@@ -156,6 +156,13 @@ impl Snapshot {
 
 pub(crate) struct AccountSession(Mutex<Snapshot>);
 
+#[cfg(test)]
+type OwnerLockProbe = Option<Box<dyn FnOnce()>>;
+#[cfg(test)]
+thread_local! {
+    static OWNER_LOCK_PROBE: std::cell::RefCell<OwnerLockProbe> = const { std::cell::RefCell::new(None) };
+}
+
 struct Checkpoint {
     peer_revision: u64,
     account: AccountId,
@@ -194,7 +201,23 @@ impl AccountSession {
     }
 
     pub(crate) fn owner(&self) -> Result<Option<i64>, VaultError> {
-        Ok(self.lock()?.owner.and_then(Id::bare_id))
+        let data = self.lock()?;
+        #[cfg(test)]
+        OWNER_LOCK_PROBE.with(|probe| {
+            // A one-shot fixture can inject a pending packet while the actual
+            // ownership mutex is held. Never runs in production.
+            if let Some(observe) = probe.borrow_mut().take() {
+                observe();
+            }
+        });
+        Ok(data.owner.and_then(Id::bare_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_owner_lock_once(observe: impl FnOnce() + 'static) {
+        OWNER_LOCK_PROBE.with(|probe| {
+            assert!(probe.borrow_mut().replace(Box::new(observe)).is_none());
+        });
     }
 
     /// Nothing else can replace a known owner.

@@ -10,6 +10,7 @@ mod attachment;
 mod avatar;
 mod chat_keys;
 mod chats;
+mod cloud_draft_panel;
 mod contacts;
 mod desktop_shell;
 mod errors;

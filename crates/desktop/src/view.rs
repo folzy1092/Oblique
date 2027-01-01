@@ -195,6 +195,9 @@ impl Resume {
             self.cancel();
         }
     }
+    pub(crate) fn has_staged_drafts(&self) -> bool {
+        self.staged.is_some()
+    }
     pub fn drafts<'a>(&'a self, live: &'a Drafts) -> &'a Drafts {
         self.staged.as_ref().unwrap_or(live)
     }
@@ -205,6 +208,7 @@ impl Model {
         if self.scope != scope || self.drafts_ready {
             return;
         }
+        self.cloud_draft_bump();
         self.drafts_ready = true;
         self.resume.view = view;
         self.resume.staged = Some(drafts);
@@ -213,6 +217,7 @@ impl Model {
 
     pub fn suspend_view(&mut self) {
         if self.drafts_ready && self.shows_chats() {
+            self.cloud_draft_bump();
             self.capture_view();
             self.resume.staged = Some(std::mem::take(&mut self.drafts));
             self.resume.cancel();
@@ -226,6 +231,7 @@ impl Model {
             return;
         }
         if let Some(drafts) = self.resume.staged.take() {
+            self.cloud_draft_bump();
             self.drafts = drafts;
             for (&peer, timeline) in &mut self.timelines {
                 timeline.restore_cursor = self.resume.view.cursor(peer);

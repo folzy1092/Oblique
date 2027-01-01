@@ -3,6 +3,8 @@
 use crate::theme::Palette;
 use eframe::egui::{FontId, Rect, Response, Ui, pos2, vec2};
 
+pub(super) mod mention;
+
 const MARK: &str = "Чат отмечен как непрочитанный";
 
 pub(super) fn paint(ui: &Ui, row: &Response, p: &Palette, label: String) -> f32 {

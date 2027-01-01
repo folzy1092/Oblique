@@ -113,6 +113,7 @@ fn commands(lab: &mut Lab) -> Vec<Command> {
         Command::OpenPoll {
             request,
             scope,
+            owner: 5,
             peer,
             id,
             ticket: weak(),

@@ -6,11 +6,11 @@
 use super::Connected;
 use crate::{
     Auth, Failure, Scope, chats,
-    cloud_drafts::{Current, Error, Live, Outcome, Remote, Upload, wire as draft},
+    cloud_drafts::{Current, Error, Key, Live, Outcome, Remote, Upload, wire as draft},
     session::AccountSession,
     wire::CheckedReadError,
 };
-use grammers_client::tl::{enums as e, functions as f};
+use grammers_client::tl::{enums as e, functions as f, types as t};
 use grammers_session::types::PeerId as TelegramPeer;
 use std::{
     sync::{Arc, Weak},
@@ -19,6 +19,24 @@ use std::{
 use zeroize::Zeroize;
 
 const READ_BUDGET: Duration = Duration::from_secs(12);
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_PERMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+#[cfg(test)]
+pub(super) fn after_permission_for_test(action: impl FnOnce() + 'static) {
+    AFTER_PERMISSION.with(|slot| {
+        assert!(slot.borrow_mut().replace(Box::new(action)).is_none());
+    });
+}
+#[cfg(test)]
+fn after_permission() {
+    let action = AFTER_PERMISSION.with(|slot| slot.borrow_mut().take());
+    if let Some(action) = action {
+        action();
+    }
+}
 
 /// Issued once by the active editor for either an inspection/readback or a
 /// confirmed write. Echo this unchanged in the scoped receipt.
@@ -36,6 +54,13 @@ pub(super) struct Sequence {
     identity: Option<(Scope, i64)>,
     last: u64,
     active: Option<Arc<()>>,
+    // Keep one metadata-only watched key even after the panel retires its
+    // lease: an independent cloud update invalidates an equality statement.
+    watched: Option<Key>,
+    // One previously published fresh read for this editor, consumed on write.
+    // No remote or local body retained here.
+    armed: Option<Current>,
+    identity_conflict: bool,
 }
 
 pub(super) struct Claim {
@@ -45,6 +70,67 @@ pub(super) struct Claim {
 }
 
 impl Sequence {
+    pub(super) fn retire(&mut self, peer: Option<crate::PeerId>) {
+        if peer.is_none() || self.watched.is_some_and(|key| Some(key.peer) == peer) {
+            drop(self.active.take());
+            self.watched = None;
+            self.armed = None;
+        }
+    }
+
+    fn retire_for_recovery(&mut self) -> Option<Key> {
+        let key = self.watched;
+        self.retire(None);
+        key
+    }
+
+    pub(super) fn watched_for(&self, scope: Scope, owner: i64) -> bool {
+        self.watched
+            .is_some_and(|key| key.scope == scope && key.owner == owner)
+    }
+
+    pub(super) fn retire_for_competing(&mut self, scope: Scope, owner: i64) -> Option<Key> {
+        if self.watched_for(scope, owner) {
+            self.retire_for_recovery()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn hint(
+        &mut self,
+        scope: Option<Scope>,
+        owner: i64,
+        update: &t::UpdateDraftMessage,
+    ) -> Option<Key> {
+        self.identity?;
+        if scope.map(|scope| (scope, owner)) != self.identity {
+            self.retire(None);
+            self.identity_conflict = true;
+            return None;
+        }
+        let key = self
+            .watched
+            .filter(|key| draft::update_hint(*key, update))?;
+        // Never learn or carry the draft body from a socket update.
+        drop(self.active.take());
+        self.armed = None;
+        Some(key)
+    }
+
+    fn issue_write(
+        &mut self,
+        scope: Scope,
+        session: &AccountSession,
+        request: Request,
+        ticket: &Weak<()>,
+    ) -> Result<Claim, Failure> {
+        if self.armed.take() != Some(request.current) {
+            return Err(Failure::Stale);
+        }
+        self.issue(scope, session, request, ticket)
+    }
+
     pub(super) fn issue(
         &mut self,
         scope: Scope,
@@ -52,14 +138,17 @@ impl Sequence {
         request: Request,
         ticket: &Weak<()>,
     ) -> Result<Claim, Failure> {
+        // A new attempt supersedes the older comparison. Only a published
+        // positive read can arm its replacement.
+        self.armed = None;
         let verified_owner = match session.owner() {
             Ok(Some(owner)) => owner,
             Ok(None) => {
-                drop(self.active.take());
+                self.retire(None);
                 return Err(Failure::Stale);
             }
             Err(error) => {
-                drop(self.active.take());
+                self.retire(None);
                 return Err(error.into());
             }
         };
@@ -67,7 +156,10 @@ impl Sequence {
         // If the actor unexpectedly changes owner or scope without a fresh
         // generation, its previously admitted receipts/claims expire too.
         if self.identity.is_some_and(|known| known != identity) {
-            drop(self.active.take());
+            self.retire(None);
+            self.identity_conflict = true;
+        }
+        if self.identity_conflict {
             return Err(Failure::Stale);
         }
         if request.current.key.scope != scope
@@ -83,6 +175,7 @@ impl Sequence {
         }
         self.identity = Some(identity);
         self.last = request.serial;
+        self.watched = Some(request.current.key);
         let active = Arc::new(());
         let admitted = Arc::downgrade(&active);
         drop(self.active.replace(active));
@@ -114,9 +207,27 @@ impl ReadReceipt {
 /// The caller echoes the outcome and separately propagates a genuine
 /// transport failure to normal account/recovery handling.
 pub(super) struct WriteReceipt {
+    claim: Claim,
     pub(super) request: Request,
     pub(super) outcome: Outcome,
     pub(super) transport: Option<Failure>,
+}
+
+impl WriteReceipt {
+    /// A valid mutation may already have landed on the original account.
+    /// After event queue backpressure a stale positive ACK is only ambiguous,
+    /// never evidence of the current identity or an instruction to retry.
+    pub(super) fn take(self, connection: &Connected<'_>) -> Result<(Request, Outcome), Failure> {
+        if let Some(error) = self.transport {
+            return Err(error);
+        }
+        let outcome = match connection.draft_live(&self.claim, self.request.current.key.owner) {
+            Ok(_) => self.outcome,
+            Err(Failure::Stale | Failure::Denied) => Outcome::Unconfirmed,
+            Err(error) => return Err(error),
+        };
+        Ok((self.request, outcome))
+    }
 }
 
 struct Fresh {
@@ -154,6 +265,15 @@ impl Connected<'_> {
     /// Scope and identity are the actual actor's, never borrowed from the UI.
     /// The immutable gate deliberately neither consumes nor reorders queued
     /// packets, including draft changes, refusals and pending update recovery.
+    pub(super) fn draft_call_competes(&self, scope: Scope, owner: i64) -> bool {
+        self.calls.hint().is_some_and(|hint| {
+            hint.belongs_to(scope, owner)
+                && !hint.video
+                && !hint.spent()
+                && !hint.remaining().is_zero()
+        })
+    }
+
     fn draft_live<'b>(&self, claim: &'b Claim, owner: i64) -> Result<Live<'b>, Failure> {
         let current = claim.request.current;
         let actual = Scope {
@@ -164,11 +284,6 @@ impl Connected<'_> {
             || !current.key.valid()
             || owner != current.key.owner
             || self.auth != Auth::Authorized
-            || self.wire.session.owner()? != Some(owner)
-            || self.search_sync_uncertain()
-            || !self.wire.mutation_clear()
-            || claim.lease.strong_count() == 0
-            || claim.admitted.strong_count() == 0
             || !current.ordinary
             || current.revision == 0
         {
@@ -187,6 +302,23 @@ impl Connected<'_> {
                 .is_ok_and(|closed| !closed.contains(&peer))
         {
             return Err(Failure::Denied);
+        }
+        // The exclusion lock above is shared with the foreground. It may
+        // block while the lease is dropped, session owner changes, or a new
+        // packet/refusal arrives. All final fences must follow that lock
+        // (and the owner's own lock) with no further blocking shared state.
+        #[cfg(test)]
+        after_permission();
+        if self.draft_call_competes(actual, owner) {
+            return Err(Failure::Stale);
+        }
+        if self.wire.session.owner()? != Some(owner)
+            || self.search_sync_uncertain()
+            || !self.wire.mutation_clear()
+            || claim.lease.strong_count() == 0
+            || claim.admitted.strong_count() == 0
+        {
+            return Err(Failure::Stale);
         }
         // Earlier permission refusals deny; the fresh full user proofs below
         // are mandatory and alone furnish positive authority.
@@ -295,8 +427,100 @@ impl Connected<'_> {
         };
         Ok(WriteReceipt {
             request: claim.request,
+            claim,
             outcome,
             transport,
         })
+    }
+    pub(super) async fn inspect_cloud_draft(
+        &mut self,
+        request: Request,
+        ticket: &Weak<()>,
+    ) -> Result<(), Failure> {
+        let scope = Scope {
+            account: self.account.id,
+            generation: self.account.generation.ok_or(Failure::Stale)?,
+        };
+        let claim = self
+            .cloud_draft_sequence
+            .issue(scope, &self.wire.session, request, ticket)?;
+        let receipt = self.cloud_draft_read(claim).await?;
+        let permit = self
+            .account
+            .events
+            .reserve()
+            .await
+            .map_err(|_| Failure::Stopped)?;
+        tokio::task::yield_now().await;
+        let (request, remote) = receipt.take(self)?;
+        self.cloud_draft_sequence.armed = Some(request.current);
+        permit.send(crate::Event::CloudDraftRead {
+            request,
+            result: Ok(remote),
+        });
+        self.account.notify();
+        Ok(())
+    }
+
+    pub(super) async fn save_cloud_draft(
+        &mut self,
+        request: Request,
+        ticket: &Weak<()>,
+        upload: Upload,
+    ) -> Result<(), Failure> {
+        let scope = Scope {
+            account: self.account.id,
+            generation: self.account.generation.ok_or(Failure::Stale)?,
+        };
+        let claim =
+            self.cloud_draft_sequence
+                .issue_write(scope, &self.wire.session, request, ticket)?;
+        let receipt = self.cloud_draft_write(claim, upload).await?;
+        // Let the actor's existing scoped failure path propagate a genuine
+        // transport error exactly once, including reconnect/wait policy. The
+        // UI treats a failed write as uncertain, not as a retry instruction.
+        if let Some(error) = receipt.transport {
+            return Err(error);
+        }
+        let permit = self
+            .account
+            .events
+            .reserve()
+            .await
+            .map_err(|_| Failure::Stopped)?;
+        tokio::task::yield_now().await;
+        let (request, outcome) = receipt.take(self)?;
+        permit.send(crate::Event::CloudDraftWritten {
+            request,
+            result: Ok(outcome),
+        });
+        self.account.notify();
+        Ok(())
+    }
+
+    /// A short, successful difference can recover an ordinary DraftMessage
+    /// without any visible SyncDelayed or HistoryReset. Invalidate the exact
+    /// already displayed comparison before fetching that difference and
+    /// retire its one-shot write proof; the recovered body is never projected.
+    pub(super) async fn cloud_draft_recovery(&mut self) -> Result<(), Failure> {
+        if let Some(key) = self.cloud_draft_sequence.retire_for_recovery() {
+            self.account.emit(crate::Event::CloudDraftHint(key)).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cloud_draft_hint(
+        &mut self,
+        owner: i64,
+        update: &t::UpdateDraftMessage,
+    ) -> Result<(), Failure> {
+        let scope = self.account.generation.map(|generation| Scope {
+            account: self.account.id,
+            generation,
+        });
+        if let Some(key) = self.cloud_draft_sequence.hint(scope, owner, update) {
+            self.account.emit(crate::Event::CloudDraftHint(key)).await?;
+        }
+        Ok(())
     }
 }

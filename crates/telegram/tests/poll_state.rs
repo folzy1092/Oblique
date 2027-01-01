@@ -1,4 +1,4 @@
-//! Synthetic ordinary-poll contract. No RPC, accounts, messages or disk data.
+//! Synthetic ordinary-poll and classic quiz contract. No RPC, accounts, messages or disk data.
 #[path = "../src/poll_state.rs"]
 mod poll_state;
 use poll_state::*;
@@ -44,6 +44,27 @@ fn ordinary_vote_requires_explicit_submission() {
 }
 
 #[test]
+fn a_classic_quiz_can_be_answered_once_but_never_retracted() {
+    let mut first = observation(1);
+    first.kind = PollKind::Quiz;
+    let mut state = PollState::new(first).unwrap();
+    assert!(state.confirmed() == Some(&[][..]));
+    assert_eq!(state.request_retract().err(), Some(Error::RevoteDenied));
+    state.toggle(&id(2)).unwrap();
+    let intent = state.request_vote().unwrap();
+    assert!(intent.options() == [id(2)]);
+    state.take_dispatch(&intent).unwrap();
+    let mut after = observation(2);
+    after.kind = PollKind::Quiz;
+    after.chosen = Some(vec![id(2)]);
+    // Even a server snapshot marked revotable cannot enable a second quiz vote.
+    state.acknowledge(&intent, after).unwrap();
+    assert!(state.confirmed() == Some(&[id(2)][..]));
+    assert_eq!(state.toggle(&id(3)), Err(Error::RevoteDenied));
+    assert_eq!(state.request_retract().err(), Some(Error::RevoteDenied));
+}
+
+#[test]
 fn options_are_bounded_opaque_and_unique() {
     for bytes in [&[][..], &[0; 33][..]] {
         assert!(matches!(OptionId::new(bytes), Err(Error::Options)));
@@ -82,12 +103,7 @@ fn closed_ineligible_unknown_special_and_unverified_own_vote_never_send() {
         assert_eq!(s.toggle(&id(1)), Err(expected));
         assert!(matches!(s.request_vote(),Err(e) if e==expected));
     }
-    for kind in [
-        PollKind::Quiz,
-        PollKind::Paid,
-        PollKind::Secret,
-        PollKind::Unknown,
-    ] {
+    for kind in [PollKind::Paid, PollKind::Secret, PollKind::Unknown] {
         let mut o = observation(1);
         o.kind = kind;
         assert_eq!(
@@ -369,12 +385,7 @@ fn external_matching_choice_is_not_terminal_and_permission_loss_redacts() {
 }
 #[test]
 fn unsupported_own_choice_is_not_exposed_even_if_supplied() {
-    for kind in [
-        PollKind::Secret,
-        PollKind::Paid,
-        PollKind::Quiz,
-        PollKind::Unknown,
-    ] {
+    for kind in [PollKind::Secret, PollKind::Paid, PollKind::Unknown] {
         let mut o = observation(1);
         o.kind = kind;
         o.chosen = Some(vec![id(1)]);
@@ -417,4 +428,36 @@ fn malformed_and_reopened_poll_keep_exact_fence_until_terminal_proof() {
     assert_eq!(s.toggle(&id(2)), Err(Error::Unknown));
     s.observe(observation(6)).unwrap();
     s.toggle(&id(2)).unwrap();
+}
+
+#[test]
+fn multiple_answer_quiz_and_unconfirmed_choice_remain_locked() {
+    let mut invalid = observation(1);
+    invalid.kind = PollKind::Quiz;
+    invalid.mode = Mode::Multiple;
+    invalid.chosen = Some(vec![id(1)]);
+    let mut state = PollState::new(invalid).unwrap();
+    assert!(state.confirmed().is_none());
+    assert_eq!(state.toggle(&id(2)), Err(Error::Unsupported));
+    let mut unknown = observation(1);
+    unknown.kind = PollKind::Quiz;
+    unknown.chosen = None;
+    let mut state = PollState::new(unknown).unwrap();
+    assert_eq!(state.toggle(&id(2)), Err(Error::Unknown));
+}
+
+#[test]
+fn unchanged_option_after_poll_type_changes_does_not_confirm_the_old_intent() {
+    let mut state = PollState::new(observation(1)).unwrap();
+    state.toggle(&id(2)).unwrap();
+    let intent = state.request_vote().unwrap();
+    state.take_dispatch(&intent).unwrap();
+    let mut quiz = observation(2);
+    quiz.kind = PollKind::Quiz;
+    quiz.chosen = Some(vec![id(2)]);
+    assert_eq!(state.observe(quiz), Ok(Observed::Updated));
+    let mut later = observation(3);
+    later.kind = PollKind::Quiz;
+    later.chosen = Some(vec![id(2)]);
+    assert_eq!(state.acknowledge(&intent, later), Err(Error::Conflict));
 }

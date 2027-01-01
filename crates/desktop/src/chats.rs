@@ -1,6 +1,6 @@
 mod above;
 mod bubbles;
-mod calls;
+pub(crate) mod calls;
 mod chat_menu;
 pub(crate) mod connection;
 pub(crate) mod content;
@@ -30,6 +30,7 @@ pub(crate) use inline_buttons::{
 pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
+pub(crate) mod moderation;
 mod mute_menu;
 pub(crate) mod older;
 mod pending;
@@ -41,6 +42,7 @@ mod presence;
 pub(crate) use presence::plural;
 pub(crate) mod question;
 mod reaction_counts;
+pub(crate) mod reaction_picker;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
@@ -889,17 +891,22 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     {
                         mutes.paint(ui, &response, end, p.muted, until, &mut painter);
                     }
-                    if let Some(label) =
-                        crate::model::unread_label(d, s.theme.disable_number_rounding)
-                    {
-                        let right = unread_mark::paint(ui, &response, &p, label);
-                        preview_clip.max.x = preview_clip.max.x.min(right);
-                    } else if pinned {
-                        // The number of new messages takes this place.
-                        let pin = pos2(r.right() - 16., center.y + 12.);
-                        ui.painter().circle_filled(pin, 3., p.primary);
-                        preview_clip.max.x = preview_clip.max.x.min(pin.x - 9.);
-                    }
+                    let mention = m
+                        .folders
+                        .current_mention(d, !m.sync_delayed && m.waits(d.peer).is_none());
+                    let right = unread_mark::mention::paint(
+                        ui,
+                        &response,
+                        &p,
+                        preview_clip.min.x,
+                        unread_mark::mention::Badges {
+                            unread: crate::model::unread_label(d, s.theme.disable_number_rounding),
+                            pinned,
+                            mention,
+                            archived: d.archived,
+                        },
+                    );
+                    preview_clip.max.x = preview_clip.max.x.min(right);
                     if hide.name {
                         streamer::line(&painter, pos2(x, center.y - 10.), 0.6, p.muted);
                     } else {
@@ -1222,6 +1229,9 @@ fn show_answered(
 }
 
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
+    if moderation::background_blocked(m) || m.reaction_picker.blocking() {
+        return;
+    }
     if m.group_unavailable(peer) {
         ui.centered_and_justified(|ui| {
             ui.colored_label(p.danger, "Доступ к сообщениям ограничен");
@@ -1267,6 +1277,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     } else {
         text_selection::Pane::Secondary
     };
+    let reaction_authority = (!p.streamer.on() && !privacy_lost(ui.ctx()))
+        .then(|| reaction_picker::Authority::current(m, peer))
+        .flatten();
     let quote_authority = text_selection::PaneAuthority::current(
         m,
         quote_pane,
@@ -1293,12 +1306,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     // Merely opening an authorized session, restoring its layout, or
     // focusing the window is not an interaction with either conversation.
+    // Context-menu opening and menu clicks are inspection, not reading.
+    // An ordinary primary history click or wheel gesture still activates it.
+    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut activate_history = t.passive
         && jump.is_none()
+        && !menu
         && ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && ui.input(|i| {
             active_window(i)
-                && (i.pointer.any_pressed()
+                && (i.pointer.button_pressed(egui::PointerButton::Primary)
                     || i.events
                         .iter()
                         .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
@@ -1338,11 +1355,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut last = None;
     let mut reply = None;
     let mut quote_staged = false;
+    let mut reaction_target = None;
     let mut selection_owned = m.text_selection.gesture();
     let mut clicked = None;
     let mut press = None;
-    // Such a click only closes it.
-    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
@@ -1901,6 +1917,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     activate_history = false;
                     ui.close();
                 }
+                if ready && !hide.text && !hide.name
+                    && let Some(target) = reaction_authority.and_then(|a| a.row(t, message))
+                    && ui.button("Реакция…").clicked()
+                {
+                    reaction_target = Some(target);
+                    selection_owned = true;
+                    activate_history = false;
+                    ui.close();
+                }
                 // A reply can also be chosen while there is no connection. It is
                 // checked before the text goes out.
                 let may_reply = ready || waits == Some(Waits::Connection);
@@ -2126,6 +2151,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         ui.ctx().request_repaint();
     }
     let older = older::wanted(ui, t, &scroll, wheel);
+    if let Some(target) = reaction_target {
+        reaction_picker::begin(m, target, ui.ctx());
+        if m.reaction_picker.is_open() {
+            // The explicit action consumed this row; do not renew history or
+            // queue a read/typing action from what is now behind the picker.
+            return;
+        }
+    }
     if older {
         m.request_history(peer);
     }
@@ -2250,6 +2283,7 @@ struct ChatAppearance<'a> {
     dock_details: bool,
     palette: Palette,
     wallpaper: &'a mut oblique_wallpaper::Wallpaper,
+    cloud: Option<crate::app::cloud_draft::Surface<'a>>,
 }
 
 fn pane(
@@ -2261,6 +2295,10 @@ fn pane(
     s: &mut Settings,
     wide: bool,
 ) -> Option<Route> {
+    if m.reaction_picker.blocking() {
+        // The first pane opened a modal in this same frame.
+        return None;
+    }
     let p = style.palette;
     let mut route = None;
     m.drawn[usize::from(secondary)] = Some(peer);
@@ -2468,6 +2506,15 @@ fn pane(
                 });
             }
             ui.add_enabled_ui(m.drafts_ready, |ui| {
+                if let Some(surface) = &mut style.cloud {
+                    surface.host.draw(
+                        ui,
+                        m,
+                        crate::app::cloud_draft::Pane { peer, secondary },
+                        m.cloud_draft_proof(peer),
+                        surface.gate,
+                    );
+                }
                 crate::paste_guard::warning(ui, m, peer, p);
                 let removing = m.removing(peer);
                 let moved = m.moved(peer);
@@ -2702,12 +2749,25 @@ pub(crate) fn active_window(input: &egui::InputState) -> bool {
     input.focused && input.viewport().visible() != Some(false)
 }
 
+#[cfg(test)]
 pub fn render(
     ui: &mut Ui,
     m: &mut Model,
     s: &mut Settings,
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
+) -> Option<Route> {
+    // Ordinary stand/appearance preview has no real durable editor host.
+    render_with_cloud(ui, m, s, p, wallpaper, None)
+}
+
+pub(crate) fn render_with_cloud<'a>(
+    ui: &mut Ui,
+    m: &mut Model,
+    s: &mut Settings,
+    p: Palette,
+    wallpaper: &'a mut oblique_wallpaper::Wallpaper,
+    cloud: Option<crate::app::cloud_draft::Surface<'a>>,
 ) -> Option<Route> {
     // App resets drawn panes before this pass; the actual current pane is
     // measured below. App logic separately requires the prior drawn pane.
@@ -2921,6 +2981,7 @@ pub fn render(
     let mut style = ChatAppearance {
         palette: p,
         wallpaper,
+        cloud,
         dock_details: ui.available_width() >= 710. && !(split && m.secondary.is_some()),
     };
     let panel = s.profile && style.dock_details;
@@ -2954,6 +3015,7 @@ pub fn render(
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p);
     poll::show(ui.ctx(), m, split, p.streamer);
+    moderation::present(ui.ctx(), m, p.streamer);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }
@@ -2966,6 +3028,8 @@ pub fn render(
         || m.shot.is_some()
         || m.save_document.is_some()
         || m.poll.is_some()
+        || moderation::blocking(m)
+        || m.reaction_picker.blocking()
         || m.global_search.is_open()
         || m.guard.pending.is_some()
     {

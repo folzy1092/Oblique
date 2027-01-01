@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 
 pub(crate) mod answered;
 mod chat_menu;
+pub(crate) mod cloud_draft;
 pub(crate) mod contacts;
 mod content;
 mod deleted;
@@ -430,6 +431,11 @@ pub struct Model {
     pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
+    pub(crate) moderation: Option<crate::chats::moderation::Panel>,
+    pub(crate) moderation_wanted: Option<PeerId>,
+    pub(crate) moderation_width: f32,
+    pub(crate) moderation_source: Option<oblique_telegram::moderation::Target>,
+    pub(crate) moderation_covered: bool,
     pub(crate) removal: Option<crate::chats::removal::Removal>,
     pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
     pub(crate) deletion: Option<crate::chats::deletion::Deletion>,
@@ -475,6 +481,9 @@ pub struct Model {
     reader: whole_list::Reader,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
+    pub(crate) call_feedback: Option<crate::chats::calls::Feedback>,
+    pub(crate) call_revision: u64,
+    pub(crate) call_surface_active: bool,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
@@ -489,6 +498,7 @@ pub struct Model {
     pub(crate) global_search: global_search::Search,
     pub(crate) pinned_bars: crate::chats::pinned_bar::Bars,
     pub(crate) text_selection: crate::chats::text_selection::State,
+    pub(crate) reaction_picker: crate::chats::reaction_picker::Picker,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -512,6 +522,7 @@ pub struct Model {
     pub resume: crate::view::Resume,
     pub drafts_ready: bool,
     pub draft_changed: bool,
+    cloud_draft_revision: cloud_draft::Revision,
     pub replies: HashMap<PeerId, MessageId>,
     pub pending: Vec<Pending>,
     pub sync_delayed: bool,
@@ -559,6 +570,11 @@ impl Model {
             message_link: None,
             shot: None,
             poll: None,
+            moderation: None,
+            moderation_wanted: None,
+            moderation_width: 0.,
+            moderation_source: None,
+            moderation_covered: false,
             removal: None,
             removal_doubts: vec![],
             deletion: None,
@@ -588,6 +604,9 @@ impl Model {
             reader: Default::default(),
             typing: Default::default(),
             incoming_call: None,
+            call_feedback: None,
+            call_revision: 0,
+            call_surface_active: false,
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
@@ -600,6 +619,7 @@ impl Model {
             global_search: Default::default(),
             pinned_bars: Default::default(),
             text_selection: Default::default(),
+            reaction_picker: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -620,6 +640,7 @@ impl Model {
             resume: Default::default(),
             drafts_ready: false,
             draft_changed: false,
+            cloud_draft_revision: Default::default(),
             replies: HashMap::new(),
             pending: vec![],
             sync_delayed: false,
@@ -748,6 +769,7 @@ impl Model {
         }
     }
     pub fn select_folder(&mut self, archived: bool) {
+        self.cloud_draft_bump();
         self.folders.book.choose_standard(self.scope);
         self.resume.cancel();
         // The results stand in place of the list which is wanted now.
@@ -1073,6 +1095,7 @@ impl Model {
         let Some(&index) = self.indices.get(&peer) else {
             return;
         };
+        self.cloud_draft_bump();
         self.shared_history_cancel();
         self.folders.hold(&self.dialogs[index]);
         self.resume.cancel();
@@ -1322,6 +1345,7 @@ impl Model {
         if self.send_options(peer) == options {
             return;
         }
+        self.cloud_draft_bump();
         self.cover_choices(peer);
         if self.guard.pending.as_ref().is_some_and(|p| p.peer == peer) {
             self.guard.pending = None;
@@ -1347,6 +1371,7 @@ impl Model {
     }
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
+        self.cloud_draft_bump();
         if self.text_selection.blocked(peer) {
             self.warn(
                 "Цитата отменена или ещё проверяется. Выберите цитату заново либо отмените её.",
@@ -1395,6 +1420,7 @@ impl Model {
         }
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
+        self.cloud_draft_bump();
         if self.text_selection.blocked(peer) {
             self.warn(
                 "Цитата отменена или ещё проверяется. Выберите цитату заново либо отмените её.",
@@ -1519,6 +1545,19 @@ impl Model {
         if self.composer(peer).trim().is_empty() {
             self.made_up(peer);
         }
+    }
+    pub(crate) fn discard_hidden_chat_reads(&mut self) {
+        self.commands.retain(|c| {
+            if let Command::Read { peer, request, .. } = c {
+                if self.reads.get(peer).is_some_and(|r| r.request == *request) {
+                    self.reads.remove(peer);
+                }
+                false
+            } else {
+                !matches!(c, Command::Typing(_))
+            }
+        });
+        self.typing.clear();
     }
     pub fn read_failed(&self, peer: PeerId) -> bool {
         self.reads.get(&peer).is_some_and(|r| r.failed)
@@ -1788,6 +1827,7 @@ impl Model {
     /// What a worker tells only when it changes. Another worker begins anew.
     /// A chat which was closed for sharing stays so until it says otherwise.
     pub(crate) fn forget_facts(&mut self) {
+        self.cloud_draft_bump();
         self.sounds.clear();
         self.faces.clear();
     }
@@ -1803,9 +1843,25 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        let draft_boundary = match &event {
+            Event::Auth(_)
+            | Event::Repairing
+            | Event::HistoryReset { .. }
+            | Event::SyncDelayed(true) => true,
+            Event::Owner(owner) => self.owner_peer() != Some(*owner),
+            Event::NotifyDefaults(defaults) => self.owner_peer() != defaults.owner,
+            Event::IncomingCall(Some(hint)) => self
+                .owner_peer()
+                .is_some_and(|owner| cloud_draft::actionable_call(hint, scope, owner.0)),
+            _ => false,
+        };
+        if draft_boundary {
+            self.cloud_draft_bump();
+        }
         self.text_selection.before_event(&event);
         self.folders.recount();
         crate::chats::forum_topics::before_event(self, &event);
+        crate::chats::reaction_picker::before_event(self, &event);
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
@@ -1837,8 +1893,53 @@ impl Model {
             }
             _ => (),
         }
+        if let Event::Dialogs { dialogs, .. } = &event {
+            crate::chats::moderation::dialogs(self, dialogs);
+        }
+        match &event {
+            Event::Auth(auth) if *auth != Auth::Authorized => {
+                crate::chats::moderation::cancel(self)
+            }
+            Event::Qr(_) | Event::Repairing | Event::SyncDelayed(true) => {
+                crate::chats::moderation::cancel(self)
+            }
+            Event::HistoryReset { peer } => crate::chats::moderation::changed(self, *peer),
+            Event::Groups(changes) => {
+                for (peer, _) in changes {
+                    crate::chats::moderation::changed(self, Some(*peer));
+                }
+            }
+            Event::Sharing(changes) => {
+                for (peer, _) in changes {
+                    crate::chats::moderation::changed(self, Some(*peer));
+                }
+            }
+            _ => (),
+        }
         self.global_search.follow(&event);
         match event {
+            Event::ReactionOpened {
+                request,
+                peer,
+                id,
+                result,
+            } => {
+                crate::chats::reaction_picker::opened(self, request, peer, id, result);
+            }
+            Event::Reacted {
+                request,
+                peer,
+                id,
+                result,
+            } => {
+                crate::chats::reaction_picker::finished(self, request, peer, id, result);
+            }
+            Event::ModerationViewed { request, result } => {
+                crate::chats::moderation::viewed(self, request, result)
+            }
+            Event::ModerationRemoved { request, result } => {
+                crate::chats::moderation::removed(self, request, result)
+            }
             Event::PollViewed { request, result } => {
                 crate::chats::poll::finished(self, request, result)
             }
@@ -1878,7 +1979,8 @@ impl Model {
                     } else {
                         self.links.forget();
                     }
-                    self.incoming_call = None;
+                    crate::chats::calls::hide(self);
+                    crate::chats::calls::replace(self, None);
                     self.settle_consumed(None);
                     self.suspend_pairs(auth);
                     self.suspend_choices(auth);
@@ -1962,7 +2064,8 @@ impl Model {
                 self.folders.clear(self.scope);
                 crate::chats::forward::cancel(self);
                 self.shot = None;
-                self.incoming_call = None;
+                crate::chats::calls::hide(self);
+                crate::chats::calls::replace(self, None);
                 self.typing.clear();
                 self.set_auth(Auth::Qr);
                 self.qr = Some(image);
@@ -1983,12 +2086,23 @@ impl Model {
             }
             Event::IncomingCall(hint) => {
                 if self.auth == Auth::Authorized {
-                    self.incoming_call = hint.filter(|h| !h.remaining().is_zero());
+                    crate::chats::calls::replace(self, hint.filter(|h| !h.remaining().is_zero()));
+                }
+                return;
+            }
+            Event::CallDeclined { request, result } => {
+                if self.auth == Auth::Authorized {
+                    crate::chats::calls::finished(self, request, result);
                 }
                 return;
             }
             Event::SyncDelayed(delayed) => {
-                self.sync_delayed = delayed && self.auth == Auth::Authorized;
+                let next = delayed && self.auth == Auth::Authorized;
+                self.folders.mention_badges_sync(self.sync_delayed, next);
+                self.sync_delayed = next;
+                if self.sync_delayed {
+                    crate::chats::calls::withdraw_action(self);
+                }
             }
             Event::Failed(err) => self.worker_failure(err),
             Event::ActionFailed(err) => self.fail_action(crate::errors::network(err)),
@@ -2240,7 +2354,21 @@ impl Model {
                 self.reader
                     .read(archived, self.pages[usize::from(archived)]);
             }
+            // The profile form is a separate host-owned, non-persistent modal.
+            Event::SelfProfileIdentityUnavailable
+            | Event::SelfProfileRead { .. }
+            | Event::SelfProfileSaved { .. }
+            // App owns the exact comparison receipt, never Model history or
+            // an automatic draft-sync snapshot.
+            | Event::CloudDraftRead { .. }
+            | Event::CloudDraftWritten { .. }
+            | Event::CloudDraftHint(_) => (),
             Event::Owner(peer) => {
+                self.folders.mention_badges_owner(Some(peer));
+                if self.notify_defaults.owner.is_some_and(|old| old != peer) {
+                    crate::chats::calls::hide(self);
+                    crate::chats::calls::replace(self, None);
+                }
                 self.notify_defaults.owner = Some(peer);
                 self.folders.dirty |= self.folders.custom(self.scope);
             }
@@ -2258,6 +2386,7 @@ impl Model {
                 }
             }
             Event::NotifyDefaults(defaults) => {
+                self.folders.mention_badges_owner(defaults.owner);
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
                 let mut lost = known(self.notify_defaults).into_iter().zip(known(defaults));
@@ -2265,6 +2394,15 @@ impl Model {
                     self.notify_asked = false;
                 }
                 let changed = self.notify_defaults != defaults;
+                if self.notify_defaults.owner != defaults.owner
+                    && self
+                        .incoming_call
+                        .as_ref()
+                        .is_some_and(|h| h.caller().is_some())
+                {
+                    crate::chats::calls::hide(self);
+                    crate::chats::calls::replace(self, None);
+                }
                 self.notify_defaults = defaults;
                 if changed && self.folders.custom(self.scope) {
                     self.folders.dirty = true;
@@ -2696,6 +2834,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
+        crate::chats::moderation::revoke(self);
         crate::chats::question::revoke(self);
     }
 }
