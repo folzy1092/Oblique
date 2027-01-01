@@ -8,7 +8,8 @@ use crate::{
     profile::Settings,
 };
 use eframe::egui::{
-    self, Event as Input, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, accesskit, vec2,
+    self, Event as Input, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, accesskit,
+    vec2,
 };
 use oblique_telegram::{AccountId, Auth, Dialog, Event, GroupDetails, NotifyDefaults};
 use std::sync::Weak;

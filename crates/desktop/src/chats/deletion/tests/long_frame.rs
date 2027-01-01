@@ -130,6 +130,31 @@ fn a_click_never_counts_for_the_button_where_the_pointer_ends() {
     assert!(x.asking() && x.m.commands.is_empty());
 }
 
+/// The question would be gone, and nobody could say whether it has deleted.
+#[test]
+fn a_pointer_which_has_left_after_a_click_does_not_close_the_question() {
+    let outside = pos2(5., 690.);
+    for (label, on) in [(DELETE, true), (ALSO, false)] {
+        for gone in [false, true] {
+            let mut x = asked();
+            let mut events = click(x.area(label).center());
+            events.push(Input::PointerMoved(outside));
+            if gone {
+                events.push(Input::PointerGone);
+            }
+            x.draw(events.clone());
+            x.waits_anew(label);
+            assert_eq!(x.others(), on, "{label}");
+            // Escape is always meant.
+            let mut x = asked();
+            events.extend(keys(&[(Key::Escape, Modifiers::NONE)]));
+            x.draw(events);
+            x.settle();
+            assert!(!x.asking() && x.m.commands.is_empty(), "{label}");
+        }
+    }
+}
+
 /// Nothing can be lost by it, whatever else waits for the same frame.
 #[test]
 fn a_click_on_cancel_always_closes_the_question() {

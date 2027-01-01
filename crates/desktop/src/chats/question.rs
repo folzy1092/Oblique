@@ -225,6 +225,15 @@ pub(super) enum Reply {
     Unclear,
 }
 
+/// Whether the person leaves a question without its buttons. A click beside it
+/// does so when it can be answered already, but a pointer which has gone there
+/// after an unclear click does not.
+pub(super) fn left(dialog: &ModalResponse<()>, ready: bool, reply: Reply) -> bool {
+    let ctx = &dialog.response.ctx;
+    let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+    dialog.should_close() && (escape || ready && reply != Reply::Unclear)
+}
+
 /// The buttons below a question. The second one has this word, if there is one
 /// at all, and can be pressed when it is ready. They are the same ones for this
 /// ID, whatever else the question says by now.
