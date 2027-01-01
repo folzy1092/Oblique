@@ -24,6 +24,9 @@ mod line;
 pub(crate) use line::{Centres, Nowhere, Opening};
 pub(crate) use line::{Line, waits_of};
 
+/// Grammers throws away the packets which do not fit. Only the taken places cost
+/// memory.
+pub(crate) const ROOM: usize = 1000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// So often a request beside the account can make it check its session.
 const DOUBTS: Duration = Duration::from_secs(60);
@@ -422,6 +425,8 @@ pub(crate) struct Wire {
     shared: Rc<Shared>,
     endpoint: Endpoint,
     updates: mpsc::Receiver<UpdatesLike>,
+    /// How many packets came before those which have been thrown away.
+    before_gap: Option<usize>,
     #[cfg(test)]
     _keep_alive: Option<mpsc::Sender<UpdatesLike>>,
     /// The time a scripted server takes for every answer.
@@ -431,7 +436,11 @@ pub(crate) struct Wire {
 
 impl Wire {
     pub(crate) fn open(session: Arc<AccountSession>, api_id: i32, network: Network) -> Self {
-        let pool = SenderPool::with_configuration(session.clone(), api_id, params(network));
+        let params = ConnectionParams {
+            updates_channel_capacity: ROOM.try_into().expect("room for updates"),
+            ..params(network)
+        };
+        let pool = SenderPool::with_configuration(session.clone(), api_id, params);
         let live = Live {
             handle: pool.handle.thin.clone(),
             client: Client::new(pool.handle),
@@ -453,6 +462,7 @@ impl Wire {
             shared: Default::default(),
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
+            before_gap: None,
             #[cfg(test)]
             _keep_alive: None,
             #[cfg(test)]
@@ -493,6 +503,7 @@ impl Wire {
             shared: Default::default(),
             endpoint: Endpoint::Fixture(script.into()),
             updates,
+            before_gap: None,
             _keep_alive: None,
             delay: Duration::ZERO,
         }
@@ -543,6 +554,7 @@ impl Wire {
             shared: Default::default(),
             endpoint: Endpoint::Slow(script.into(), centres),
             updates,
+            before_gap: None,
             _keep_alive: Some(tx),
             delay: Duration::ZERO,
         }
@@ -571,9 +583,9 @@ impl Wire {
         }
     }
 
-    /// Packets already received, but not taken yet.
+    /// Packets already received, but not taken yet, and a gap not told yet.
     pub(crate) fn waiting(&self) -> usize {
-        self.updates.len()
+        self.updates.len() + usize::from(self.before_gap.is_some())
     }
 
     /// Whatever has been received so far is older than these people.
@@ -582,13 +594,27 @@ impl Wire {
     }
 
     /// The next update. A session which has been refused for a picture makes
-    /// the account ask for missed updates, and the answer to that decides.
+    /// the account ask for missed updates, and the answer to that decides. It
+    /// also asks when packets have been thrown away.
     pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {
-        tokio::select! {
-            biased;
-            update = self.updates.recv() => update.ok_or(Failure::Offline),
-            _ = self.shared.refused.notified() => Ok(UpdatesLike::ConnectionClosed),
+        if self.before_gap == Some(0) {
+            self.before_gap = None;
+            return Ok(UpdatesLike::ConnectionClosed);
         }
+        let update = tokio::select! {
+            biased;
+            update = self.updates.recv() => update.ok_or(Failure::Offline)?,
+            _ = self.shared.refused.notified() => return Ok(UpdatesLike::ConnectionClosed),
+        };
+        let left = self.updates.len();
+        // Nobody else makes room, so a full buffer is seen here.
+        if left + 1 >= ROOM {
+            self.before_gap.get_or_insert(ROOM);
+        }
+        if let Some(before) = &mut self.before_gap {
+            *before -= 1;
+        }
+        Ok(update)
     }
 
     pub(crate) fn take_wait(

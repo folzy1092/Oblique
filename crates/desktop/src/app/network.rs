@@ -2,6 +2,7 @@
 //! The Telegram worker captures one immutable route, including all retries.
 //! Editing is available before its creation and after joined shutdown.
 use super::App;
+use crate::chats::question::meant;
 use eframe::egui::{self, TextEdit, Ui};
 use oblique_telegram::Auth;
 use std::net::SocketAddr;
@@ -77,16 +78,15 @@ impl App {
             ui.weak("Чтобы подключаться напрямую, очистите поле и сохраните.");
         }
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(draft.is_ok(), egui::Button::new("Сохранить"))
-                .clicked()
+            let save = ui.add_enabled(draft.is_ok(), egui::Button::new("Сохранить"));
+            if meant(&save)
                 && let Ok(address) = draft
             {
                 changed |= self.settings.proxy != address;
                 self.settings.proxy = address;
                 self.reset_proxy_input();
             }
-            if draft != Ok(self.settings.proxy) && ui.button("Отменить правку").clicked()
+            if draft != Ok(self.settings.proxy) && meant(&ui.button("Отменить правку"))
             {
                 self.reset_proxy_input();
             }

@@ -2,14 +2,19 @@
 //! Read-only folder tab surface. The integration owns the account worker,
 //! request correlation, dialog metadata and the existing chat-list rendering.
 
+use crate::chats::plural;
 use crate::model::dialog_order::Order;
 use crate::model::folders::Plan;
+use crate::theme::{Palette, Theme};
+use crate::unread_badge::{UnreadBadge, badge, is_unread};
 use eframe::egui::{
-    Align, Id, Layout, ScrollArea, Ui, UiBuilder, scroll_area::ScrollBarVisibility,
+    Align, Atom, FontId, Id, Layout, Response, Role, ScrollArea, Stroke, StrokeKind, Ui, UiBuilder,
+    WidgetInfo, scroll_area::ScrollBarVisibility, style::ScrollAnimation, vec2,
 };
 use oblique_telegram::dialog_mute::{DialogMute, MuteState, UnixTime};
 use oblique_telegram::folder_projection::{
-    DialogFacts, DialogMetadata, FolderBook, Kind, LoadStatus, MAX_DIALOGS, Tab, TabId, Visible,
+    Count, DialogFacts, DialogMetadata, FolderBook, Kind, LoadStatus, MAX_DIALOGS, Tab, TabId,
+    Visible,
 };
 use oblique_telegram::{Dialog, GroupInfo, GroupKind, NotifyDefaults, PeerId, Scope};
 use std::collections::{HashMap, HashSet};
@@ -36,6 +41,26 @@ fn surface(book: &FolderBook, scope: Scope) -> Surface {
     }
 }
 
+/// The chats with something unread, for each tab.
+#[derive(Default)]
+struct Counts {
+    tabs: Vec<Count>,
+    /// Nothing has happened since.
+    fresh: bool,
+    /// Without an event they change then, because a chat gets its sound back.
+    due: Option<i64>,
+    timeless: bool,
+}
+
+/// What a chat tells the folders.
+struct Described {
+    facts: DialogFacts,
+    own: DialogMute,
+    state: Option<MuteState>,
+    /// Whether it is muted depends on the time, which is not known.
+    timeless: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct FolderState {
     pub book: FolderBook,
@@ -51,6 +76,9 @@ pub(crate) struct FolderState {
     mute_deadline: Option<i64>,
     /// The last selection had to do without the time.
     timeless: bool,
+    counts: Counts,
+    /// The tab with all chats is not shown, so another one has to be open.
+    pub(crate) hide_all: bool,
     pub(crate) dirty: bool,
     pub(crate) plan: Plan,
     pub(crate) order: Order,
@@ -67,6 +95,7 @@ impl FolderState {
         self.mentions = HashSet::new();
         self.held = Vec::new();
         self.mute_deadline = None;
+        self.counts = Counts::default();
         self.dirty = false;
         self.plan.disconnected();
         self.order = Order::default();
@@ -196,8 +225,61 @@ impl FolderState {
         })
     }
 
-    pub fn schedule_mute_refresh(&self, ctx: &eframe::egui::Context, now: Option<UnixTime>) {
-        if let Some((deadline, now)) = self.mute_deadline.zip(now) {
+    /// The chats may have become others, or the tabs.
+    pub fn recount(&mut self) {
+        self.counts.fresh = false;
+    }
+
+    pub fn counts_change(&self, now: Option<UnixTime>) -> bool {
+        let counts = &self.counts;
+        let passed =
+            |now: UnixTime| counts.timeless || counts.due.is_some_and(|due| now.seconds() >= due);
+        !counts.fresh || now.is_some_and(passed)
+    }
+
+    /// The numbers on the tabs.
+    pub fn count(
+        &mut self,
+        scope: Scope,
+        dialogs: &[Dialog],
+        defaults: NotifyDefaults,
+        now: Option<UnixTime>,
+    ) {
+        let mut counts = Counts {
+            fresh: true,
+            ..Default::default()
+        };
+        if surface(&self.book, scope) == Surface::Tabs {
+            let unread = dialogs.iter().enumerate().filter(|(_, dialog)| {
+                let lost = matches!(dialog.group.as_deref(), Some(GroupInfo::Unavailable));
+                !lost && is_unread(dialog.unread, dialog.unread_mark)
+            });
+            let mut near = 0;
+            let facts = unread.map(|(place, dialog)| {
+                near += usize::from(place < MAX_DIALOGS);
+                let chat = self.describe(dialog, defaults, now);
+                counts.timeless |= chat.timeless;
+                if let Some(MuteState::MutedUntil(end)) = chat.state {
+                    let end = end.seconds();
+                    counts.due = Some(counts.due.map_or(end, |due| due.min(end)));
+                }
+                chat.facts
+            });
+            let facts: Vec<_> = facts.collect();
+            counts.tabs = self.book.count(scope, &facts, near);
+        }
+        self.counts = counts;
+    }
+
+    pub fn schedule_mute_refresh(
+        &self,
+        ctx: &eframe::egui::Context,
+        scope: Scope,
+        now: Option<UnixTime>,
+    ) {
+        let folder = self.mute_deadline.filter(|_| self.custom(scope));
+        let next = folder.into_iter().chain(self.counts.due).min();
+        if let Some((deadline, now)) = next.zip(now) {
             let delay = u64::try_from(deadline.saturating_sub(now.seconds())).unwrap_or_default();
             ctx.request_repaint_after(Duration::from_secs(delay));
         }
@@ -219,7 +301,7 @@ impl FolderState {
         }
         let mut next_expiry = None;
         let track_mute = self.book.filters_muted(scope);
-        self.timeless = false;
+        let mut timeless = false;
         // What only Telegram can tell. Neither the time nor an account-wide
         // setting comes with a chat.
         let mut missing = HashSet::new();
@@ -227,73 +309,26 @@ impl FolderState {
             .iter()
             .take(MAX_DIALOGS)
             .map(|d| {
-                let metadata = self.metadata.get(&d.peer);
-                let group = d.group.as_deref();
-                let lost = matches!(group, Some(GroupInfo::Unavailable));
-                let kind = match group {
-                    Some(GroupInfo::Active(g)) => match g.kind {
-                        GroupKind::Broadcast => Kind::Channel,
-                        GroupKind::Community => Kind::Community,
-                        _ => Kind::Group,
-                    },
-                    // The number of an ordinary group is enough.
-                    _ if (-999_999_999_999..0).contains(&d.peer.0) => Kind::Group,
-                    _ => metadata.map_or(Kind::Unknown, |m| m.kind),
-                };
-                let category = match (group, kind) {
-                    (None | Some(GroupInfo::Active(_)), _) => defaults.of(d.peer, group),
-                    (_, Kind::Group) => defaults.groups,
-                    (_, Kind::Channel) => defaults.channels,
-                    _ => None,
-                };
-                let mention = metadata.and_then(|m| m.has_unread_mention);
-                // Without the time only a temporary silence is uncertain.
-                let at = now.or_else(|| UnixTime::new(0).ok());
-                let own = if lost { DialogMute::Inherit } else { d.mute };
-                let mut state = at.map(|at| own.effective(category, at));
-                if now.is_none() && matches!(state, Some(MuteState::MutedUntil(_))) {
-                    self.timeless |= track_mute;
-                    state = None;
-                }
+                let chat = self.describe(d, defaults, now);
+                timeless |= track_mute && chat.timeless;
                 // Hidden muted rows still have a deadline. An ordinary badge
                 // can only request a repaint for rows already visible.
-                if track_mute && let Some(MuteState::MutedUntil(at)) = state {
+                if track_mute && let Some(MuteState::MutedUntil(at)) = chat.state {
                     next_expiry =
                         Some(next_expiry.map_or(at.seconds(), |old: i64| old.min(at.seconds())));
                 }
-                let muted = if defaults.without_badge(d.peer) {
-                    Some(false)
-                } else {
-                    state.and_then(MuteState::is_muted)
-                };
-                let held = self.held.contains(&d.peer);
-                let read = if d.unread > 0 || d.unread_mark == Some(true) || held {
-                    Some(false)
-                } else if d.unread_mark == Some(false) || lost {
-                    Some(true)
-                } else {
-                    None
-                };
-                // Nothing can be read there any more.
-                let mention = if closed(d) { Some(false) } else { mention };
-                if kind == Kind::Unknown
-                    || mention.is_none()
-                    || read.is_none()
-                    || muted.is_none() && own == DialogMute::Unknown
+                let facts = chat.facts;
+                if facts.kind == Kind::Unknown
+                    || facts.has_unread_mention.is_none()
+                    || facts.read.is_none()
+                    || facts.muted.is_none() && chat.own == DialogMute::Unknown
                 {
                     missing.insert(d.peer);
                 }
-                DialogFacts {
-                    peer: d.peer,
-                    kind,
-                    archived: Some(d.archived),
-                    muted,
-                    read,
-                    has_unread_mention: mention,
-                    activity_date: metadata.and_then(|m| m.activity).map(|(_, date)| date),
-                }
+                facts
             })
             .collect();
+        self.timeless = timeless;
         self.mute_deadline = next_expiry;
         let visible = self.book.visible(scope, &facts)?.ok()?;
         self.unknown = visible.unknown.len();
@@ -303,6 +338,65 @@ impl FolderState {
         let doubted = doubted.filter(|f| self.book.needs_mention(scope, **f));
         self.uncertain.extend(doubted.map(|f| f.peer));
         Some(visible)
+    }
+
+    fn describe(&self, d: &Dialog, defaults: NotifyDefaults, now: Option<UnixTime>) -> Described {
+        let metadata = self.metadata.get(&d.peer);
+        let group = d.group.as_deref();
+        let lost = matches!(group, Some(GroupInfo::Unavailable));
+        let kind = match group {
+            Some(GroupInfo::Active(g)) => match g.kind {
+                GroupKind::Broadcast => Kind::Channel,
+                GroupKind::Community => Kind::Community,
+                _ => Kind::Group,
+            },
+            // The number of an ordinary group is enough.
+            _ if (-999_999_999_999..0).contains(&d.peer.0) => Kind::Group,
+            _ => metadata.map_or(Kind::Unknown, |m| m.kind),
+        };
+        let category = match (group, kind) {
+            (None | Some(GroupInfo::Active(_)), _) => defaults.of(d.peer, group),
+            (_, Kind::Group) => defaults.groups,
+            (_, Kind::Channel) => defaults.channels,
+            _ => None,
+        };
+        let mention = metadata.and_then(|m| m.has_unread_mention);
+        // Without the time only a temporary silence is uncertain.
+        let at = now.or_else(|| UnixTime::new(0).ok());
+        let own = if lost { DialogMute::Inherit } else { d.mute };
+        let state = at.map(|at| own.effective(category, at));
+        let timeless = now.is_none() && matches!(state, Some(MuteState::MutedUntil(_)));
+        let state = state.filter(|_| !timeless);
+        let muted = if defaults.without_badge(d.peer) {
+            Some(false)
+        } else {
+            state.and_then(MuteState::is_muted)
+        };
+        let held = self.held.contains(&d.peer);
+        let read = if d.unread > 0 || d.unread_mark == Some(true) || held {
+            Some(false)
+        } else if d.unread_mark == Some(false) || lost {
+            Some(true)
+        } else {
+            None
+        };
+        // Nothing can be read there any more.
+        let mention = if closed(d) { Some(false) } else { mention };
+        let facts = DialogFacts {
+            peer: d.peer,
+            kind,
+            archived: Some(d.archived),
+            muted,
+            read,
+            has_unread_mention: mention,
+            activity_date: metadata.and_then(|m| m.activity).map(|(_, date)| date),
+        };
+        Described {
+            facts,
+            own,
+            state,
+            timeless,
+        }
     }
 }
 
@@ -318,9 +412,14 @@ pub(crate) fn closed(dialog: &Dialog) -> bool {
 
 /// Draw above the existing dialog list. A selection does not open a chat or
 /// change its read state. As in MawGram, nothing is shown without folders.
-/// `refused`: nobody will ask Telegram again without the user.
-pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope, refused: bool) -> Option<Action> {
-    match surface(book, scope) {
+pub fn show(
+    ui: &mut Ui,
+    folders: &FolderState,
+    scope: Scope,
+    theme: &Theme,
+    p: Palette,
+) -> Option<Action> {
+    match surface(&folders.book, scope) {
         Surface::Hidden => None,
         Surface::Failure => {
             ui.horizontal(|ui| {
@@ -331,8 +430,9 @@ pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope, refused: bool) -> Opti
             })
             .inner
         }
-        // The known folders stay and may be old.
-        Surface::Tabs if refused => {
+        // The known folders stay and may be old. Nobody will ask Telegram again
+        // without the user.
+        Surface::Tabs if folders.plan.refused() => {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let again = ui
@@ -340,61 +440,141 @@ pub fn show(ui: &mut Ui, book: &FolderBook, scope: Scope, refused: bool) -> Opti
                         .on_hover_text("Не удалось обновить папки")
                         .clicked();
                     let left = Layout::left_to_right(Align::Center);
-                    let chosen = ui.with_layout(left, |ui| show(ui, book, scope, false));
+                    let chosen = ui.with_layout(left, |ui| strip(ui, folders, scope, theme, p));
                     chosen.inner.or(again.then_some(Action::Refresh(scope)))
                 })
                 .inner
             })
             .inner
         }
-        Surface::Tabs => {
-            // The button beside the strip must take neither its place nor the
-            // focus away, so its IDs do not depend on what surrounds it.
-            let salt = ("telegram-folders", scope.account.0, scope.generation);
-            let strip = Id::unique(salt);
-            let centred = strip.with("centred");
-            let selected = book.selected(scope);
-            // The open tab also stays in view when the button takes some room.
-            let shown = (selected, ui.available_width() as i32);
-            let moved = ui.data(|data| data.get_temp(centred)) != Some(shown);
-            ui.scope_builder(UiBuilder::new().scope_id(strip), |ui| {
-                // The ordinary wheel turns the strip too, there is no bar.
-                ui.style_mut().always_scroll_the_only_direction = true;
-                let mut action = None;
-                ScrollArea::horizontal()
-                    .id_salt(salt)
-                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for tab in book.tabs(scope) {
-                                let id = tab.id();
-                                let title = match tab {
-                                    Tab::All => "Все чаты",
-                                    Tab::Folder(f) => f.title(),
-                                };
-                                let chosen = selected == Some(id);
-                                let own = UiBuilder::new().scope_id(Id::unique((salt, id)));
-                                let response = ui
-                                    .scope_builder(own, |ui| ui.selectable_label(chosen, title))
-                                    .inner;
-                                if response.gained_focus() {
-                                    response.scroll_to_me(None);
-                                }
-                                if chosen && moved {
-                                    response.scroll_to_me(Some(Align::Center));
-                                    ui.data_mut(|data| data.insert_temp(centred, shown));
-                                }
-                                if response.clicked() {
-                                    action = Some(Action::Choose(scope, id));
-                                }
-                            }
-                        })
-                    });
-                action
-            })
-            .inner
-        }
+        Surface::Tabs => strip(ui, folders, scope, theme, p),
     }
+}
+
+fn strip(
+    ui: &mut Ui,
+    folders: &FolderState,
+    scope: Scope,
+    theme: &Theme,
+    p: Palette,
+) -> Option<Action> {
+    // The button beside the strip must take neither its place nor the
+    // focus away, so its IDs do not depend on what surrounds it.
+    let salt = ("telegram-folders", scope.account.0, scope.generation);
+    let strip = Id::unique(salt);
+    let centred = strip.with("centred");
+    let selected = folders.book.selected(scope);
+    // The open tab also stays in view when the button takes some room.
+    let shown = (selected, ui.available_width() as i32);
+    let moved = ui.data(|data| data.get_temp(centred)) != Some(shown);
+    // Where the open tab and the focused one stood in the strip if they were
+    // seen. The numbers in front of them may not push them out of view.
+    let places = strip.with("places");
+    let before: [Option<[i32; 2]>; 2] = ui.data(|data| data.get_temp(places)).unwrap_or_default();
+    let mut places_now = [None; 2];
+    ui.scope_builder(UiBuilder::new().scope_id(strip), |ui| {
+        // The ordinary wheel turns the strip too, there is no bar.
+        ui.style_mut().always_scroll_the_only_direction = true;
+        let mut action = None;
+        ScrollArea::horizontal()
+            .id_salt(salt)
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, tab) in folders.book.tabs(scope).iter().enumerate() {
+                        let id = tab.id();
+                        if id == TabId::All && theme.hide_all_chats {
+                            continue;
+                        }
+                        let title = match tab {
+                            Tab::All => "Все чаты",
+                            Tab::Folder(f) => f.title(),
+                        };
+                        let count = folders.counts.tabs.get(i).copied().unwrap_or_default();
+                        let chosen = selected == Some(id);
+                        let own = UiBuilder::new().scope_id(Id::unique((salt, id)));
+                        let response = ui
+                            .scope_builder(own, |ui| label(ui, chosen, title, count, theme, p))
+                            .inner;
+                        if response.gained_focus() {
+                            response.scroll_to_me(None);
+                        }
+                        let start = ui.min_rect().left();
+                        let place = [response.rect.left(), response.rect.right()];
+                        let place = place.map(|x| (x - start).round() as i32);
+                        let view = ui.clip_rect().x_range().expand(0.5);
+                        let seen = view.contains(response.rect.left())
+                            && view.contains(response.rect.right());
+                        for (i, held) in [chosen, response.has_focus()].into_iter().enumerate() {
+                            if held {
+                                let pushed = before[i].is_some_and(|old| old != place);
+                                if pushed && !seen {
+                                    response.scroll_to_me_animation(None, ScrollAnimation::none());
+                                }
+                                places_now[i] = (seen || pushed).then_some(place);
+                            }
+                        }
+                        if chosen && moved {
+                            response.scroll_to_me(Some(Align::Center));
+                            ui.data_mut(|data| data.insert_temp(centred, shown));
+                        }
+                        if response.clicked() {
+                            action = Some(Action::Choose(scope, id));
+                        }
+                    }
+                })
+            });
+        ui.data_mut(|data| data.insert_temp(places, places_now));
+        action
+    })
+    .inner
+}
+
+/// A tab with the number of its unread chats. MawGram (window/
+/// window_filters_menu.cpp, prepareButton) makes it grey if all are muted. Here
+/// it also loses its fill, because the accent of a theme can look grey, too.
+fn label(
+    ui: &mut Ui,
+    chosen: bool,
+    title: &str,
+    count: Count,
+    theme: &Theme,
+    p: Palette,
+) -> Response {
+    let quiet = !theme.loud_folders && count.muted == count.chats;
+    let chats = count.chats - if theme.loud_folders { count.muted } else { 0 };
+    let UnreadBadge::Count(number) = badge(chats, None, theme.disable_number_rounding) else {
+        return ui.selectable_label(chosen, title);
+    };
+    let text = match quiet {
+        // On the fill of the open tab grey would be harder to read.
+        true if chosen => p.text,
+        true => p.muted,
+        false => p.on_primary,
+    };
+    let font = FontId::proportional(12.);
+    let number = ui.painter().layout_no_wrap(number, font, text);
+    let size = vec2((number.size().x + 10.).max(18.), 18.);
+    let pill = Atom::paint(size, move |ui, place| {
+        let at = place.rect.center() - number.size() * 0.5;
+        if quiet {
+            let line = Stroke::new(1., text);
+            let inside = StrokeKind::Inside;
+            ui.painter().rect_stroke(place.rect, 9, line, inside);
+        } else {
+            ui.painter().rect_filled(place.rect, 9, p.primary);
+        }
+        ui.painter().galley(at, number.clone(), text);
+    });
+    let response = ui.selectable_label(chosen, (title, pill));
+    let forms = [
+        "непрочитанный чат",
+        "непрочитанных чата",
+        "непрочитанных чатов",
+    ];
+    let spoken = format!("{title}, {chats} {}", plural(chats, forms));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), chosen, &spoken));
+    response
 }
 
 /// Three folders over the synthetic chats of the lab.
@@ -515,19 +695,19 @@ mod tests {
             account: AccountId(1),
             generation: 1,
         };
-        let mut book = FolderBook::default();
-        book.activate(scope);
-        let ticket = book.begin(scope).unwrap();
+        let mut folders = FolderState::default();
+        folders.book.activate(scope);
+        let ticket = folders.book.begin(scope).unwrap();
         let titles: Vec<_> = (0..12).map(|i| format!("Папка {i:02}")).collect();
-        let folders: Vec<_> = titles
+        let named: Vec<_> = titles
             .iter()
             .map(|title| (title.as_str(), &[][..], Rules::default()))
             .collect();
-        assert!(book.complete(ticket, Ok(lab_folders(&folders))));
+        assert!(folders.book.complete(ticket, Ok(lab_folders(&named))));
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(300., 200.));
         // The places of the titles which are inside the strip.
-        let frame = |book: &FolderBook, events: Vec<Event>| {
+        let frame = |folders: &FolderState, events: Vec<Event>| {
             let mut places = Vec::new();
             for events in [events, vec![], vec![], vec![]] {
                 let input = egui::RawInput {
@@ -537,7 +717,8 @@ mod tests {
                     ..Default::default()
                 };
                 let mut output = ctx.run_ui(input, |ui| {
-                    show(ui, book, scope, false);
+                    let theme = Theme::default();
+                    show(ui, folders, scope, &theme, theme.palette(false));
                 });
                 output.textures_delta.clear();
                 places = output
@@ -556,12 +737,12 @@ mod tests {
         };
         let whole =
             |places: &[(String, Rect)], title: &str| places.iter().any(|(text, _)| text == title);
-        let start = frame(&book, vec![]);
+        let start = frame(&folders, vec![]);
         assert!(whole(&start, "Все чаты") && !whole(&start, "Папка 11"));
         // It is chosen by a key or comes back after a reconnection.
-        let last = book.tabs(scope).last().unwrap().id();
-        assert!(book.choose(scope, last));
-        let end = frame(&book, vec![]);
+        let last = folders.book.tabs(scope).last().unwrap().id();
+        assert!(folders.book.choose(scope, last));
+        let end = frame(&folders, vec![]);
         assert!(whole(&end, "Папка 11") && !whole(&end, "Все чаты"));
         let wheel = |delta: f32| {
             vec![
@@ -576,7 +757,7 @@ mod tests {
             ]
         };
         // An ordinary wheel, and the choice does not pull the strip back.
-        let turned = frame(&book, wheel(5000.));
+        let turned = frame(&folders, wheel(5000.));
         assert!(whole(&turned, "Все чаты") && !whole(&turned, "Папка 11"));
     }
 

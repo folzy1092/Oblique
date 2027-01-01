@@ -8,6 +8,15 @@ use super::{
 mod tests;
 
 impl Timeline {
+    /// The chat shows this part of its history, and the message is not in it.
+    pub(crate) fn lacks(&self, id: MessageId) -> bool {
+        let from = self.rows.front().map(|row| row.id.0);
+        !self.refreshing_head
+            && self.covered(id)
+            && !self.has(id)
+            && (self.end || from.is_some_and(|first| first < id.0))
+    }
+
     pub(super) fn remove_rows(
         &mut self,
         mut ids: &[MessageId],
@@ -76,6 +85,7 @@ impl Model {
     /// The messages have gone, because the server said so or because their time
     /// has come. The second also happens without a connection.
     pub(super) fn remove_messages(&mut self, peer: Option<PeerId>, ids: Vec<MessageId>) {
+        self.folders.recount();
         crate::chats::pinned_bar::deleted(self, peer, &ids);
         if let Some(cancel) = self.global_search.deleted(self.scope, peer, &ids) {
             let streamer = crate::streamer::Streamer::default();

@@ -450,7 +450,7 @@ layer	kind	symbol	id	consumer
 233	rpc	channels.deactivateAllUsernames	a245dd3	binding only
 233	rpc	channels.deleteChannel	c0111fe3	binding only
 233	rpc	channels.deleteHistory	9baa9647	binding only
-233	rpc	channels.deleteMessages	84c1fd4e	binding only
+233	rpc	channels.deleteMessages	84c1fd4e	account/message_delete.rs
 233	rpc	channels.deleteParticipantHistory	367544db	binding only
 233	rpc	channels.editAdmin	9a98ad68	binding only
 233	rpc	channels.editBanned	96e6cd81	binding only
@@ -723,7 +723,7 @@ layer	kind	symbol	id	consumer
 233	rpc	help.getAppConfig	61e3f854	binding only
 233	rpc	help.getAppUpdate	522d5a7d	binding only
 233	rpc	help.getCdnConfig	52029342	binding only
-233	rpc	help.getConfig	c4f9186b	binding only
+233	rpc	help.getConfig	c4f9186b	account/message_delete.rs
 233	rpc	help.getCountriesList	735787a8	binding only
 233	rpc	help.getDeepLinkInfo	3fedc75f	binding only
 233	rpc	help.getInviteText	4d392343	binding only
@@ -1288,7 +1288,7 @@ layer	kind	symbol	id	consumer
 233	rpc	messages.deleteExportedChatInvite	d464a42b	binding only
 233	rpc	messages.deleteFactCheck	d1da940c	binding only
 233	rpc	messages.deleteHistory	b08f922a	account/chat_removal.rs
-233	rpc	messages.deleteMessages	e58e95d2	actions.rs
+233	rpc	messages.deleteMessages	e58e95d2	account/message_delete.rs
 233	rpc	messages.deleteParticipantReaction	e3b7f82c	binding only
 233	rpc	messages.deleteParticipantReactions	a0b80cf8	binding only
 233	rpc	messages.deletePhoneCallHistory	f9cbe409	binding only

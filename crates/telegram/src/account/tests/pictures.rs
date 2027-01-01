@@ -18,7 +18,7 @@ type Events = mpsc::Receiver<Event>;
 mod abroad;
 mod faces;
 mod sign_out;
-mod slow;
+pub(super) mod slow;
 
 struct Window {
     commands: mpsc::Sender<Dispatch>,

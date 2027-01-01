@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Explicit, local observations. The default state has no timer, samples or export.
+use crate::chats::question::meant;
 use eframe::egui::Ui;
 use oblique_migration::FrameReport;
 use std::{collections::VecDeque, time::Instant};
@@ -98,12 +99,12 @@ impl Diagnostics {
         ui.label("Время подготовки интерфейса в мкс до передачи графике. Последние 1 024 кадра. Время показа на экране и работа GPU измеряются отдельно.");
         if self.recording.is_some() {
             ui.label("Идёт измерение. Откройте чаты, затем вернитесь сюда.");
-            if ui.button("Завершить и посмотреть").clicked()
+            if meant(&ui.button("Завершить и посмотреть"))
                 && let Some(rec) = self.recording.take()
             {
                 self.preview = Some(rec.freeze(lab));
             }
-        } else if ui.button("Начать измерение").clicked() {
+        } else if meant(&ui.button("Начать измерение")) {
             self.recording = Some(Box::new(Recording::new(Instant::now())));
             self.preview = None;
             self.saved = false;
@@ -121,7 +122,7 @@ impl Diagnostics {
             }
         }
         if (self.recording.is_some() || self.preview.is_some())
-            && ui.button("Сбросить замеры").clicked()
+            && meant(&ui.button("Сбросить замеры"))
         {
             *self = Self::default();
         }

@@ -209,6 +209,44 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 В автономном стенде эти действия сразу получают успешный ответ. В чате
 «Фотоклуб» вы владелец, поэтому выйти из него нельзя.
 
+## Удаление сообщения
+
+Щёлкните сообщение правой кнопкой мыши и выберите **Удалить…**. Пункт есть
+у своих и чужих сообщений любого вида. В супергруппе и канале чужие сообщения
+удаляют только владелец и администраторы с таким правом.
+
+Сначала Oblique спрашивает у Telegram, у кого сообщение можно удалить. Затем
+вопрос говорит, у кого оно исчезнет:
+
+- В личном чате и обычной группе можно удалить сообщение у себя или у всех.
+  Если Telegram разрешает второе, флажок «Также удалить у собеседника» или
+  «Удалить у всех участников» сразу установлен, и его можно снять.
+- В чате с ботом сообщение исчезает только из вашей истории. Ваше сообщение бот
+  уже получил.
+- В супергруппе и канале сообщение исчезает у всех.
+- Из «Избранного» оно исчезает на всех ваших устройствах.
+
+Из альбома удаляется только выбранное сообщение. Отменить удаление нельзя.
+Публикацию, за которую ещё не пришла оплата, Oblique не удаляет.
+
+Кнопка «Удалить» включается через полсекунды, а Enter сразу после открытия
+окна выбирает «Отмена». Если окно на миг зависло и непонятно, какую кнопку вы
+нажали, Oblique ничего не удаляет и ждёт нового ответа. Флажок он при этом может
+снять, чтобы не удалить лишнего. Вопрос закрывается, если сообщение изменилось
+или уже удалено, окно стало неактивным, экран заблокирован или связь пропала.
+Если сообщение изменилось ещё до вопроса, Oblique скажет об этом. Если имя чата
+или текст скрыты режимом стримера, подтвердить удаление нельзя.
+
+Сообщение остаётся на экране, пока Telegram не ответит. До ответа нельзя удалить
+другое сообщение или сменить аккаунт, а блокировка и закрытие программы ждут его.
+Telegram не сообщает, исчезла ли копия на другой стороне. Если она могла
+остаться, Oblique предупредит об этом. Если связь прервалась во время запроса,
+результат неизвестен. Oblique скажет об этом и не повторит запрос: проверьте
+чат, прежде чем пробовать ещё раз.
+
+Удалить сразу несколько сообщений пока нельзя. В автономном стенде удаление
+сразу получает успешный ответ. На настоящих чатах оно ещё не проверено.
+
 ## Когда собеседник печатает
 
 В заголовке личного чата под именем вместо времени посещения появляется
@@ -260,7 +298,7 @@ Oblique сначала покажет адрес и спросит. Другие
 оформление не пропало. Это относится и к сообщению, для которого автор сам
 выбрал размер или адрес карточки сайта. Сами карточки Oblique пока не
 показывает, поэтому сообщение с карточкой другого сайта, чем в тексте, можно
-только прочитать.
+только прочитать и удалить.
 
 ## Ответы и пересланные сообщения
 
@@ -411,7 +449,9 @@ Oblique хранит загруженные фотографии только в
 Когда папку изменили на другом устройстве, вкладки обновятся сами. Закреплённые
 в папке чаты стоят первыми, поиск и фильтр над списком действуют внутри
 открытой папки. Полоса вкладок прокручивается колесом мыши. С клавиатуры
-вкладку выбирают клавишей Tab и открывают клавишей Enter.
+вкладку выбирают клавишей Tab и открывают клавишей Enter, а Ctrl+Shift+↓ и
+Ctrl+Shift+↑ открывают соседнюю (на Mac Command вместо Ctrl). В полях ввода эти
+клавиши выделяют текст, но в пустом поле над списком чатов тоже меняют папку.
 
 Чаты, которые добавлены в папку по одному, Oblique читает сразу. Остальные
 берутся из загруженного списка, поэтому при открытой папке Oblique догружает его
@@ -426,8 +466,18 @@ Telegram Oblique сам читает папки ещё не больше дву�
 рядом с вкладками затем появляется кнопка «Повторить», а если нет, она видна
 сразу.
 
-Создавать и менять папки, переходить между ними сочетаниями клавиш и видеть
-на вкладке число непрочитанных пока нельзя.
+Число на вкладке показывает, сколько в ней непрочитанных чатов, а не сообщений.
+Архив в число на вкладке «Все чаты» не входит. Если уведомления отключены у всех
+этих чатов, у числа вместо цветного фона только контур. Пока об уведомлениях
+чата ничего не известно, он считается чатом с уведомлениями. Считаются только чаты, которые Oblique уже
+загрузил, и группы, которые ещё доступны. В режиме стримера числа остаются
+видны, как и названия папок.
+
+В «Настройки → Панели и анимация» можно считать только чаты с уведомлениями и
+скрыть вкладку «Все чаты», тогда вместо неё откроется первая папка. Обе настройки
+переносятся из MawGram.
+
+Создавать и менять папки пока нельзя.
 
 ## Контакты
 
@@ -657,14 +707,15 @@ Oblique этот файл не откроют. **Экспортировать н
 Оба варианта показывают состав файла перед сохранением. Файл не зашифрован.
 В него не входят аккаунты, переписка, адрес прокси и сохранённая коллекция.
 
-Для 222 настроек есть правила переноса. С интерфейсом связан 61 параметр, включая
+Для 222 настроек есть правила переноса. С интерфейсом связаны 63 параметра, включая
 режим, акцент имени, точный счётчик непрочитанных, форму и скругление аватара,
 некоторые размеры, прозрачность и параметры
 анимированных обоев. В разделе «Ввод и правки» можно убрать уголок сообщения.
 Тема, фон и время на снимке сообщений выбираются в окне снимка.
 Если вы переносили настройки в более старой версии Oblique, проверьте вручную
 уголок сообщения, параметры снимка, режим стримера, пружинное движение,
-остановку фона в неактивном окне и облегчённый фон. Старая версия могла сохранить их в журнале,
+остановку фона в неактивном окне, облегчённый фон, числа на папках и вкладку
+«Все чаты». Старая версия могла сохранить их в журнале,
 не применяя к оформлению. Экспорт записывает то, что действует сейчас. Чтобы применить
 сохранённые значения, нажмите «Откатить перенос» и откройте тот же файл ещё раз.
 
@@ -855,9 +906,40 @@ folder needs them. It is made of 10,000 chats at most. A line below the tabs
 says so, and also when some chats cannot be sorted yet or Telegram has not
 answered about some which the folder names. An open chat stays in a folder of
 unread chats until it is closed. After a refusal Oblique reads the folders at
-most two more times, then a button beside the tabs does. Folders cannot be
-created or edited here yet, and there are no unread counters on the tabs and no
-shortcuts between them.
+most two more times, then a button beside the tabs does. The number on a tab
+counts its unread chats, not messages, among those Oblique has loaded. The tab
+with all chats leaves the archive out. If all these chats are
+muted, the number has only an outline instead of a coloured fill. As long as nothing is known about the notifications of a chat, it
+counts as not muted. Groups which are no longer available do not count. The
+numbers stay visible in streamer mode, like the names of the folders. Under
+**Панели и анимация** in the settings you can leave muted chats out or hide the
+tab with all chats, then the first folder opens instead. Folders cannot be created or
+edited here yet. Ctrl+Shift+Down and Ctrl+Shift+Up (Command on a Mac) open the
+next and the previous one unless a text field has the focus. The empty field
+above the chats does not stop them.
+
+**Удалить…** in the menu of a message deletes it, whoever has written it and
+whatever kind it is. In a supergroup or a channel the messages of others need
+the right to delete them. Oblique first asks Telegram who can lose the message,
+and the question then says it. In a private chat or an ordinary group a box
+decides whether the other side loses it too. The box is there only if Telegram
+allows that, and it is ticked at first. In a chat with a bot the message only
+leaves your own history, and the bot has already got what you wrote.
+A supergroup or a channel loses it for everyone, and Saved Messages on all your
+devices. Of an album only the chosen message goes. A post whose payment has not
+arrived yet is not deleted here. **Удалить** works after half a second, and Enter
+right after the question has opened means no. If the window was stuck and it is
+unclear which button a click was meant for, nothing is deleted, the box may be
+unticked, and the question waits for a new answer. The question closes when the
+message changes, the window loses the focus, the screen is locked or the
+connection breaks. If the message has changed before the question could come,
+Oblique says so. It cannot be confirmed while streamer mode hides the chat or the
+text. The message stays on the screen until Telegram answers. Until then no other
+message can be deleted, the account cannot be changed, and a lock waits.
+Telegram does not tell whether the other side has really lost its copy, so
+Oblique warns if it may have stayed. After a break in the middle of the request
+the result is unknown. Oblique says so and does not repeat it. Several messages
+at once cannot be deleted yet, and none of this has been tried with real chats.
 
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as
@@ -915,7 +997,8 @@ Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
 because it would lose its look. The same goes for a message whose author has
 chosen the size or the address of the card of a site. Oblique shows no cards yet,
-so a message with a card of another site than its text can only be read.
+so a message with a card of another site than its text can only be read and
+deleted.
 
 An answer shows the name and one line of the message it answers above its text,
 or the part which the sender has quoted, in at most two lines. A click there, or
@@ -1148,7 +1231,7 @@ set or the current appearance, including manual edits. The new v3 display file
 is unencrypted. It excludes the account roster, network address, local history
 and separate presets. Older builds cannot read v3. Use separate test OS users
 across versions. Older readers may reject an overlay journal from this build.
-61 of the 222 typed preferences have runtime bindings. If you imported
+63 of the 222 typed preferences have runtime bindings. If you imported
 settings with an older build, check these manually. That build may have only
 recorded them:
 
@@ -1157,6 +1240,8 @@ recorded them:
 - streamer mode under **Безопасность сообщений**
 - spring motion, pausing the wallpaper in an inactive window and the light
   wallpaper mode
+- the numbers on the folders and the tab with all chats under **Панели и
+  анимация**
 
 An export writes what is in effect now. To apply the recorded values, choose
 **Откатить перенос** and open the same file again.
