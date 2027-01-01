@@ -209,6 +209,91 @@ fn stricter_continuation_removes_earlier_selection_without_crossing_namespaces()
 }
 
 #[test]
+fn live_negative_evidence_survives_future_pages_but_not_the_next_query() {
+    let mut m = model();
+    let req = search(&mut m, "чай");
+    let other = CHANNEL - 1;
+    let rows = vec![
+        found(1, 7),
+        found(CHANNEL, 7),
+        found(other, 7),
+        found(other, 8),
+        found(3, 10),
+    ];
+    answer(&mut m, req, rows, GlobalSearchEnd::More(next(3, 10)));
+    let chosen = (PeerId(other), MessageId(8));
+    m.open_found(chosen);
+    m.search_on();
+    let req = asked(&mut m).0;
+    m.ingest(
+        SCOPE,
+        Event::Deleted {
+            peer: None,
+            ids: vec![MessageId(7)],
+        },
+    );
+    m.ingest(
+        SCOPE,
+        Event::HistoryReset {
+            peer: Some(PeerId(CHANNEL)),
+        },
+    );
+    let mut strict = message(other, 8, "");
+    strict.extra.kind = Kind::Once {
+        of: Once::Photo,
+        gone: true,
+    };
+    m.ingest(SCOPE, Event::Message(strict));
+    let mut restricted = message(3, 10, "");
+    restricted.extra.kind = Kind::Unavailable;
+    m.ingest(SCOPE, Event::RecoveredMessage(restricted));
+    assert_eq!(keys(&m), [(other, 7)]);
+    assert_eq!(
+        (m.global_search.chosen, m.global_search.opening),
+        (None, None)
+    );
+    answer(
+        &mut m,
+        req,
+        vec![
+            found(1, 7),
+            found(2, 7),
+            found(CHANNEL, 7),
+            found(CHANNEL, 9),
+            found(other, 8),
+            found(3, 10),
+            found(other, 6),
+        ],
+        GlobalSearchEnd::Complete,
+    );
+    assert_eq!(keys(&m), [(other, 7), (other, 6)]);
+    m.open_found(chosen);
+    assert!(!m.global_search.opens());
+    let req = search(&mut m, "другой");
+    answer(
+        &mut m,
+        req,
+        vec![found(other, 8)],
+        GlobalSearchEnd::Complete,
+    );
+    assert_eq!(keys(&m), [(other, 8)]);
+}
+
+#[test]
+fn a_flood_of_distinct_deletions_invalidates_only_the_bounded_search() {
+    let mut m = model();
+    let req = search(&mut m, "чай");
+    let ids = (1..=MAX_NEGATIVES as i32 + 1)
+        .map(MessageId)
+        .collect::<Vec<_>>();
+    m.global_search.deleted(None, &ids);
+    assert!(m.global_search.negatives.is_empty());
+    assert!(matches!(m.global_search.stage, Stage::Outdated));
+    answer(&mut m, req, vec![found(1, 1)], GlobalSearchEnd::Complete);
+    assert!(keys(&m).is_empty() && m.auth == Auth::Authorized);
+}
+
+#[test]
 fn line_breaks_in_a_query_become_spaces_and_an_empty_one_is_not_sent() {
     let mut m = model();
     m.global_search.open();

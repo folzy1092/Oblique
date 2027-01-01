@@ -105,7 +105,6 @@ pub(crate) async fn page(
     if messages.len() > PAGE {
         return Err(Failure::Unsupported);
     }
-    chats::cache(wire, &users, &chats).await.map_err(apart)?;
     // Validate identities before projection drops MessageEmpty. If a row
     // cannot be addressed, even a previously shown result may be stale.
     let mut redactions = SearchRedactions::default();
@@ -125,6 +124,7 @@ pub(crate) async fn page(
             redactions.messages.push((peer, MessageId(id)));
         }
     }
+    chats::cache(wire, &users, &chats).await.map_err(apart)?;
     wire.keep_statuses(&users);
     names.learn(&users, &chats);
     let end = end(&messages, rate, after);

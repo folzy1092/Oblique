@@ -772,6 +772,26 @@ async fn the_answer_says_how_many_messages_there_are_if_telegram_knows() {
     }
 }
 
+/// A malformed result is not a cache admission path for unrelated peers.
+#[tokio::test]
+async fn a_nameless_result_teaches_no_access_hash() {
+    let bad = t::MessageEmpty {
+        id: 40,
+        peer_id: None,
+    }
+    .into();
+    let answer = page(vec![bad, posted(77, 9)], None, vec![channel(77, |_| ())]);
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(answer))])).await;
+    c.command(ask(1, None, &Arc::new(()))).await.unwrap();
+    let (_, rows, end) = found(events.try_recv().unwrap());
+    assert!(rows.is_empty() && end == End::Invalidated);
+    assert!(matches!(
+        chats::resolve(&c.wire, number(77)).await,
+        Err(Failure::UnknownPeer)
+    ));
+}
+
 /// The rows can outlive the connection, and so has the way to their chats.
 #[tokio::test]
 async fn a_found_chat_can_be_addressed_by_the_next_connection() {

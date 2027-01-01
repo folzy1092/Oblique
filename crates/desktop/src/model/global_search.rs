@@ -22,6 +22,18 @@ const LINE: usize = 84;
 
 pub(crate) type Key = (PeerId, MessageId);
 
+/// Account-wide deletions exclude channels, which number messages locally.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Negative {
+    Message(Key),
+    NonChannel(MessageId),
+    Peer(PeerId),
+}
+
+/// Live updates may arrive for unseen messages between any two pages. Over
+/// this budget invalidate the query rather than dropping its oldest negative.
+const MAX_NEGATIVES: usize = 1024;
+
 /// What the panel shows of a message.
 pub(crate) struct Row {
     pub key: Key,
@@ -65,9 +77,7 @@ pub(crate) struct Search {
     /// Where the pages have ended. A place which comes again leads in a circle.
     ends: Vec<Cursor>,
     pub(crate) rows: Vec<Row>,
-    // Scoped to the submitted query; at most MAX_PAGES bounded reply pages.
-    removed: HashSet<Key>,
-    revoked: HashSet<PeerId>,
+    negatives: HashSet<Negative>,
     /// Telegram has found more than what stands here.
     pub(crate) hidden: bool,
     /// How many messages there are, as Telegram has said it with the last page.
@@ -230,13 +240,50 @@ impl Search {
         self.opening.take_if(|key| key.0 == peer)
     }
 
+    fn paging(&self) -> bool {
+        matches!(self.stage, Stage::Waits { .. } | Stage::More(_)) || self.can_retry()
+    }
+
+    fn invalidate(&mut self) {
+        self.remove(|_| true);
+        self.ends.clear();
+        self.negatives.clear();
+        self.led = None;
+        self.count = None;
+        self.hidden = true;
+        self.stage = Stage::Outdated;
+    }
+
+    fn remember(&mut self, negative: Negative) -> bool {
+        if self.paging() && !self.negatives.contains(&negative) {
+            if self.negatives.len() == MAX_NEGATIVES {
+                self.invalidate();
+                return false;
+            }
+            self.negatives.insert(negative);
+        }
+        true
+    }
+
+    fn denied(&self, key: Key) -> bool {
+        self.negatives.contains(&Negative::Message(key))
+            || self.negatives.contains(&Negative::Peer(key.0))
+            || (key.0.0 > -1_000_000_000_000
+                && self.negatives.contains(&Negative::NonChannel(key.1)))
+    }
+
     /// Only a found message has a title here. A row which is shown keeps its
     /// place, also when the next page brings it again.
     fn put(&mut self, title: Option<String>, message: &Message) {
         let key = (message.peer, message.id);
         let place = self.rows.iter().position(|row| row.key == key);
-        if self.removed.contains(&key) || self.revoked.contains(&key.0) || closed(message) {
-            self.remove(|row| row == key);
+        if closed(message) {
+            if self.remember(Negative::Message(key)) {
+                self.hidden |= place.is_some() || title.is_some();
+                self.remove(|row| row == key);
+            }
+        } else if self.denied(key) {
+            self.hidden |= title.is_some();
         } else if let Some(place) = place {
             let row = &mut self.rows[place];
             let who = std::mem::replace(&mut row.head, message.head()).who;
@@ -263,6 +310,9 @@ impl Search {
 
     /// Nothing more of this chat can be shown.
     pub(super) fn forget(&mut self, peer: PeerId) {
+        if !self.remember(Negative::Peer(peer)) {
+            return;
+        }
         let before = self.rows.len();
         self.remove(|(chat, _)| chat == peer);
         self.hidden |= self.rows.len() < before;
@@ -291,6 +341,15 @@ impl Search {
     /// Without a chat the numbers are those of the account, and channels count
     /// for themselves.
     pub(super) fn deleted(&mut self, peer: Option<PeerId>, ids: &[MessageId]) {
+        if self.paging() {
+            for id in ids {
+                let negative =
+                    peer.map_or(Negative::NonChannel(*id), |p| Negative::Message((p, *id)));
+                if !self.remember(negative) {
+                    return;
+                }
+            }
+        }
         self.remove(|(chat, id)| {
             peer.map_or(chat.0 > -1_000_000_000_000, |peer| peer == chat) && ids.contains(&id)
         });
@@ -302,10 +361,10 @@ impl Search {
         match event {
             Event::Message(m) | Event::RecoveredMessage(m) => self.put(None, m),
             Event::HistoryReset { peer: Some(peer) } => self.forget(*peer),
-            Event::HistoryReset { peer: None } if !self.rows.is_empty() => {
-                self.remove(|_| true);
-                // A page on its way would only bring the rest.
-                self.stage = Stage::Outdated;
+            Event::HistoryReset { peer: None }
+                if !self.rows.is_empty() || !self.ends.is_empty() =>
+            {
+                self.invalidate();
             }
             _ => (),
         }
@@ -375,21 +434,26 @@ impl Model {
             return;
         }
         if end == GlobalSearchEnd::Invalidated {
-            search.remove(|_| true);
-            search.ends.clear();
-            search.count = None;
-            search.hidden = true;
-            search.stage = Stage::Outdated;
+            search.invalidate();
             return;
         }
         // Apply negatives atomically before projecting any sibling (or newer
         // page) into the list. Never invalidate a different active request.
         search
             .remove(|key| redactions.peers.contains(&key.0) || redactions.messages.contains(&key));
-        search.removed.extend(redactions.messages);
-        search.revoked.extend(redactions.peers);
+        let mut negatives = redactions
+            .messages
+            .into_iter()
+            .map(Negative::Message)
+            .chain(redactions.peers.into_iter().map(Negative::Peer));
+        if !negatives.all(|negative| search.remember(negative)) {
+            return;
+        }
         for FoundMessage { title, message } in found {
             search.put(Some(title), &message);
+            if matches!(search.stage, Stage::Outdated) {
+                return;
+            }
         }
         search.hidden |= hidden;
         search.count = count;
@@ -420,6 +484,11 @@ impl Model {
 
     /// Show a found message in its chat. Opening it marks nothing as read.
     pub(crate) fn open_found(&mut self, key: Key) {
+        let search = &self.global_search;
+        if search.denied(key) || (matches!(search.stage, Stage::Outdated) && search.rows.is_empty())
+        {
+            return;
+        }
         let (peer, id) = key;
         self.global_search.chosen = Some(key);
         if self.dialog(peer).is_some() {
