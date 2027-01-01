@@ -301,7 +301,11 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     };
     // In particular, Option+Up/Down moves by paragraph on macOS. Keep
     // folder navigation and selection chords out of every text editor,
-    // including the dialog filter and the message search.
+    // including the dialog filter and the message search. An empty filter has
+    // no text to select, and the keys which open the list put the focus there.
+    let idle = matches!(action, Action::Tab { .. })
+        && focus == Some(list_id(m.scope))
+        && m.filter.is_empty();
     if matches!(
         action,
         Action::Previous
@@ -313,6 +317,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
             | Action::Pinned(_)
     ) && focus.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
         && m.lent_focus.is_none()
+        && !idle
     {
         return None;
     }

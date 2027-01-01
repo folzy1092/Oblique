@@ -902,8 +902,9 @@ impl Model {
         if !next {
             ids.reverse();
         }
-        let after = ids.into_iter().skip_while(|&id| Some(id) != open).nth(1);
-        if let Some(id) = after.filter(|&id| Some(id) != hidden) {
+        // With Premium the tab of all chats can stand between the folders.
+        let mut after = ids.into_iter().skip_while(|&id| Some(id) != open).skip(1);
+        if let Some(id) = after.find(|&id| Some(id) != hidden) {
             self.folder_action(Action::Choose(self.scope, id));
         }
     }

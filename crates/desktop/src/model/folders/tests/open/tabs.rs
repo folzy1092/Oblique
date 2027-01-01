@@ -460,17 +460,18 @@ fn a_tab_has_the_number_of_its_unread_chats() {
     assert_eq!(tabs(&mut screen, &mut m), one);
 }
 
-/// The fill of the number on the first tab.
-fn fill(out: &FullOutput) -> Option<eframe::egui::Color32> {
+/// The fill and the line of the number on the first tab.
+fn pill(out: &FullOutput) -> Option<[eframe::egui::Color32; 2]> {
     let pill = |shape: &eframe::egui::epaint::ClippedShape| match &shape.shape {
-        Shape::Rect(rect) if rect.rect.height() == 18. => Some(rect.fill),
+        Shape::Rect(rect) if rect.rect.height() == 18. => Some([rect.fill, rect.stroke.color]),
         _ => None,
     };
     out.shapes.iter().find_map(pill)
 }
 
 #[test]
-fn a_number_is_grey_until_one_of_its_chats_gets_the_sound_back() {
+fn a_number_has_no_fill_until_one_of_its_chats_gets_the_sound_back() {
+    const NONE: eframe::egui::Color32 = eframe::egui::Color32::TRANSPARENT;
     let mut m = people(3);
     for id in [1, 2] {
         let end = UnixTime::new(1_000 + 100 * id).unwrap();
@@ -483,7 +484,12 @@ fn a_number_is_grey_until_one_of_its_chats_gets_the_sound_back() {
     let mut screen = Screen::new();
     let p = screen.s.theme.palette(false);
     let out = screen.settle(&mut m);
-    assert_eq!(fill(&out), Some(p.muted));
+    // The open tab has a fill of its own.
+    assert_eq!(pill(&out), Some([NONE, p.text]));
+    m.folder_action(Action::Choose(SCOPE, TabId::Folder(2)));
+    let out = screen.settle(&mut m);
+    assert_eq!(pill(&out), Some([NONE, p.muted]));
+    m.folder_action(Action::Choose(SCOPE, TabId::All));
     screen.s.theme.loud_folders = true;
     assert_eq!(tabs(&mut screen, &mut m)[0], "Все чаты");
     // No event tells this, only the time.
@@ -494,7 +500,7 @@ fn a_number_is_grey_until_one_of_its_chats_gets_the_sound_back() {
     );
     screen.s.theme.loud_folders = false;
     let out = screen.settle(&mut m);
-    assert_eq!(fill(&out), Some(p.primary));
+    assert_eq!(pill(&out), Some([p.primary, NONE]));
     assert_eq!(
         tabs(&mut screen, &mut m)[0],
         "Все чаты, 2 непрочитанных чата"
@@ -587,10 +593,31 @@ fn the_keyboard_goes_from_one_folder_to_the_next() {
     screen.ctx.memory_mut(|mem| mem.request_focus(field));
     assert_eq!(go(&mut screen, &mut m, DOWN), (TabId::All, chat));
     screen.ctx.memory_mut(|mem| mem.surrender_focus(field));
+    // But the filter of the list has none as long as it is empty.
+    let field = crate::chat_keys::list_id(SCOPE);
+    screen.ctx.memory_mut(|mem| mem.request_focus(field));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (work, chat));
+    m.filter = "чат".into();
+    assert_eq!(go(&mut screen, &mut m, DOWN), (work, chat));
+    m.filter.clear();
+    assert!(screen.ctx.memory(|mem| mem.has_focus(field)));
+    screen.ctx.memory_mut(|mem| mem.surrender_focus(field));
     // From the archive it goes on to the first folder.
     m.select_folder(true);
     assert_eq!(go(&mut screen, &mut m, DOWN), (work, None));
     assert!(!m.archived);
+
+    // With Premium the tab of all chats can stand anywhere, hidden or not.
+    for place in 0..3 {
+        m.ingest(SCOPE, Event::FoldersInvalidated);
+        let ticket = asked(&mut m, Instant::now()).unwrap();
+        answer(&mut m, ticket, Ok(lab_all_at(lab_folders(&folders), place)));
+        screen.s.theme.hide_all_chats = true;
+        m.folder_action(Action::Choose(SCOPE, work));
+        screen.settle(&mut m);
+        let steps = [DOWN, DOWN, UP, UP].map(|key| go(&mut screen, &mut m, key).0);
+        assert_eq!(steps, [friends, friends, work, work], "{place}");
+    }
 }
 
 /// Nothing of this comes as an event.

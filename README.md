@@ -449,7 +449,8 @@ Oblique хранит загруженные фотографии только в
 в папке чаты стоят первыми, поиск и фильтр над списком действуют внутри
 открытой папки. Полоса вкладок прокручивается колесом мыши. С клавиатуры
 вкладку выбирают клавишей Tab и открывают клавишей Enter, а Ctrl+Shift+↓ и
-Ctrl+Shift+↑ вне полей ввода открывают соседнюю (на Mac Command вместо Ctrl).
+Ctrl+Shift+↑ открывают соседнюю (на Mac Command вместо Ctrl). В полях ввода эти
+клавиши выделяют текст, но в пустом поле над списком чатов тоже меняют папку.
 
 Чаты, которые добавлены в папку по одному, Oblique читает сразу. Остальные
 берутся из загруженного списка, поэтому при открытой папке Oblique догружает его
@@ -465,9 +466,9 @@ Telegram Oblique сам читает папки ещё не больше дву�
 сразу.
 
 Число на вкладке показывает, сколько в ней непрочитанных чатов, а не сообщений.
-Архив в число на вкладке «Все чаты» не входит. Число серое, если уведомления
-отключены у всех этих чатов. Пока об уведомлениях чата ничего не известно, он
-считается чатом с уведомлениями. Считаются только чаты, которые Oblique уже
+Архив в число на вкладке «Все чаты» не входит. Если уведомления отключены у всех
+этих чатов, у числа вместо цветного фона только контур. Пока об уведомлениях
+чата ничего не известно, он считается чатом с уведомлениями. Считаются только чаты, которые Oblique уже
 загрузил, и группы, которые ещё доступны. В режиме стримера числа остаются
 видны, как и названия папок.
 
@@ -906,14 +907,15 @@ answered about some which the folder names. An open chat stays in a folder of
 unread chats until it is closed. After a refusal Oblique reads the folders at
 most two more times, then a button beside the tabs does. The number on a tab
 counts its unread chats, not messages, among those Oblique has loaded. The tab
-with all chats leaves the archive out. The number is grey if all these chats
-are muted. As long as nothing is known about the notifications of a chat, it
+with all chats leaves the archive out. If all these chats are
+muted, the number has only an outline instead of a coloured fill. As long as nothing is known about the notifications of a chat, it
 counts as not muted. Groups which are no longer available do not count. The
 numbers stay visible in streamer mode, like the names of the folders. Under
 **Панели и анимация** in the settings you can leave muted chats out or hide the
 tab with all chats, then the first folder opens instead. Folders cannot be created or
 edited here yet. Ctrl+Shift+Down and Ctrl+Shift+Up (Command on a Mac) open the
-next and the previous one unless a text field has the focus.
+next and the previous one unless a text field has the focus. The empty field
+above the chats does not stop them.
 
 **Удалить…** in the menu of a message deletes it, whoever has written it and
 whatever kind it is. In a supergroup or a channel the messages of others need

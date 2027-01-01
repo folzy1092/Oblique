@@ -1075,6 +1075,15 @@ pub fn lab_moved_to_front(mut folders: FolderSet, id: i32) -> FolderSet {
     folders
 }
 
+/// The same folders with the tab of all chats behind so many of them, as an
+/// account with Premium can have it.
+#[cfg(feature = "lab")]
+pub fn lab_all_at(mut folders: FolderSet, place: usize) -> FolderSet {
+    let all = folders.tabs.remove(0);
+    folders.tabs.insert(place, all);
+    folders
+}
+
 #[cfg(feature = "lab")]
 pub fn lab_ordered_folder(pins: &[PeerId]) -> FolderSet {
     lab_folders(&[("Тестовая папка", pins, Rules::default())])

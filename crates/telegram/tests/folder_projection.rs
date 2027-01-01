@@ -668,6 +668,9 @@ fn lab_ordered_fixture_is_scoped_and_keeps_pin_order() {
     let tabs = lab_moved_to_front(lab_folders(&all), 3);
     let tabs: Vec<_> = tabs.tabs().iter().map(Tab::id).collect();
     assert_eq!(tabs, [TabId::All, TabId::Folder(3), TabId::Folder(2)]);
+    let tabs = lab_all_at(lab_folders(&all), 1);
+    let tabs: Vec<_> = tabs.tabs().iter().map(Tab::id).collect();
+    assert_eq!(tabs, [TabId::Folder(2), TabId::All, TabId::Folder(3)]);
 }
 
 #[test]
@@ -851,9 +854,10 @@ fn a_tab_counts_only_the_chats_it_has_for_certain() {
         book.count(home, &chats, 4),
         [count(3, 1), count(3, 1), count(1, 0)]
     );
+    // The chat which the last folder names is not among the first ones.
     assert_eq!(
         book.count(home, &chats, 1),
-        [count(3, 1), count(1, 0), count(1, 0)]
+        [count(3, 1), count(1, 0), count(0, 0)]
     );
     assert_eq!(book.count(home, &[], 0), [Count::default(); 3]);
     // The account was changed.

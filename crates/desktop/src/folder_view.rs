@@ -8,8 +8,8 @@ use crate::model::folders::Plan;
 use crate::theme::{Palette, Theme};
 use crate::unread_badge::{UnreadBadge, badge, is_unread};
 use eframe::egui::{
-    Align, Atom, FontId, Id, Layout, Response, Role, ScrollArea, Ui, UiBuilder, WidgetInfo,
-    scroll_area::ScrollBarVisibility, style::ScrollAnimation, vec2,
+    Align, Atom, FontId, Id, Layout, Response, Role, ScrollArea, Stroke, StrokeKind, Ui, UiBuilder,
+    WidgetInfo, scroll_area::ScrollBarVisibility, style::ScrollAnimation, vec2,
 };
 use oblique_telegram::dialog_mute::{DialogMute, MuteState, UnixTime};
 use oblique_telegram::folder_projection::{
@@ -530,8 +530,9 @@ fn strip(
     .inner
 }
 
-/// A tab with the number of its unread chats. As in MawGram (window/
-/// window_filters_menu.cpp, prepareButton) it is grey if all are muted.
+/// A tab with the number of its unread chats. MawGram (window/
+/// window_filters_menu.cpp, prepareButton) makes it grey if all are muted. Here
+/// it also loses its fill, because the accent of a theme can look grey, too.
 fn label(
     ui: &mut Ui,
     chosen: bool,
@@ -545,16 +546,24 @@ fn label(
     let UnreadBadge::Count(number) = badge(chats, None, theme.disable_number_rounding) else {
         return ui.selectable_label(chosen, title);
     };
-    let (fill, text) = match quiet {
-        true => (p.muted, p.surface),
-        false => (p.primary, p.on_primary),
+    let text = match quiet {
+        // On the fill of the open tab grey would be harder to read.
+        true if chosen => p.text,
+        true => p.muted,
+        false => p.on_primary,
     };
     let font = FontId::proportional(12.);
     let number = ui.painter().layout_no_wrap(number, font, text);
     let size = vec2((number.size().x + 10.).max(18.), 18.);
     let pill = Atom::paint(size, move |ui, place| {
         let at = place.rect.center() - number.size() * 0.5;
-        ui.painter().rect_filled(place.rect, 9, fill);
+        if quiet {
+            let line = Stroke::new(1., text);
+            let inside = StrokeKind::Inside;
+            ui.painter().rect_stroke(place.rect, 9, line, inside);
+        } else {
+            ui.painter().rect_filled(place.rect, 9, p.primary);
+        }
         ui.painter().galley(at, number.clone(), text);
     });
     let response = ui.selectable_label(chosen, (title, pill));
