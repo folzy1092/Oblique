@@ -54,6 +54,23 @@ pub(crate) struct Routes {
     pub(crate) engine: Route,
 }
 
+impl Routes {
+    /// A typed adapter may only take the original role pair from one live
+    /// queue. Reject mixed or exchanged routes before it is constructed.
+    pub(crate) fn validated(self) -> Result<Self, Error> {
+        if !matches!(self.peer.source, Side::Peer)
+            || !matches!(self.engine.source, Side::Engine)
+            || !Weak::ptr_eq(&self.peer.owner, &self.engine.owner)
+        {
+            return Err(Error::Foreign);
+        }
+        if self.peer.owner.strong_count() == 0 {
+            return Err(Error::Closed);
+        }
+        Ok(self)
+    }
+}
+
 /// Trusted adapter observation, freshly bound to authenticated participants.
 /// Serial numbers are independent per route; a duplicate callback cannot
 /// replay a previously admitted message. Equal bytes at a new serial ARE a
@@ -129,7 +146,8 @@ impl Signalling {
         let routes = Routes {
             peer: route(Side::Peer),
             engine: route(Side::Engine),
-        };
+        }
+        .validated()?;
         Ok((
             Self {
                 token: Some(token),
