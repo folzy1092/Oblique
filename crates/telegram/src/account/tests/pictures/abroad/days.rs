@@ -110,6 +110,37 @@ async fn at_most_three_authorizations_are_made_in_a_day() {
     assert!(town.count(4, Import) <= 9);
 }
 
+/// The person wants each of them, in one run of the program.
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_ends_the_count_of_authorizations() {
+    let town = Town::new(|_, _, _| None);
+    let guest = Guest::new(&Default::default(), &town).await;
+    for login in 1..=5 {
+        assert_eq!(guest.load(4).await, None);
+        assert_eq!(town.count(4, Import), login);
+        guest.guests.sign_out().await;
+        // The next session begins without keys.
+        guest.session.forget_key(4);
+        guest.guests.attach(None);
+        guest.guests.attach(Some(guest.courier.clone()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_forgets_refusals_but_no_demanded_wait() {
+    for (step, failure, stays) in [
+        (Import, Failure::Denied, false),
+        (Export, Failure::FloodWait(600), true),
+    ] {
+        let town = Town::new(move |_, did, _| (did == step).then(|| fails(failure)).flatten());
+        let guest = Guest::new(&Default::default(), &town).await;
+        assert!(guest.guests.enter(4, &Cell::new(false)).await.is_err());
+        assert!(guest.guests.shut(4).is_some());
+        guest.guests.sign_out().await;
+        assert_eq!(guest.guests.shut(4).is_some(), stays, "{step:?}");
+    }
+}
+
 /// Another person must never be shown as this one, whatever Telegram says.
 #[tokio::test(start_paused = true)]
 async fn an_authorization_of_somebody_else_is_thrown_away() {

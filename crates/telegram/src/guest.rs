@@ -308,6 +308,12 @@ impl Guests {
             }
         });
         let _ = timeout(LEAVE, everywhere).await;
+        // Whoever signs in again wants new authorizations. Only a wait which
+        // Telegram demands is still true.
+        for known in self.known.borrow_mut().values_mut() {
+            known.spent.clear();
+            known.refused = known.refused.filter(|shut| shut.demanded);
+        }
     }
 
     fn place(&self, dc: i32) -> Option<(Courier, Rc<Mutex<Place>>)> {
