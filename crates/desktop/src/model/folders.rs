@@ -465,7 +465,8 @@ impl Model {
     pub(super) fn request_folders_at(&mut self, now: Instant) {
         // One request at a time. A change in the meantime needs one more.
         if self.auth != Auth::Authorized
-            || self.dialogs.is_empty() && self.pages[0] != DialogPage::End
+            || (self.dialogs.is_empty() && !self.global_search.opens())
+                && self.pages[0] != DialogPage::End
             || self.folders.book.loading(self.scope)
         {
             return;

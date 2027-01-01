@@ -113,6 +113,11 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
     if !m.global_search.is_open() {
         return false;
     }
+    // A chat has stood in its place, and the keys go on here.
+    let (shown, pass) = (Id::unique("search-shown"), ui.ctx().cumulative_pass_nr());
+    let before = ui.data_mut(|data| std::mem::replace(data.get_temp_mut_or(shown, pass), pass));
+    let free = m.primary.is_none() && ui.memory(|memory| memory.focused().is_none());
+    m.global_search.focus |= before + 1 < pass && free;
     let typing = ui.memory(|memory| memory.has_focus(query_id()));
     let press = |key| typing.then(|| take(ui, key)).flatten();
     let (down, up) = (press(Key::ArrowDown), press(Key::ArrowUp));
@@ -122,7 +127,7 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
     let archive = m.archived;
     let waits = m.offline();
     let search = &mut m.global_search;
-    p.panel_frame(9).corner_radius(12).show(ui, |ui| {
+    let frame = p.panel_frame(9).corner_radius(12).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Поиск по сообщениям").strong().color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -165,6 +170,12 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
             });
         });
     });
+    // The second click of the one which has opened it takes the cursor away.
+    let twice = |i: &egui::InputState| {
+        i.pointer
+            .button_double_clicked(egui::PointerButton::Primary)
+    };
+    search.focus |= frame.response.contains_pointer() && ui.input(twice);
     if close {
         dismiss(m);
         ui.ctx().request_repaint();
@@ -250,9 +261,12 @@ fn results(
                         node.set_active_descendant(row);
                     });
                 }
-                // Rows can move between the press and the release.
+                // Rows can move between the press and the release. They also
+                // come where "Ещё сообщения" has been pressed a moment ago.
                 let pointer = response.clicked_by(egui::PointerButton::Primary);
+                let again = response.double_clicked() || response.triple_clicked();
                 if response.clicked()
+                    && !again
                     && (!pointer || pointer_released_here(&response, egui::PointerButton::Primary))
                 {
                     picked = Some(row.key);

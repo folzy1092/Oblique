@@ -837,3 +837,204 @@ fn the_stand_answers_from_what_is_loaded() {
     let rows = &lab.app.model.global_search.rows;
     assert!(rows.iter().any(|found| found.key == (CHAT, row.id)));
 }
+
+/// What the second click of a double one meets, and what a group leaves behind
+/// when it has become a supergroup.
+mod again {
+    use super::*;
+    use tg::GroupInfo;
+
+    fn place(lab: &mut Lab, label: &str) -> Pos2 {
+        lab.draw(vec![]);
+        let out = lab.draw(vec![]);
+        let text = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => {
+                Some(crate::text_layout_bounds(t).center())
+            }
+            _ => None,
+        });
+        text.expect("a button with this name")
+    }
+
+    /// Quick clicks at one place, with something between two of them.
+    fn clicks(lab: &mut Lab, pos: Pos2, n: usize, between: impl Fn(&mut Lab)) {
+        for i in 0..n {
+            if i > 0 {
+                between(lab);
+                lab.draw(vec![]);
+                lab.draw(vec![]);
+            }
+            for pressed in [true, false] {
+                lab.draw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+        lab.draw(vec![]);
+        lab.draw(vec![]);
+    }
+
+    const DRAFT: &str = "неготовое письмо";
+
+    /// A narrow window full of chats or of results, and words in every chat.
+    fn drafted(rows: bool, size: egui::Vec2) -> (tempfile::TempDir, Lab) {
+        let (dir, mut lab) = fixture();
+        crate::model::fixture::load(&mut lab.app.model, 12, 10);
+        lab.app.model.offline_fixture = false;
+        lab.viewport = size;
+        let peers: Vec<_> = lab.app.model.dialogs.iter().map(|d| d.peer).collect();
+        let ctx = lab.ctx.clone();
+        for peer in peers {
+            lab.app.model.open(peer);
+            lab.app.model.update_composer(&ctx, peer, DRAFT.into());
+        }
+        lab.app.model.primary = None;
+        lab.app.model.secondary = None;
+        lab.app.model.take_focus = None;
+        lab.app.model.commands.clear();
+        if rows {
+            ask(&mut lab, "чай");
+            let rows = (1..=20)
+                .map(|n| found(1, n, &format!("чай №{n}.")))
+                .collect();
+            answer(&mut lab, rows, End::Complete);
+        }
+        lab.draw(vec![]);
+        lab.draw(vec![]);
+        (dir, lab)
+    }
+
+    #[test]
+    fn a_double_click_which_opens_a_chat_sends_no_draft() {
+        for rows in [true, false] {
+            for size in [vec2(360., 480.), vec2(600., 800.), vec2(780., 900.)] {
+                let sender = {
+                    let (_dir, mut lab) = drafted(rows, size);
+                    lab.app.model.open(CHAT);
+                    lab.ctx.enable_accesskit();
+                    lab.draw(vec![]);
+                    let out = lab.draw(vec![]);
+                    let update = out.platform_output.accesskit_update.unwrap();
+                    let mut nodes = update.nodes.iter().map(|(_, node)| node);
+                    let node = nodes.find(|node| node.label() == Some("Отправить"));
+                    let bounds = node.unwrap().bounds().unwrap();
+                    let middle = egui::pos2(
+                        (bounds.x0 + bounds.x1) as f32 / 2.,
+                        (bounds.y0 + bounds.y1) as f32 / 2.,
+                    );
+                    // One click there sends, so the place is the right one.
+                    clicks(&mut lab, middle, 1, |_| ());
+                    assert!(lab.app.model.composer(CHAT).is_empty());
+                    middle
+                };
+                let (_dir, mut lab) = drafted(rows, size);
+                clicks(&mut lab, sender, 2, |_| ());
+                let peer = lab.app.model.primary.expect("the first click opens a chat");
+                assert_eq!(lab.app.model.composer(peer), DRAFT, "{rows} {size:?}");
+                assert!(lab.app.model.pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_click_on_more_opens_no_result() {
+        let (_dir, mut lab) = fixture();
+        ask(&mut lab, "чай");
+        let rows = vec![found(1, 3, "первый чай"), found(1, 4, "второй чай")];
+        answer(&mut lab, rows, more());
+        let before = lab.app.model.primary;
+        let pos = place(&mut lab, "Ещё сообщения");
+        clicks(&mut lab, pos, 2, |lab| {
+            let rows = (10..20)
+                .map(|n| found(2, n, &format!("чай №{n}")))
+                .collect();
+            answer(lab, rows, End::Complete);
+        });
+        assert_eq!(lab.app.model.primary, before);
+    }
+
+    #[test]
+    fn a_double_click_on_close_opens_no_menu() {
+        for size in [vec2(1340., 950.), vec2(600., 800.), vec2(360., 480.)] {
+            let (_dir, mut lab) = results();
+            lab.viewport = size;
+            if size.x < 790. {
+                lab.app.model.primary = None;
+            }
+            let pos = place(&mut lab, "Закрыть");
+            clicks(&mut lab, pos, 2, |_| ());
+            assert!(!lab.app.model.global_search.is_open());
+            assert!(!egui::Popup::is_any_open(&lab.ctx), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn a_double_click_which_opens_the_search_leaves_the_cursor_in_it() {
+        for size in [vec2(1340., 950.), vec2(360., 480.)] {
+            let (_dir, mut lab) = fixture();
+            lab.viewport = size;
+            if size.x < 790. {
+                lab.app.model.primary = None;
+            }
+            let pos = place(&mut lab, BUTTON);
+            clicks(&mut lab, pos, 2, |_| ());
+            assert!(lab.app.model.global_search.is_open());
+            assert!(typing(&lab), "{size:?}");
+        }
+    }
+
+    /// From the result into its chat and back, again and again.
+    #[test]
+    fn the_keyboard_alone_goes_back_to_the_results_of_a_narrow_window() {
+        let (_dir, mut lab) = results();
+        lab.viewport = vec2(360., 480.);
+        lab.app.model.primary = None;
+        lab.draw(vec![]);
+        // The chats of the first two rows are in the list.
+        for _ in 0..2 {
+            assert!(typing(&lab));
+            plain(&mut lab, Key::ArrowDown);
+            plain(&mut lab, Key::Enter);
+            assert!(lab.app.model.primary.is_some());
+            for _ in 0..3 {
+                if lab.app.model.primary.is_some() {
+                    plain(&mut lab, Key::Escape);
+                }
+            }
+            assert!(lab.app.model.primary.is_none());
+            lab.draw(vec![]);
+        }
+    }
+
+    /// Nobody can read it there any more, so no number speaks of it.
+    #[test]
+    fn a_group_which_has_moved_is_neither_counted_nor_in_the_quick_bar() {
+        let (_dir, mut lab) = fixture();
+        lab.app.settings.quick = true;
+        lab.app.settings.theme.quick_names = true;
+        let peer = PeerId(3);
+        for dialog in &mut lab.app.model.dialogs {
+            dialog.unread = 0;
+            dialog.unread_mark = Some(false);
+        }
+        let i = lab.app.model.indices[&peer];
+        lab.app.model.dialogs[i].unread = 7;
+        let title = lab.app.model.dialogs[i].title.clone();
+        let now = tg::dialog_mute::UnixTime::new(1_800_000_000).unwrap();
+        for (group, count) in [(GroupInfo::Partial, 7), (GroupInfo::Migrated, 0)] {
+            lab.app.model.dialogs[i].group = Some(GroupInfo::Partial.into());
+            let scope = lab.app.model.scope;
+            let news = vec![(peer, group.into())];
+            lab.app.model.ingest(scope, tg::Event::Groups(news));
+            assert_eq!(lab.app.model.unread_total(now, true).0, count);
+            let seen = labels(&mut lab).iter().any(|l| l.contains(&title));
+            assert_eq!(seen, count > 0);
+        }
+    }
+}

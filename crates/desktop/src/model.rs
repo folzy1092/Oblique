@@ -1964,14 +1964,17 @@ impl Model {
             }
             | Event::Answered {
                 result: Err(error), ..
-            } if self.auth == Auth::Offline
-                && matches!(
-                    error,
-                    Failure::Revoked
-                        | Failure::ConflictingSession
-                        | Failure::Credentials
-                        | Failure::Vault(_)
-                ) =>
+            }
+            | Event::SearchFailed { error, .. }
+            | Event::GlobalSearchFailed { error, .. }
+                if self.auth == Auth::Offline
+                    && matches!(
+                        error,
+                        Failure::Revoked
+                            | Failure::ConflictingSession
+                            | Failure::Credentials
+                            | Failure::Vault(_)
+                    ) =>
             {
                 self.network_error(error)
             }

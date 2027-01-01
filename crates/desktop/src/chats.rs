@@ -2502,7 +2502,9 @@ fn pane(
                     } else {
                         "Отправить"
                     };
-                    if icon(ui, Glyph::Send, action, false, p).clicked() {
+                    // In a narrow window a chat opens below the pointer. The
+                    // second click of a double one must not send its draft.
+                    if question::pressed(&icon(ui, Glyph::Send, action, false, p)) {
                         m.request_send(peer);
                     }
                 });
@@ -2648,7 +2650,8 @@ pub fn render(
                 let mut pick = None;
                 ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for d in m.dialogs.iter().filter(|d| !d.archived).take(10) {
+                        let listed = m.dialogs.iter().filter(|d| !d.archived && !m.moved(d.peer));
+                        for d in listed.take(10) {
                             let hide = p.streamer.list(d.peer, d.group.as_deref());
                             let title = if hide.name {
                                 streamer::HIDDEN.to_owned()

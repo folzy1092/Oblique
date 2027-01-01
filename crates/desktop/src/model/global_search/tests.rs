@@ -865,3 +865,57 @@ fn another_folder_and_the_end_of_the_connection_close_the_search() {
     );
     assert_eq!(keys(&m), [(1, 3)]);
 }
+
+/// The worker tells the end of the connection before its reason.
+#[test]
+fn a_session_which_has_ended_is_named_when_a_search_learns_it() {
+    for error in [Failure::Revoked, Failure::ConflictingSession] {
+        for inside in [false, true] {
+            let mut m = model();
+            let request = search(&mut m, "чай");
+            m.ingest(SCOPE, Event::Auth(Auth::Offline));
+            assert!(m.notice.is_none());
+            let peer = PeerId(1);
+            m.ingest(
+                SCOPE,
+                match inside {
+                    false => Event::GlobalSearchFailed { request, error },
+                    true => Event::SearchFailed {
+                        peer,
+                        request,
+                        error,
+                    },
+                },
+            );
+            assert!(m.notice.is_some(), "{error:?} {inside}");
+        }
+    }
+}
+
+/// The list can still be on its way, or its first page has failed.
+#[test]
+fn a_result_asks_for_its_chat_also_without_the_list() {
+    for failed in [false, true] {
+        let mut m = Model::new(SCOPE);
+        m.ingest(SCOPE, Event::Auth(Auth::Authorized));
+        let request = search(&mut m, "чай");
+        answer(
+            &mut m,
+            request,
+            vec![found(2, 7)],
+            GlobalSearchEnd::Complete,
+        );
+        if failed {
+            let refused = Event::DialogsFailed {
+                archived: false,
+                error: Failure::Server,
+            };
+            m.ingest(SCOPE, refused);
+        }
+        let later = Instant::now() + Duration::from_secs(600);
+        assert!(chats_asked(&mut m, later).is_none());
+        m.open_found((PeerId(2), MessageId(7)));
+        assert!(m.global_search.opens());
+        assert!(chats_asked(&mut m, later).is_some(), "{failed}");
+    }
+}
