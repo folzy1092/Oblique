@@ -27,6 +27,7 @@ use crate::{
     Record, Vault,
 };
 
+mod bot_callback;
 mod call_decline;
 mod channel_updates;
 mod chat_removal;
@@ -118,6 +119,7 @@ impl ReadBarrier {
             Command::InspectReaction { peer, .. } | Command::React { peer, .. } => {
                 Some((*peer, false))
             }
+            Command::PressBotCallback { intent, .. } => Some((intent.key().peer, false)),
             Command::InspectCloudDraft { request, .. }
             | Command::SaveCloudDraft { request, .. } => Some((request.current.key.peer, false)),
             Command::OpenModeration { target, .. } => Some((target.peer, false)),
@@ -169,6 +171,7 @@ struct Connected<'a> {
     presence: crate::profile::Loaded,
     self_profile_editor: self_profile_edit::Editor,
     cloud_draft_sequence: cloud_drafts::Sequence,
+    bot_callback_sequence: crate::bot_callback::Sequence,
     reactions: crate::reaction_counts::Watches,
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
     pins: [Option<pins::ActivePins>; 2],
@@ -720,6 +723,7 @@ impl<'a> Connected<'a> {
             presence: crate::profile::Loaded::new(&account.shown),
             self_profile_editor: Default::default(),
             cloud_draft_sequence: Default::default(),
+            bot_callback_sequence: Default::default(),
             reactions: Default::default(),
             poll_watch: None,
             pins: Default::default(),
@@ -950,6 +954,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Download(..)
                     | crate::FailureScope::Poll(..)
+                    | crate::FailureScope::BotCallback(..)
                     | crate::FailureScope::CloudDraftRead(..)
                     | crate::FailureScope::CloudDraftWrite(..)
                     | crate::FailureScope::ModerationView(..)
@@ -1159,6 +1164,10 @@ impl<'a> Connected<'a> {
             Command::VotePoll { view, .. } => {
                 Some((f::messages::SendVote::CONSTRUCTOR_ID, view.peer()))
             }
+            Command::PressBotCallback { intent, .. } => Some((
+                f::messages::GetBotCallbackAnswer::CONSTRUCTOR_ID,
+                intent.key().peer,
+            )),
             Command::SaveCloudDraft { request, .. } => Some((
                 f::messages::SaveDraft::CONSTRUCTOR_ID,
                 request.current.key.peer,
@@ -1679,6 +1688,13 @@ impl<'a> Connected<'a> {
                 return self
                     .publish_poll(request, view.scope(), ticket, result, false)
                     .await;
+            }
+            Command::PressBotCallback {
+                request,
+                ref intent,
+                ref ticket,
+            } if self.auth == Auth::Authorized => {
+                return Box::pin(self.press_bot_callback(request, intent, ticket)).await;
             }
             Command::InspectCloudDraft {
                 request,

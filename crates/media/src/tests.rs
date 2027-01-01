@@ -892,3 +892,65 @@ fn native_queue_buttons_and_compact_title_are_live() {
     assert!(player.worker.is_none());
     assert!(!draw(&mut player, true, vec![]).1);
 }
+
+#[test]
+fn compact_seek_restarts_the_real_local_worker_only_on_release() {
+    // Existing generated PCM and the test-only capture device, never hardware,
+    // a user's file, downloaded music or a live Telegram attachment.
+    let _capture = CAPTURE_TEST.lock().unwrap();
+    let (_dir, root) = sandbox();
+    let path = root.join("compact.wav");
+    fs::write(&path, wav(2, 80_000)).unwrap();
+    let mut player = Player::default();
+    player.backend = Backend::Capture;
+    player.add(vec![path]);
+    player.apply(Action::Play);
+    wait(&player, |s| {
+        s.status == Status::Playing && s.duration == Some(10_000)
+    });
+    let ticket = player.control.lock().revision;
+
+    let ctx = egui::Context::default();
+    let draw = |player: &mut Player, events| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(348., 360.))),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| assert!(!player.compact_ui(ui)),
+        );
+        output.textures_delta.clear();
+    };
+    draw(&mut player, vec![]);
+    draw(&mut player, vec![]);
+    let rect: Rect = ctx.data(|d| d.get_temp(ui::compact_seek::compact_rect_id()).unwrap());
+    let press = egui::pos2(rect.left() + rect.width() * 0.4, rect.center().y);
+    let release = egui::pos2(rect.left() + rect.width() * 0.65, rect.center().y);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    draw(
+        &mut player,
+        vec![Event::PointerMoved(press), button(press, true)],
+    );
+    draw(&mut player, vec![Event::PointerMoved(release)]);
+    assert_eq!(player.control.lock().revision, ticket);
+    draw(&mut player, vec![button(release, false)]);
+    assert_eq!(player.control.check(ticket), Err(Failure::Cancelled));
+    assert_eq!(player.control.lock().revision, ticket + 1);
+    let playing = wait(&player, |s| {
+        s.status == Status::Playing && s.position >= 6000
+    });
+    assert_eq!(playing.queue.current, Some(1));
+    assert!((6000..8000).contains(&playing.position));
+    assert_eq!(playing.duration, Some(10_000));
+    player.apply(Action::Pause);
+    assert_eq!(player.control.lock().status, Status::Paused);
+    drop(player);
+    oxideav_sysaudio::mock::take_captured();
+}

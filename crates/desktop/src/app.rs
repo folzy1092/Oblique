@@ -139,6 +139,7 @@ pub struct App {
     wizard: Wizard,
     setup: Option<crate::setup::Setup>,
     overview: crate::roster::Overview,
+    account_status: crate::roster::current::OwnerFence,
     plugins: crate::plugins::Pane,
     diagnostics: crate::metrics::Diagnostics,
     report_picker:
@@ -157,6 +158,8 @@ pub struct App {
     choices: std::collections::HashMap<u64, crate::model::KeptChoices>,
     client: Option<Telegram>,
     start: start::Start,
+    #[cfg(test)]
+    bot_callback_submitted: usize,
     idle: idle_lock::IdleLock,
     player: oblique_media::Player,
     job: Option<Receiver<JobResult>>,
@@ -228,6 +231,7 @@ impl App {
             wizard,
             setup: None,
             overview: Default::default(),
+            account_status: Default::default(),
             plugins: Default::default(),
             diagnostics: Default::default(),
             report_picker: None,
@@ -243,6 +247,8 @@ impl App {
             local: None,
             client: None,
             start: Default::default(),
+            #[cfg(test)]
+            bot_callback_submitted: 0,
             idle: Default::default(),
             player: Default::default(),
             job: None,
@@ -307,6 +313,25 @@ impl App {
             || chats::moderation::blocking(&self.model)
             || self.model.forward_selection.blocking()
     }
+    fn bot_callback_allowed(&self, ctx: &egui::Context) -> bool {
+        self.shared_history_route_allowed()
+            && self.model.shows_chats()
+            && self.model.online()
+            && !self.model.sync_delayed
+            && !self.unseen(ctx)
+            && !self.photo_viewer_revoke
+            && !self.self_profile.blocking()
+            && !self.cloud_draft.foreground()
+            && !self.chat_modal_blocking()
+            && !self.confirm_exit
+            && !self.settings.theme.streamer.on()
+            && !self.model.cloud_draft_competing_call()
+            && chats::bot_callback::raw_clear(ctx)
+    }
+    fn sync_bot_callback(&mut self, ctx: &egui::Context) {
+        let allowed = self.bot_callback_allowed(ctx);
+        chats::bot_callback::sync_model(&mut self.model, ctx, allowed);
+    }
     fn forward_selection_allowed(&self, ctx: &egui::Context) -> bool {
         self.shared_history_route_allowed()
             && self.model.shows_chats()
@@ -314,6 +339,7 @@ impl App {
             && !self.photo_viewer_revoke
             && !self.self_profile.blocking()
             && !self.cloud_draft.foreground()
+            && !self.model.bot_callback.busy()
             && !self.confirm_exit
     }
     fn sync_forward_selection(&mut self, ctx: &egui::Context) {
@@ -424,6 +450,7 @@ impl App {
             return;
         }
         if page != self.page {
+            self.model.bot_callback.retire();
             self.model.forward_selection.revoke();
             self.cloud_draft.revoke();
             self.self_profile.revoke();
@@ -539,6 +566,8 @@ impl App {
         }
     }
     fn reset_slot(&mut self, slot: u64) {
+        self.account_status = Default::default();
+        self.model.bot_callback.retire();
         self.model.forward_selection.revoke();
         self.cloud_draft.reset_identity();
         self.self_profile.forget_identity();
@@ -627,6 +656,7 @@ impl App {
         self.go(Page::Chats);
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
+        self.model.bot_callback.retire();
         self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
@@ -647,6 +677,7 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        self.model.bot_callback.retire();
         self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
@@ -863,6 +894,7 @@ impl App {
         submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        self.model.bot_callback.retire();
         self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
@@ -1056,6 +1088,11 @@ impl App {
         }
         self.model.shared_history_end_frame();
         self.cloud_draft_frame(ctx, covered || modal_covered);
+        if covered || modal_covered {
+            self.model.bot_callback.revoke(ctx);
+        } else {
+            self.sync_bot_callback(ctx);
+        }
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             match command {
@@ -1116,6 +1153,7 @@ impl App {
         });
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
+        self.account_status = Default::default();
         crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         self.diagnostics = Default::default();
@@ -1192,6 +1230,7 @@ impl App {
         let allowed = self.shared_history_route_allowed()
             && !self.self_profile.blocking()
             && !self.cloud_draft.foreground()
+            && !self.model.bot_callback.busy()
             && chats::calls::modal_free(&self.model)
             && !self.unseen(ctx)
             && !self.settings.theme.streamer.on()
@@ -1204,6 +1243,26 @@ impl App {
     }
 
     fn submit(&mut self, command: Command) {
+        if let Command::PressBotCallback {
+            request,
+            ref intent,
+            ref ticket,
+        } = command
+            && (!self.shared_history_route_allowed()
+                || self.self_profile.blocking()
+                || self.cloud_draft.foreground()
+                || self.chat_modal_blocking()
+                || self.settings.theme.streamer.on()
+                || self.model.cloud_draft_competing_call()
+                || self.confirm_exit
+                || !self
+                    .model
+                    .bot_callback
+                    .admits(&self.model, request, intent, ticket))
+        {
+            self.model.bot_callback.retire();
+            return;
+        }
         if let Command::DeclineIncoming {
             request,
             ref intent,
@@ -1211,6 +1270,7 @@ impl App {
             && (!self.shared_history_route_allowed()
                 || self.self_profile.blocking()
                 || self.cloud_draft.foreground()
+                || self.model.bot_callback.busy()
                 || !chats::calls::modal_free(&self.model)
                 || self.settings.theme.streamer.on()
                 || !chats::calls::admits(&self.model, request, intent))
@@ -1275,6 +1335,9 @@ impl App {
         #[cfg(test)]
         {
             self.start.let_through += 1;
+            if matches!(command, Command::PressBotCallback { .. }) {
+                self.bot_callback_submitted += 1;
+            }
         }
         #[cfg(feature = "lab")]
         if self.startup.lab {
@@ -1282,6 +1345,15 @@ impl App {
             // Its answers do not come as events.
             self.desk.count.changed = true;
             match command {
+                Command::PressBotCallback {
+                    request,
+                    ref intent,
+                    ..
+                } => self.model.bot_callback.receipt(
+                    request,
+                    intent.key(),
+                    Err(tg::Failure::Unsupported),
+                ),
                 Command::Forward {
                     request,
                     ref ticket,
@@ -1809,6 +1881,7 @@ impl App {
     }
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
+        self.model.bot_callback.retire();
         self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         self.model.shared_history_cancel();
@@ -1827,6 +1900,11 @@ impl App {
     }
 
     fn receive(&mut self, ctx: &egui::Context, event: tg::Event) {
+        // poll_scoped has already checked the worker's exact active scope.
+        // Observe every event, not just the value left after a whole batch.
+        self.account_status.observe(self.model.scope, &event);
+        self.sync_bot_callback(ctx);
+        self.model.bot_callback.before_event(ctx, &event);
         self.sync_forward_selection(ctx);
         self.sync_self_profile(ctx);
         let event = match event {
@@ -1873,6 +1951,7 @@ impl App {
             ),
             event => self.desk.deliver(&mut self.model, event),
         }
+        self.sync_bot_callback(ctx);
         self.sync_forward_selection(ctx);
         self.sync_self_profile(ctx);
         // Keep authorization boundaries sticky across the whole poll batch.
@@ -1882,7 +1961,12 @@ impl App {
     /// Whatever ends the chats goes through here, so that nothing of them
     /// stays beside an empty page.
     fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
+        // Manual disconnect and a stopped worker also take this route without
+        // an ingress event, so their old positive account facts must retire.
+        self.account_status
+            .observe(self.model.scope, &tg::Event::Auth(auth));
         if auth != Auth::Authorized || self.model.auth != Auth::Authorized {
+            self.model.bot_callback.retire();
             self.model.forward_selection.revoke();
             self.cloud_draft.reset_identity();
             self.self_profile.forget_identity();
@@ -1905,6 +1989,9 @@ impl App {
     /// The worker repairs the connection by itself. Whoever writes, reads or
     /// listens to music goes on.
     fn keep_chats(&mut self) {
+        self.account_status
+            .observe(self.model.scope, &tg::Event::Repairing);
+        self.model.bot_callback.retire();
         self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         self.self_profile.forget_identity();
@@ -1918,6 +2005,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.sync_bot_callback(ctx);
         self.sync_forward_selection(ctx);
         self.cloud_draft_before_poll(ctx);
         self.sync_self_profile(ctx);
@@ -2141,6 +2229,7 @@ impl App {
                     account: AccountId(self.settings.active),
                     generation: self.model.scope.generation + 1,
                 });
+                self.account_status = Default::default();
             }
             if !restored {
                 self.wizard.report_only_notice();
@@ -2738,13 +2827,37 @@ impl App {
         if let Some(local) = &self.local {
             use crate::roster::Choice;
             let available = self.settings.available();
+            let worker = self.client.as_ref().map(|client| {
+                let link = client.link();
+                #[cfg(test)]
+                let link = self.start.link.unwrap_or(link);
+                (client.scope(), link)
+            });
+            let current = crate::roster::current::Current::observe(
+                self.settings.active,
+                &self.model,
+                &self.account_status,
+                worker,
+                self.pending.is_some()
+                    || self.job.is_some()
+                    || self.protection.is_some()
+                    || self.shield.is_some()
+                    || self.joining
+                    || self.desk.screen_locked
+                    || self.confirm_exit,
+                self.settings.theme.streamer.on(),
+                desktop::server_time(&self.model),
+            );
             let choice = self.overview.show(
                 ui,
                 p,
                 local,
-                &self.settings.slots,
-                self.settings.active,
-                !self.startup.lab && available.is_some(),
+                crate::roster::View {
+                    slots: &self.settings.slots,
+                    active: self.settings.active,
+                    can_add: !self.startup.lab && available.is_some(),
+                    current,
+                },
             );
             match choice {
                 Some(Choice::Switch(slot)) if slot != self.settings.active => {
@@ -2948,6 +3061,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.sync_bot_callback(ctx);
         self.sync_forward_selection(ctx);
         self.revoke_call_decline(ctx);
         self.diagnostics.begin_frame();
@@ -3045,7 +3159,9 @@ impl eframe::App for App {
         };
         self.revoke_shared_history(ctx);
         self.revoke_call_decline(ctx);
+        self.sync_bot_callback(ctx);
         self.poll(ctx);
+        self.sync_bot_callback(ctx);
         self.sync_forward_selection(ctx);
         self.sync_self_profile(ctx);
         // Before anything of the new events is drawn.
@@ -3090,6 +3206,7 @@ impl eframe::App for App {
         crate::chats::global_search::tidy(&ctx, &self.model);
         crate::streamer::Streamer::cover(&ctx);
         self.model.moderation_wanted = None;
+        self.sync_bot_callback(&ctx);
         self.cloud_draft_protect_frame(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
@@ -3418,6 +3535,7 @@ impl eframe::App for App {
             self.revoke_call_decline(&ctx);
             let gate = self.cloud_draft_gate(&ctx);
             let forward_allowed = self.forward_selection_allowed(&ctx);
+            let callback_allowed = self.bot_callback_allowed(&ctx);
             let action = chats::render_with_cloud(
                 ui,
                 &mut self.model,
@@ -3428,7 +3546,10 @@ impl eframe::App for App {
                     host: &mut self.cloud_draft,
                     gate,
                 }),
-                forward_allowed,
+                chats::InteractionGates {
+                    forward: forward_allowed,
+                    bot_callback: callback_allowed,
+                },
             );
             if self.model.forward_selection.blocking() {
                 self.model.drawn = [None; 2];
@@ -3552,6 +3673,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.account_status = Default::default();
+        self.model.bot_callback.retire();
         chats::forward::selection::host::revoke_model(&mut self.model);
         self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
@@ -3582,6 +3705,9 @@ mod tests {
     use oblique_telegram::Network;
 
     mod account_keys;
+    mod account_status;
+    #[cfg(feature = "lab")]
+    mod bot_callback;
     #[cfg(feature = "lab")]
     mod call_decline;
     mod chat_details;

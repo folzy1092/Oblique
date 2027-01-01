@@ -22,6 +22,7 @@ pub(crate) mod global_search;
 mod inactive;
 pub(crate) mod indicators;
 mod inline_buttons;
+pub(crate) use inline_buttons::callback as bot_callback;
 #[cfg(all(test, feature = "lab"))]
 pub(crate) use inline_buttons::inline_copy_pending;
 pub(crate) use inline_buttons::{
@@ -1230,7 +1231,7 @@ fn show_answered(
 
 #[cfg(test)]
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
-    history_with_forward(ui, m, peer, p, theme, true);
+    history_with_forward(ui, m, peer, p, theme, true, false);
 }
 
 fn history_with_forward(
@@ -1240,6 +1241,7 @@ fn history_with_forward(
     p: Palette,
     theme: crate::theme::Theme,
     forward_allowed: bool,
+    callback_allowed: bool,
 ) {
     if moderation::background_blocked(m)
         || m.reaction_picker.blocking()
@@ -1274,6 +1276,16 @@ fn history_with_forward(
         && !hide.text
         && can_copy
         && dialog.is_some_and(|d| inline_buttons::allowed_chat(peer, d.group.as_deref()));
+    let callback_owner = (callback_allowed
+        && inline_allowed
+        && inline_inspect
+        && dialog.is_some_and(|d| d.group.is_none())
+        && m.folders
+            .facts(peer)
+            .is_some_and(|f| f.kind == oblique_telegram::folder_projection::Kind::Bot))
+    .then(|| m.owner_peer())
+    .flatten();
+    let callback_busy = m.bot_callback.busy();
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
@@ -1382,6 +1394,7 @@ fn history_with_forward(
     let mut save = None;
     let mut forward_id = None;
     let mut multi_hit = None;
+    let mut callback_hit = None;
     let mut link_id = None;
     let mut delete_id = None;
     let mut link_press = None;
@@ -1630,12 +1643,15 @@ fn history_with_forward(
                 let keyboard = inline_buttons::current_keyboard(message, peer,
                     inline_allowed && !veiled && t.waits_for(waits, message.id).is_none());
                 let inspect = !privacy_lost(ui.ctx()) && inline_inspect;
-                strip.paint(ui, keyboard, inline_buttons::Placement {
+                let key=callback_owner.filter(|_|inspect && !message.outgoing && message.extra.mark>0 && t.confirmed(message.id)).map(|owner|oblique_telegram::bot_callback::Key{scope:m.scope,owner:owner.0,peer,message:message.id,secondary:inline_secondary,mark:message.extra.mark});
+                if let Some(action)=strip.paint_with_callback(ui, keyboard, inline_buttons::Placement {
                     origin,
                     visible,
                     id: ui.scope_id().with(("inline-button", m.scope, peer, t.history_epoch, message.id)),
                     identity: inline_buttons::Identity {scope:m.scope,peer,secondary:inline_secondary,epoch:t.history_epoch,message:message.id},
-                }, p, inspect);
+                }, p, inspect, key.map(|key|inline_buttons::CallbackGate{key,admit:!callback_busy && callback_hit.is_none()})) {
+                    callback_hit=Some(action);selection_owned=true;activate_history=false;
+                }
                 if activate_history && keyboard.is_some() && strip.pressed(ui, origin, visible) {
                     activate_history = false;
                 }
@@ -2183,6 +2199,10 @@ fn history_with_forward(
         ui.ctx().request_repaint();
     }
     let older = older::wanted(ui, t, &scroll, wheel);
+    if let Some(action) = callback_hit {
+        bot_callback::begin_model(m, ui.ctx(), action, callback_allowed);
+        return;
+    }
     if let Some((response, id)) = multi_hit {
         forward::selection::host::begin_model(
             &response,
@@ -2330,6 +2350,7 @@ struct ChatAppearance<'a> {
     wallpaper: &'a mut oblique_wallpaper::Wallpaper,
     cloud: Option<crate::app::cloud_draft::Surface<'a>>,
     forward_allowed: bool,
+    callback_allowed: bool,
 }
 
 fn pane(
@@ -2747,6 +2768,7 @@ fn pane(
                     p.over_wallpaper(wallpaper.is_active()),
                     s.theme,
                     style.forward_allowed,
+                    style.callback_allowed,
                 );
             });
         });
@@ -2805,7 +2827,23 @@ pub fn render(
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
     // Ordinary stand/appearance preview has no real durable editor host.
-    render_with_cloud(ui, m, s, p, wallpaper, None, true)
+    render_with_cloud(
+        ui,
+        m,
+        s,
+        p,
+        wallpaper,
+        None,
+        InteractionGates {
+            forward: true,
+            bot_callback: false,
+        },
+    )
+}
+
+pub(crate) struct InteractionGates {
+    pub forward: bool,
+    pub bot_callback: bool,
 }
 
 pub(crate) fn render_with_cloud<'a>(
@@ -2815,8 +2853,12 @@ pub(crate) fn render_with_cloud<'a>(
     p: Palette,
     wallpaper: &'a mut oblique_wallpaper::Wallpaper,
     cloud: Option<crate::app::cloud_draft::Surface<'a>>,
-    forward_allowed: bool,
+    gates: InteractionGates,
 ) -> Option<Route> {
+    let InteractionGates {
+        forward: forward_allowed,
+        bot_callback: callback_allowed,
+    } = gates;
     forward::selection::host::sync_model(m, ui.ctx(), forward_allowed, !p.streamer.on());
     if m.forward_selection.blocking() {
         egui::CentralPanel::default()
@@ -3044,6 +3086,7 @@ pub(crate) fn render_with_cloud<'a>(
         wallpaper,
         cloud,
         forward_allowed,
+        callback_allowed,
         dock_details: ui.available_width() >= 710. && !(split && m.secondary.is_some()),
     };
     let panel = s.profile && style.dock_details;
@@ -3113,6 +3156,12 @@ pub(crate) fn render_with_cloud<'a>(
     text_state.revalidate_model(m);
     text_state.finish_frame(ui.ctx());
     m.text_selection = text_state;
+    bot_callback::paint_model(
+        m,
+        ui.ctx(),
+        p,
+        callback_allowed && route.is_none() && !p.streamer.on(),
+    );
     route
 }
 

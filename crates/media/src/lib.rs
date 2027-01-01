@@ -346,10 +346,19 @@ impl Player {
     }
 
     fn apply(&mut self, action: Action) {
-        self.notice = None;
+        self.apply_when(action, |_| true);
+    }
+
+    /// Keep a UI admission check in the same lock as its state change.
+    /// A rejected check must not clear notices, change playback or wake the worker.
+    fn apply_when(&mut self, action: Action, current: impl FnOnce(&State) -> bool) -> bool {
         let mut state = self.control.lock();
+        if !current(&state) {
+            return false;
+        }
+        self.notice = None;
         if !state.apply(action) {
-            return;
+            return false;
         }
         if state.queue.items.is_empty() {
             self.queue_query.clear();
@@ -367,6 +376,7 @@ impl Player {
                 Err(_) => state.status = Status::Failed(Failure::Worker),
             }
         }
+        true
     }
 }
 

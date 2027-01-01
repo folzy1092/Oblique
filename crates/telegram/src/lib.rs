@@ -16,6 +16,7 @@ mod authors;
 mod call_control;
 // Typed shapes for accept/established are checked synthetically but not
 // permission to call or activate a native media/crypto backend.
+pub mod bot_callback;
 #[allow(dead_code, reason = "only incoming decline is registered")]
 #[path = "call_control/wire.rs"]
 mod call_control_wire;
@@ -489,6 +490,13 @@ pub enum Command {
         request: u64,
         view: PollView,
         indices: Vec<usize>,
+        ticket: std::sync::Weak<()>,
+    },
+    /// One explicitly pressed verified direct bot callback. The opaque
+    /// intent contains no raw callback data and the weak UI lease is revocable.
+    PressBotCallback {
+        request: u64,
+        intent: bot_callback::Intent,
         ticket: std::sync::Weak<()>,
     },
     /// Explicit ordinary private draft comparison or readback. No local
@@ -1032,6 +1040,11 @@ pub enum Event {
     PollViewed {
         request: u64,
         result: Result<PollView, Failure>,
+    },
+    BotCallbackAnswered {
+        request: u64,
+        key: bot_callback::Key,
+        result: Result<bot_callback::Answer, Failure>,
     },
     CloudDraftRead {
         request: CloudDraftRequest,
@@ -1618,6 +1631,7 @@ impl Telegram {
         if matches!(&command, Command::SendQuote { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+            || matches!(&command, Command::PressBotCallback { intent, .. } if intent.key().scope != scope)
             || matches!(&command, Command::InspectCloudDraft { request, .. } | Command::SaveCloudDraft { request, .. } if request.current.key.scope != scope)
             || matches!(&command, Command::InspectReaction { scope: sent, .. } | Command::React { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
@@ -1774,6 +1788,7 @@ pub enum FailureScope {
     Shot(u64),
     Download(u64),
     Poll(u64),
+    BotCallback(u64, bot_callback::Key),
     CloudDraftRead(CloudDraftRequest),
     CloudDraftWrite(CloudDraftRequest),
     ReactionOpen(u64, PeerId, MessageId),
@@ -1847,6 +1862,11 @@ impl FailureScope {
             },
             Self::Poll(request) => Event::PollViewed {
                 request,
+                result: Err(error),
+            },
+            Self::BotCallback(request, key) => Event::BotCallbackAnswered {
+                request,
+                key,
                 result: Err(error),
             },
             Self::CloudDraftRead(request) => Event::CloudDraftRead {
@@ -2035,6 +2055,9 @@ impl Event {
             | Self::PollViewed {
                 result: Err(error), ..
             }
+            | Self::BotCallbackAnswered {
+                result: Err(error), ..
+            }
             | Self::CloudDraftRead {
                 result: Err(error), ..
             }
@@ -2161,6 +2184,11 @@ impl Command {
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }
+            Self::PressBotCallback {
+                request,
+                ref intent,
+                ..
+            } => FailureScope::BotCallback(request, intent.key()),
             Self::InspectCloudDraft { request, .. } => FailureScope::CloudDraftRead(request),
             Self::SaveCloudDraft { request, .. } => FailureScope::CloudDraftWrite(request),
             Self::ForumTopics { key, .. } => FailureScope::ForumTopics(key),
@@ -2360,6 +2388,9 @@ impl Command {
                 indices,
                 ..
             } => *request > 0 && view.valid_selection(indices),
+            Self::PressBotCallback {
+                request, intent, ..
+            } => *request > 0 && intent.key().valid(),
             Self::InspectCloudDraft { request, .. } => {
                 request.serial > 0
                     && request.current.key.valid()

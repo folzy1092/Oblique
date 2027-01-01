@@ -427,6 +427,7 @@ pub struct Model {
     shared_history: Option<shared_history::SharedHistory>,
     pub forward: Option<crate::chats::forward::Forward>,
     pub(crate) forward_selection: crate::chats::forward::selection::host::Host,
+    pub(crate) bot_callback: crate::chats::bot_callback::Host,
     /// Their answers may still come.
     pub(crate) forwards_closed: Vec<crate::chats::forward::Closed>,
     pub message_link: Option<crate::chats::message_link::PendingLink>,
@@ -568,6 +569,7 @@ impl Model {
             shared_history: None,
             forward: None,
             forward_selection: Default::default(),
+            bot_callback: Default::default(),
             forwards_closed: vec![],
             message_link: None,
             shot: None,
@@ -2365,6 +2367,7 @@ impl Model {
             | Event::CloudDraftRead { .. }
             | Event::CloudDraftWritten { .. }
             | Event::CloudDraftHint(_) => (),
+            Event::BotCallbackAnswered {request,key,result} => self.bot_callback.receipt(request,key,result),
             Event::Owner(peer) => {
                 self.folders.mention_badges_owner(Some(peer));
                 if self.notify_defaults.owner.is_some_and(|old| old != peer) {
