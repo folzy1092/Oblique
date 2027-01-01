@@ -750,6 +750,40 @@ fn the_key_for_a_second_chat_leads_to_the_search_which_stands_there() {
     assert!(focused(&lab, row));
 }
 
+/// The cursor stays in the field while the arrows go through the rows.
+#[test]
+fn a_screen_reader_hears_the_chosen_row_and_what_came_out() {
+    let (_dir, mut lab) = results();
+    lab.ctx.enable_accesskit();
+    let nodes = |lab: &mut Lab| {
+        let out = lab.draw(vec![]).platform_output;
+        out.accesskit_update.expect("a tree of nodes").nodes
+    };
+    let field = crate::chats::global_search::query_id().accesskit_id();
+    for chosen in [
+        None,
+        Some((CHAT, MessageId(3))),
+        Some((PeerId(2), MessageId(7))),
+    ] {
+        if chosen.is_some() {
+            plain(&mut lab, Key::ArrowDown);
+        }
+        assert_eq!(lab.app.model.global_search.chosen, chosen);
+        let nodes = nodes(&mut lab);
+        let node = |id| nodes.iter().find(|(own, _)| *own == id);
+        let row = node(field).unwrap().1.active_descendant();
+        let result = |key| crate::chats::global_search::result_id(key).accesskit_id();
+        assert_eq!(row, chosen.map(result));
+        assert!(row.is_none_or(|row| node(row).is_some()));
+        let says = |node: &egui::accesskit::Node| {
+            let words = Some("Найдено 3");
+            node.value() == words || node.label() == words
+        };
+        let (_, status) = nodes.iter().find(|(_, node)| says(node)).unwrap();
+        assert_eq!(status.live(), Some(egui::accesskit::Live::Polite));
+    }
+}
+
 /// The keys of a chat mean the one which was looked at last.
 #[test]
 fn a_result_makes_the_second_chat_the_active_one() {

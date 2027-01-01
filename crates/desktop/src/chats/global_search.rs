@@ -157,7 +157,11 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Model, s: &Settings, p: &Palette) -> bo
             if matches!(search.stage, Stage::Waits { .. }) || search.opens() {
                 ui.spinner();
             }
-            ui.label(status(search));
+            let status = ui.label(status(search));
+            // Nobody has to look for what an answer says.
+            ui.ctx().accesskit_node_builder(status.id, |node| {
+                node.set_live(egui::accesskit::Live::Polite);
+            });
         });
     });
     if close {
@@ -237,6 +241,14 @@ fn results(
                     let label = format!("{}: {}", times.read(title, &row.head), row.line);
                     egui::WidgetInfo::selected(egui::Role::Button, true, chosen, label)
                 });
+                if chosen {
+                    // The cursor stays in the field, so a screen reader has to
+                    // be told which row the arrows have reached.
+                    let row = response.id.accesskit_id();
+                    ui.ctx().accesskit_node_builder(query_id(), |node| {
+                        node.set_active_descendant(row);
+                    });
+                }
                 // Rows can move between the press and the release.
                 let pointer = response.clicked_by(egui::PointerButton::Primary);
                 if response.clicked()
