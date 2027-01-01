@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -266,6 +266,7 @@ struct Shared {
     waits: RefCell<HashMap<u32, Instant>>,
     /// The session has been refused beside the account.
     refused: Notify,
+    refusal_pending: Cell<bool>,
     doubted: Cell<Option<Instant>>,
 }
 
@@ -300,6 +301,7 @@ impl Shared {
                 let now = Instant::now();
                 if self.doubted.get().is_none_or(|last| now - last >= DOUBTS) {
                     self.doubted.set(Some(now));
+                    self.refusal_pending.set(true);
                     self.refused.notify_one();
                 }
             }
@@ -392,7 +394,10 @@ pub(crate) struct Wire {
     shared: Rc<Shared>,
     endpoint: Endpoint,
     updates: mpsc::Receiver<UpdatesLike>,
-    /// How many packets came before those which have been thrown away.
+    /// Small FIFO inspected by an explicit send. It is still part of the
+    /// actor queue, not yet applied to any account state or update counters.
+    inspected: VecDeque<UpdatesLike>,
+    /// How many packets still in the raw receiver precede the gap.
     before_gap: Option<usize>,
     #[cfg(test)]
     _keep_alive: Option<mpsc::Sender<UpdatesLike>>,
@@ -434,6 +439,7 @@ impl Wire {
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
             before_gap: None,
+            inspected: VecDeque::new(),
             #[cfg(test)]
             _keep_alive: None,
             #[cfg(test)]
@@ -475,6 +481,7 @@ impl Wire {
             endpoint: Endpoint::Fixture(script.into()),
             updates,
             before_gap: None,
+            inspected: VecDeque::new(),
             _keep_alive: None,
             delay: Duration::ZERO,
         }
@@ -517,6 +524,7 @@ impl Wire {
             endpoint: Endpoint::Slow(script.into()),
             updates,
             before_gap: None,
+            inspected: VecDeque::new(),
             _keep_alive: Some(tx),
             delay: Duration::ZERO,
         }
@@ -547,7 +555,43 @@ impl Wire {
 
     /// Packets already received, but not taken yet, and a gap not told yet.
     pub(crate) fn waiting(&self) -> usize {
-        self.updates.len() + usize::from(self.before_gap.is_some())
+        self.inspected.len() + self.updates.len() + usize::from(self.before_gap.is_some())
+    }
+
+    /// Look at already-received packets without reordering or applying them.
+    /// A busy receiver costs at most a small fixed number of inspections; it
+    /// must return to the ordinary actor loop rather than outrun recovery.
+    pub(crate) fn check_waiting(
+        &mut self,
+        inspect: impl Fn(&UpdatesLike) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        const LIMIT: usize = 16;
+        if self.before_gap.is_some()
+            || self.shared.refusal_pending.get()
+            || self.updates.is_closed()
+        {
+            return Err(Failure::Stale);
+        }
+        for packet in &self.inspected {
+            inspect(packet)?;
+        }
+        loop {
+            let count = self.updates.len();
+            if count == 0 {
+                return Ok(());
+            }
+            if count > LIMIT - self.inspected.len() {
+                return Err(Failure::Stale);
+            }
+            let packet = self.updates.try_recv().map_err(|_| Failure::Stale)?;
+            self.note_raw_take();
+            let result = inspect(&packet);
+            self.inspected.push_back(packet);
+            result?;
+            if self.before_gap.is_some() {
+                return Err(Failure::Stale);
+            }
+        }
     }
 
     /// Whatever has been received so far is older than these people.
@@ -559,6 +603,9 @@ impl Wire {
     /// the account ask for missed updates, and the answer to that decides. It
     /// also asks when packets have been thrown away.
     pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {
+        if let Some(packet) = self.inspected.pop_front() {
+            return Ok(packet);
+        }
         if self.before_gap == Some(0) {
             self.before_gap = None;
             return Ok(UpdatesLike::ConnectionClosed);
@@ -566,8 +613,16 @@ impl Wire {
         let update = tokio::select! {
             biased;
             update = self.updates.recv() => update.ok_or(Failure::Offline)?,
-            _ = self.shared.refused.notified() => return Ok(UpdatesLike::ConnectionClosed),
+            _ = self.shared.refused.notified() => {
+                self.shared.refusal_pending.set(false);
+                return Ok(UpdatesLike::ConnectionClosed);
+            }
         };
+        self.note_raw_take();
+        Ok(update)
+    }
+
+    fn note_raw_take(&mut self) {
         let left = self.updates.len();
         // Nobody else makes room, so a full buffer is seen here.
         if left + 1 >= ROOM {
@@ -576,7 +631,6 @@ impl Wire {
         if let Some(before) = &mut self.before_gap {
             *before -= 1;
         }
-        Ok(update)
     }
 
     pub(crate) fn take_wait(

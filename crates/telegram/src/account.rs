@@ -1816,15 +1816,14 @@ impl<'a> Connected<'a> {
     }
 
     fn quote_gate(
-        &self,
+        &mut self,
         owner: i64,
         peer: PeerId,
         id: MessageId,
         ticket: Option<&std::sync::Weak<()>>,
     ) -> Result<(), Failure> {
-        // A packet which has come meanwhile is no reason: in an account with
-        // groups there is always one, mostly about somebody else. The rights
-        // and the message have been read from Telegram just now.
+        // All preflight reads are side-effect-free. Fence after them, before
+        // staging, and again after the pending receipt before first dispatch.
         if self.auth != Auth::Authorized
             || self.wire.session.owner()? != Some(owner)
             || self.search_sync_uncertain()
@@ -1850,7 +1849,8 @@ impl<'a> Connected<'a> {
         {
             return Err(Failure::Denied);
         }
-        Ok(())
+        self.wire
+            .check_waiting(|packet| crate::quote_reply_state::submit::queued(packet, peer, id))
     }
 
     async fn send(&mut self, random_id: i64) -> Result<(), Failure> {

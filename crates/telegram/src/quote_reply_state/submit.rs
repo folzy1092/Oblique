@@ -311,6 +311,56 @@ fn read_error(error: CheckedReadError) -> Failure {
     }
 }
 
+/// Only an independently harmless packet may wait behind the send.
+pub(crate) fn queued(
+    packet: &grammers_session::updates::UpdatesLike,
+    peer: PeerId,
+    id: MessageId,
+) -> Result<(), Failure> {
+    use grammers_session::updates::UpdatesLike;
+    let items = match packet {
+        UpdatesLike::Updates(e::Updates::UpdateShort(short)) => std::slice::from_ref(&short.update),
+        // A sequenced batch may indicate a gap; peer records can change
+        // access independently of the visible update list.
+        UpdatesLike::Updates(e::Updates::Updates(batch))
+            if batch.seq == 0
+                && batch.users.is_empty()
+                && batch.chats.is_empty()
+                && batch.updates.len() <= 16 =>
+        {
+            &batch.updates
+        }
+        _ => return Err(Failure::Stale),
+    };
+    for update in items {
+        match update {
+            e::Update::UserStatus(_) => (), // presence alone cannot change the quote
+            e::Update::DeleteMessages(m)
+                if m.messages.len() <= 10_000 && m.messages.contains(&id.0) =>
+            {
+                return Err(Failure::Changed);
+            }
+            e::Update::EditMessage(m)
+                if matches!(chats::row_key(&m.message),
+                (Some(e::Peer::User(user)), n) if user.user_id == peer.0 && n == id.0) =>
+            {
+                return Err(Failure::Changed);
+            }
+            e::Update::PeerBlocked(m)
+                if m.blocked
+                    && matches!(&m.peer_id,
+                e::Peer::User(user) if user.user_id == peer.0) =>
+            {
+                return Err(Failure::Denied);
+            }
+            // Unknown rights, update continuity or account state: let the
+            // actor apply it first. Never promote it into a proof of access.
+            _ => return Err(Failure::Stale),
+        }
+    }
+    Ok(())
+}
+
 fn active(wire: &Wire, owner: i64, ticket: Option<&Weak<()>>) -> Result<(), Failure> {
     if wire.session.owner()? != Some(owner)
         || ticket.is_some_and(|ticket| ticket.strong_count() == 0)

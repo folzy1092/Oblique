@@ -11,6 +11,12 @@ const SCOPE: Scope = Scope {
     generation: 1,
 };
 
+async fn live_fixture(account: &Account, rpc: Script) -> Connected<'_> {
+    let mut c = authorized_fixture(account, scripted(vec![])).await;
+    c.wire = Wire::fixture_active(c.wire.session.clone(), rpc);
+    c
+}
+
 fn source() -> t::Message {
     let mut row = text(9);
     row.message = "😀 original secret".into();
@@ -112,7 +118,7 @@ async fn explicit_quote_send_and_retry_preserve_random_id_without_raw_source_jou
             _ => panic!("unexpected RPC"),
         }
     });
-    let mut c = authorized_fixture(&a, rpc).await;
+    let mut c = live_fixture(&a, rpc).await;
     let lease = Arc::new(());
     assert_eq!(c.execute(quote(&row, &lease)).await, Err(Failure::Timeout));
     let Event::Pending {
@@ -178,7 +184,7 @@ async fn quote_rejects_malformed_closed_hidden_and_stale_before_staging() {
         ),
     ] {
         let (a, mut events) = account(Arc::new(TestVault::default()));
-        let mut c = authorized_fixture(&a, scripted(script)).await;
+        let mut c = live_fixture(&a, scripted(script)).await;
         let lease = Arc::new(());
         assert_eq!(c.execute(quote(&row, &lease)).await, Err(error));
         assert!(events.try_recv().is_err());
@@ -186,7 +192,7 @@ async fn quote_rejects_malformed_closed_hidden_and_stale_before_staging() {
         assert!(c.outbox.pending().is_empty());
     }
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let mut c = live_fixture(&a, scripted(vec![])).await;
     let lease = Arc::new(());
     let command = quote(&row, &lease);
     drop(lease);
@@ -224,7 +230,7 @@ async fn changed_retry_keeps_own_pending_and_never_sends_plain_reply() {
         }
         result
     });
-    let mut c = authorized_fixture(&a, rpc).await;
+    let mut c = live_fixture(&a, rpc).await;
     let lease = Arc::new(());
     assert_eq!(c.execute(quote(&row, &lease)).await, Err(Failure::Timeout));
     let Event::Pending { random_id, .. } = events.try_recv().unwrap() else {
@@ -246,7 +252,7 @@ async fn a_packet_about_somebody_else_does_not_stop_a_quote() {
     for retry in [false, true] {
         for (moment, nth) in [(USER, 1), (ROW, 1), (USER, 2)] {
             let (a, mut events) = account(Arc::new(TestVault::default()));
-            let mut c = authorized_fixture(&a, scripted(vec![])).await;
+            let mut c = live_fixture(&a, scripted(vec![])).await;
             let (tx, updates) = mpsc::channel(8);
             let sent = std::rc::Rc::new(Cell::new(0));
             let (told, first) = (sent.clone(), Cell::new(retry));
@@ -291,6 +297,253 @@ async fn a_packet_about_somebody_else_does_not_stop_a_quote() {
             assert_ne!(c.wire.waiting(), 0, "the packet waits for its turn");
         }
     }
+}
+
+fn deletion() -> e::Update {
+    t::UpdateDeleteMessages {
+        messages: vec![9],
+        pts: 11,
+        pts_count: 1,
+    }
+    .into()
+}
+
+fn packet(update: e::Update) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort {
+        update,
+        date: state().date,
+    }))
+}
+
+#[tokio::test]
+async fn source_or_authority_update_during_last_read_cannot_stage_a_quote() {
+    let row = source();
+    let mut edit = row.clone();
+    edit.message = "changed".into();
+    edit.edit_date = Some(8);
+    let edit = t::UpdateEditMessage {
+        message: edit.into(),
+        pts: 11,
+        pts_count: 1,
+    };
+    let blocked = t::UpdatePeerBlocked {
+        blocked: true,
+        blocked_my_stories_from: false,
+        peer_id: t::PeerUser { user_id: 6 }.into(),
+    };
+    for (incoming, reason) in [
+        (packet(deletion()), Failure::Changed),
+        (packet(edit.into()), Failure::Changed),
+        (packet(blocked.into()), Failure::Denied),
+        (UpdatesLike::ConnectionClosed, Failure::Stale),
+        (UpdatesLike::Updates(e::Updates::TooLong), Failure::Stale),
+    ] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = live_fixture(&a, scripted(vec![])).await;
+        let (tx, updates) = mpsc::channel(8);
+        let batch = response(vec![row.clone().into()]);
+        let full_reads = Cell::new(0);
+        let incoming = Cell::new(Some(incoming));
+        let rpc: Script =
+            Box::new(
+                move |bytes| match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+                    USER => {
+                        full_reads.set(full_reads.get() + 1);
+                        if full_reads.get() == 2 {
+                            tx.try_send(incoming.take().unwrap()).unwrap();
+                        }
+                        Ok(documents::full(false))
+                    }
+                    ROW => Ok(batch.clone()),
+                    _ => panic!("stale quote sent"),
+                },
+            );
+        c.wire = Wire::fixture_with(c.wire.session.clone(), rpc, updates);
+        let lease = Arc::new(());
+        assert_eq!(c.execute(quote(&row, &lease)).await, Err(reason));
+        assert!(events.try_recv().is_err());
+        assert!(c.outbox.pending().is_empty());
+        assert_eq!(c.wire.waiting(), 1);
+    }
+}
+
+#[tokio::test]
+async fn deletion_while_pending_receipt_waits_keeps_intent_and_never_dispatches() {
+    let vault = Arc::new(TestVault::default());
+    let (a, mut events) = account(vault.clone());
+    let permit = a
+        .events
+        .reserve_many(a.events.max_capacity())
+        .await
+        .unwrap();
+    let row = source();
+    let script = scripted(vec![
+        (USER, Ok(documents::full(false))),
+        (ROW, Ok(response(vec![row.clone().into()]))),
+        (USER, Ok(documents::full(false))),
+        // Only a new explicit retry is allowed to perform this fresh lookup.
+        (USER, Ok(documents::full(false))),
+        (ROW, Ok(response(vec![]))),
+    ]);
+    let mut c = live_fixture(&a, scripted(vec![])).await;
+    let (tx, updates) = mpsc::channel(8);
+    c.wire = Wire::fixture_with(c.wire.session.clone(), script, updates);
+    let lease = Arc::new(());
+    let id = {
+        let send = c.execute(quote(&row, &lease));
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            result = &mut send => panic!("pending receipt did not wait: {result:?}"),
+            () = std::future::ready(()) => (),
+        }
+        let stored = Outbox::open(vault.clone(), a.id).unwrap();
+        let pending = stored.pending();
+        assert_eq!(
+            pending.len(),
+            1,
+            "staged before the receipt became available"
+        );
+        tx.try_send(packet(deletion())).unwrap();
+        drop(permit);
+        assert_eq!(send.await, Err(Failure::Changed));
+        let Event::Pending { random_id, .. } = events.try_recv().unwrap() else {
+            panic!("pending")
+        };
+        random_id
+    };
+    assert!(events.try_recv().is_err() && c.outbox.lookup(id).is_some());
+    // An unprocessed deletion cannot be jumped even by another Retry.
+    assert_eq!(c.execute(Command::Retry(id)).await, Err(Failure::Changed));
+    let deletion = c.wire.next().await.unwrap();
+    c.process(Input::Update(Box::new(deletion))).await.unwrap();
+    assert!(c.outbox.lookup(id).is_some());
+    assert_eq!(
+        c.execute(Command::Retry(id)).await,
+        Err(Failure::Unconfirmed)
+    );
+    assert!(c.outbox.lookup(id).is_some());
+}
+
+#[tokio::test]
+async fn retry_fenced_after_exact_read_preserves_the_original_intent() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let row = source();
+    let mut c = live_fixture(&a, scripted(vec![])).await;
+    let (tx, updates) = mpsc::channel(8);
+    let read = Cell::new(0);
+    let batch = response(vec![row.clone().into()]);
+    let sends = std::rc::Rc::new(Cell::new(0));
+    let dispatched = sends.clone();
+    let rpc: Script =
+        Box::new(
+            move |bytes| match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+                USER => {
+                    read.set(read.get() + 1);
+                    if read.get() == 4 {
+                        tx.try_send(packet(deletion())).unwrap();
+                    }
+                    Ok(documents::full(false))
+                }
+                ROW => Ok(batch.clone()),
+                SEND => {
+                    check_send(&bytes);
+                    dispatched.set(dispatched.get() + 1);
+                    Err(RpcFailure::Other(Failure::Timeout))
+                }
+                _ => panic!("unexpected RPC"),
+            },
+        );
+    c.wire = Wire::fixture_with(c.wire.session.clone(), rpc, updates);
+    let lease = Arc::new(());
+    assert_eq!(c.execute(quote(&row, &lease)).await, Err(Failure::Timeout));
+    let Event::Pending { random_id, .. } = events.try_recv().unwrap() else {
+        panic!("pending")
+    };
+    assert_eq!(
+        c.execute(Command::Retry(random_id)).await,
+        Err(Failure::Changed)
+    );
+    assert_eq!(
+        sends.get(),
+        1,
+        "only the initial ambiguous send reached transport"
+    );
+    assert!(events.try_recv().is_err() && c.outbox.lookup(random_id).is_some());
+}
+
+#[tokio::test]
+async fn inspected_packets_retain_fifo_and_backpressure_is_bounded() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = live_fixture(&a, scripted(vec![])).await;
+    let (tx, rx) = mpsc::channel(32);
+    c.wire = Wire::fixture_with(c.wire.session.clone(), scripted(vec![]), rx);
+    let status = |user_id| {
+        packet(
+            t::UpdateUserStatus {
+                user_id,
+                status: t::UserStatusRecently { by_me: false }.into(),
+            }
+            .into(),
+        )
+    };
+    let inspect =
+        |up: &UpdatesLike| crate::quote_reply_state::submit::queued(up, PeerId(6), MessageId(9));
+    for n in 1..=16 {
+        tx.try_send(status(n)).unwrap();
+    }
+    assert_eq!(c.wire.check_waiting(inspect), Ok(()));
+    tx.try_send(status(17)).unwrap();
+    tx.try_send(packet(deletion())).unwrap();
+    assert_eq!(c.wire.check_waiting(inspect), Err(Failure::Stale));
+    assert_eq!(c.wire.waiting(), 18);
+    for n in 1..=17 {
+        assert!(
+            matches!(c.wire.next().await.unwrap(), UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort {
+            update: e::Update::UserStatus(u), ..
+        })) if u.user_id == n)
+        );
+    }
+    assert_eq!(c.wire.check_waiting(inspect), Err(Failure::Changed));
+    assert_eq!(c.wire.waiting(), 1);
+    assert!(matches!(
+        c.wire.next().await.unwrap(),
+        UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort {
+            update: e::Update::DeleteMessages(_),
+            ..
+        }))
+    ));
+    assert_eq!(c.wire.waiting(), 0);
+    drop(tx);
+    assert_eq!(c.wire.check_waiting(inspect), Err(Failure::Stale));
+}
+
+#[tokio::test]
+async fn separate_lane_session_refusal_waits_for_actor_recovery_not_quote_dispatch() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = live_fixture(
+        &a,
+        scripted(vec![(
+            f::updates::GetState::CONSTRUCTOR_ID,
+            Err(RpcFailure::Other(Failure::Revoked)),
+        )]),
+    )
+    .await;
+    let lane = c.wire.courier();
+    assert!(matches!(
+        lane.ask(&f::updates::GetState {}).await,
+        Err(RpcFailure::Other(Failure::Revoked))
+    ));
+    let lease = Arc::new(());
+    assert_eq!(
+        c.execute(quote(&source(), &lease)).await,
+        Err(Failure::Stale)
+    );
+    assert!(c.outbox.pending().is_empty());
+    assert!(matches!(
+        c.wire.next().await.unwrap(),
+        UpdatesLike::ConnectionClosed
+    ));
 }
 
 /// The journal knows texts with a quote and forwards, never both in one.
