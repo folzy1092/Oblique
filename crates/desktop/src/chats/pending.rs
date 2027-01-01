@@ -9,14 +9,14 @@ use eframe::egui::{
 use oblique_telegram::{Command, ForwardOutcome, MessageId, PeerId};
 use std::time::Duration;
 
-use super::presence::messages;
+use super::{presence::messages, question::meant};
 
 const WAIT: &str = "Дождитесь ответа Telegram.";
 /// Telegram does not say for how long it remembers a repeated forward.
 const CHECK_FIRST: &str = "Сначала проверьте, не дошла ли пересылка до этого чата.";
 
-/// After a line has gone, the next one lies under the pointer. A second click
-/// was not meant for it.
+/// A line which comes or goes moves the others below the pointer, and so does a
+/// window which closes. A second click was not meant for them.
 const SETTLE: f64 = 0.5;
 
 /// A stored forward names neither the messages nor their chat.
@@ -37,25 +37,29 @@ fn forwarded(forward: &StoredForward, silent: bool, time: &str, status: &str) ->
     format!("Пересылка · {count} · {time}{status}")
 }
 
-/// Whether the lines of this chat have stood still for long enough.
+/// Whether the lines of this chat have stood still for long enough, with nothing
+/// in front of them.
 fn settled(ui: &Ui, m: &Model, peer: PeerId) -> bool {
     let own = m.pending.iter().filter(|item| item.peer == peer);
     let ids: Vec<_> = own.map(|item| item.id).collect();
-    let now = ui.input(|i| i.time);
-    let key = Id::unique(("pending-lines", m.scope, peer));
-    let changed = ui.data_mut(|data| {
-        let (shown, changed) = data.get_temp_mut_or(key, (Vec::<i64>::new(), f64::MIN));
-        if shown.iter().any(|id| !ids.contains(id)) {
-            *changed = now;
-        }
-        *shown = ids;
-        *changed
-    });
-    let settled = now - changed >= SETTLE;
-    if !settled {
-        ui.request_repaint_after(Duration::from_millis(50));
+    if ids.is_empty() {
+        return false;
     }
-    settled
+    let now = ui.input(|i| i.time);
+    let covered = ui.memory(|memory| memory.top_modal_layer().is_some());
+    let key = Id::unique(("pending-lines", m.scope, peer));
+    let since = ui.data_mut(|data| {
+        let (shown, since) = data.get_temp_mut_or(key, (vec![], now));
+        if covered || *shown != ids {
+            (*shown, *since) = (ids, now);
+        }
+        *since
+    });
+    let left = SETTLE - (now - since);
+    if left > 0. {
+        ui.request_repaint_after(Duration::from_secs_f64(left));
+    }
+    left <= 0.
 }
 
 pub(super) fn row_height(ui: &Ui) -> f32 {
@@ -192,7 +196,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 if item.forward.is_some() {
                                     retry = retry.on_hover_text(CHECK_FIRST);
                                 }
-                                if retry.clicked() {
+                                if meant(&retry) {
                                     command = Some(match item.forward {
                                         Some(_) => Command::RetryForward(item.id),
                                         None => Command::Retry(item.id),
@@ -202,7 +206,7 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 let abort = ui
                                     .add_enabled(ready, abort)
                                     .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.");
-                                if why(abort).clicked() {
+                                if meant(&why(abort)) {
                                     command = Some(Command::Abort(item.id));
                                 }
                             });
@@ -567,6 +571,9 @@ mod tests {
         ctx.enable_accesskit();
         let mut model = queue(1);
         model.pending[0].options.schedule_date = Some(1);
+        for _ in 0..3 {
+            render(&ctx, &mut model, vec![]).drop_without_applying_deltas();
+        }
         let mut frame = render(&ctx, &mut model, vec![]);
         let nodes = frame.platform_output.accesskit_update.take().unwrap().nodes;
         frame.drop_without_applying_deltas();
@@ -885,6 +892,45 @@ mod tests {
                 }
                 assert_eq!(m.commands.len(), 1);
             }
+        }
+    }
+
+    #[test]
+    fn a_line_which_arrives_moves_the_buttons_and_they_wait_again() {
+        let ctx = Context::default();
+        let mut m = queue(0);
+        let click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        for id in 1..=3 {
+            forward(&mut m, id);
+            render_after(&ctx, &mut m, vec![], 0.03).drop_without_applying_deltas();
+            let frame = render_after(&ctx, &mut m, vec![], 0.03);
+            let place = hit(&frame, "Отменить повтор");
+            frame.drop_without_applying_deltas();
+            render_after(&ctx, &mut m, click(place), 0.03).drop_without_applying_deltas();
+            assert!(m.commands.is_empty(), "{id} lines");
+            for _ in 0..4 {
+                render(&ctx, &mut m, vec![]).drop_without_applying_deltas();
+            }
+            render(&ctx, &mut m, click(place)).drop_without_applying_deltas();
+            assert_eq!(std::mem::take(&mut m.commands).len(), 1, "{id} lines");
+        }
+        // The way from one button to the other in a busy frame.
+        let frame = render(&ctx, &mut m, vec![]);
+        let [retry, abort] = ["Повторить", "Отменить повтор"].map(|label| hit(&frame, label));
+        frame.drop_without_applying_deltas();
+        for (from, to) in [(retry, abort), (abort, retry)] {
+            let mut events = click(from);
+            events.push(egui::Event::PointerMoved(to));
+            render(&ctx, &mut m, events).drop_without_applying_deltas();
+            assert!(m.commands.is_empty());
         }
     }
 

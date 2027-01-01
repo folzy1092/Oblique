@@ -795,6 +795,48 @@ fn enter_right_after_the_way_back_chooses_nobody() {
     assert!(chat.recipient().is_some());
 }
 
+/// The buttons of a line lie behind the window.
+#[test]
+fn a_double_click_which_closes_the_window_reaches_no_line_behind_it() {
+    let mut met = 0;
+    for size in [(420., 480.), (700., 600.), (1000., 700.), (1360., 860.)] {
+        for chats in [3, 30] {
+            for from in ["Отмена", "Повторить", "Отменить повтор"] {
+                let mut chat = Chat::new(size.into(), chats);
+                let line = oblique_telegram::Event::ForwardPending {
+                    request: None,
+                    peer: PeerId(1),
+                    random_id: 7,
+                    left: 1,
+                    options: Default::default(),
+                };
+                chat.model.ingest(chat.model.scope, line);
+                let line = ["Повторить", "Отменить повтор"].map(|label| chat.place(label));
+                chat.model.commands.clear();
+                begin(&mut chat.model, PeerId(1), MessageId(1));
+                chat.texts();
+                let pos = match from {
+                    "Повторить" => line[0],
+                    "Отменить повтор" => line[1],
+                    cancel => chat.place(cancel),
+                };
+                chat.double_click(pos);
+                let lines = |c: &Command| matches!(c, Command::RetryForward(_) | Command::Abort(_));
+                assert!(!chat.model.commands.iter().any(lines), "{size:?} {from}");
+                let below = |button: &Pos2| (*button - pos).abs().x < 30. && button.y == pos.y;
+                if chat.model.forward.is_none() && line.iter().any(below) {
+                    met += 1;
+                    // A while later it is meant.
+                    chat.texts();
+                    chat.click(from);
+                    assert!(chat.model.commands.iter().any(lines), "{size:?} {from}");
+                }
+            }
+        }
+    }
+    assert!(met > 4, "{met}");
+}
+
 /// Whoever clicks and goes on has not clicked where the pointer is by now.
 #[test]
 fn a_click_and_the_way_to_something_else_in_one_frame_do_nothing() {
