@@ -87,9 +87,23 @@ impl Prepared {
         selected: bool,
         digest: impl FnOnce(&[u8]) -> Option<Digests>,
     ) -> Option<Self> {
-        let bytes = Zeroizing::new(bytes);
+        Self::from_selected_buffer(scope, name, Zeroizing::new(bytes), || selected, digest)
+    }
+
+    /// Take ownership of a selected, already zeroizing buffer. The trusted
+    /// adapter computes both digests from this allocation, which remains the
+    /// backing store for every part. Never unwrap it into an ordinary Vec or
+    /// reopen the source. A revoked selection is rejected before or after
+    /// digesting; confirming and sending still have their separate gates.
+    pub fn from_selected_buffer(
+        scope: Scope,
+        name: String,
+        bytes: Zeroizing<Vec<u8>>,
+        mut permitted: impl FnMut() -> bool,
+        digest: impl FnOnce(&[u8]) -> Option<Digests>,
+    ) -> Option<Self> {
         let len = u64::try_from(bytes.len()).ok()?;
-        if !selected
+        if !permitted()
             || !(1..=MAX_BYTES).contains(&len)
             || !scope.valid()
             || !safe_name(&name)
@@ -98,6 +112,9 @@ impl Prepared {
             return None;
         }
         let hash = digest(&bytes)?;
+        if !permitted() {
+            return None;
+        }
         let identity = NEXT_STAGE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .ok()?;
@@ -287,6 +304,80 @@ mod tests {
         );
         assert!(Prepared::new(scope(), "safe.txt".into(), vec![b'a'], true, |_| None).is_none());
     }
+    #[test]
+    fn a_zeroizing_selection_remains_the_same_allocation_through_digest_and_parts() {
+        let input = Zeroizing::new(vec![b'x'; PART_BYTES as usize + 1]);
+        let address = input.as_ptr();
+        let prepared = Prepared::from_selected_buffer(
+            scope(),
+            "x.txt".into(),
+            input,
+            || true,
+            |bytes| {
+                assert_eq!(bytes.as_ptr(), address);
+                synthetic(bytes)
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.name(), "x.txt");
+        assert_eq!(prepared.size(), PART_BYTES + 1);
+        let mut upload = prepared.confirm(scope(), true, 11).unwrap();
+        let part = upload.next_part(scope(), true).unwrap();
+        assert_eq!(part.bytes.as_ptr(), address);
+        let ticket = part.ticket;
+        assert!(upload.acknowledge(scope(), true, ticket, Ack::Accepted));
+        let part = upload.next_part(scope(), true).unwrap();
+        assert_eq!(
+            part.bytes.as_ptr(),
+            address.wrapping_add(PART_BYTES as usize)
+        );
+        assert_eq!(part.bytes, b"x");
+    }
+
+    #[test]
+    fn oversized_lease_mismatch_digest_failure_and_revocation_never_admit_a_selection() {
+        for size in [0, MAX_BYTES as usize + 1] {
+            assert!(
+                Prepared::from_selected_buffer(
+                    scope(),
+                    "x.txt".into(),
+                    Zeroizing::new(vec![b'x'; size]),
+                    || true,
+                    |_| panic!(),
+                )
+                .is_none()
+            );
+        }
+        let buffered = || Zeroizing::new(vec![b'x']);
+        let changed = Scope {
+            generation: 2,
+            ..scope()
+        };
+        let mut calls = 0;
+        assert!(
+            Prepared::from_selected_buffer(
+                scope(),
+                "x.txt".into(),
+                buffered(),
+                || {
+                    calls += 1;
+                    calls == 1
+                },
+                synthetic
+            )
+            .is_none()
+        );
+        assert_eq!(calls, 2);
+        assert!(
+            Prepared::from_selected_buffer(scope(), "x.txt".into(), buffered(), || true, |_| None)
+                .is_none()
+        );
+        let prepared =
+            Prepared::from_selected_buffer(scope(), "x.txt".into(), buffered(), || true, synthetic)
+                .unwrap();
+        assert!(prepared.confirm(changed, true, 11).is_none());
+    }
+
     #[test]
     fn exact_parts_are_the_immutable_bytes_and_md5_descriptor_is_one_shot() {
         let mut bytes = vec![b'a'; PART_BYTES as usize + 1];
