@@ -722,14 +722,16 @@ async fn quiz_waits_for_ordered_transport_recovery_and_dropped_ticket() {
 
 #[test]
 fn unsupported_quiz_variants_and_restricted_rows_are_not_interactive() {
-    for case in 0..4 {
+    for case in 0..6 {
         let mut row = quiz_row(71120 + case, false, None);
         let definition = quiz_media(&mut row).0;
         match case {
             0 => definition.multiple_choice = true,
             1 => definition.subscribers_only = true,
             2 => definition.open_answers = true,
-            _ => row.noforwards = true,
+            3 => row.noforwards = true,
+            4 => definition.answers.clear(),
+            _ => definition.answers[1] = definition.answers[0].clone(),
         }
         assert!(!crate::polls::row_marker(&row));
     }

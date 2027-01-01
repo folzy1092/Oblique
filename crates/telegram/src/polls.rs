@@ -290,14 +290,7 @@ fn projected(
     Ok(view)
 }
 
-fn definition(
-    scope: Scope,
-    owner: i64,
-    peer: PeerId,
-    id: MessageId,
-    poll: &e::Poll,
-) -> Result<PollView, Failure> {
-    let e::Poll::Poll(poll) = poll;
+fn poll_parts(poll: &t::Poll) -> Result<(String, Vec<Choice>), Failure> {
     if poll.id == 0
         || poll.quiz && poll.multiple_choice
         || poll.open_answers
@@ -327,6 +320,18 @@ fn definition(
             voters: None,
         });
     }
+    Ok((question, choices))
+}
+
+fn definition(
+    scope: Scope,
+    owner: i64,
+    peer: PeerId,
+    id: MessageId,
+    poll: &e::Poll,
+) -> Result<PollView, Failure> {
+    let e::Poll::Poll(poll) = poll;
+    let (question, choices) = poll_parts(poll)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -366,8 +371,14 @@ pub(crate) fn row_marker(row: &t::Message) -> bool {
     eligible_row(row)
         && chats::peer_id(&row.peer_id).is_ok_and(ordinary_peer)
         && matches!(&row.media, Some(e::MessageMedia::Poll(m))
-            if m.attached_media.is_none() && matches!(&m.poll,e::Poll::Poll(p)
-                if !(p.quiz && p.multiple_choice) && !p.open_answers && !p.subscribers_only && p.countries_iso2.is_none()))
+        if m.attached_media.is_none() && matches!(&m.poll,e::Poll::Poll(p)
+            if if p.quiz {
+                // A broken/unsupported quiz keeps its ordinary media line,
+                // not a button that can never open a valid quiz.
+                poll_parts(p).is_ok()
+            } else {
+                !p.open_answers && !p.subscribers_only && p.countries_iso2.is_none()
+            }))
 }
 
 fn results(view: &mut PollView, value: &e::PollResults) -> Result<(), Failure> {
