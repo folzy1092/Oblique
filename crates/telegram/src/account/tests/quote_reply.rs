@@ -1,6 +1,7 @@
 //! Actual ordered worker with synthetic TL, no live account or network.
 use super::*;
 use crate::quote_reply_state::{Context, Request, guard::Guard};
+use crate::wire::ROOM;
 use std::cell::Cell;
 
 const USER: u32 = f::users::GetFullUser::CONSTRUCTOR_ID;
@@ -472,23 +473,33 @@ async fn retry_fenced_after_exact_read_preserves_the_original_intent() {
     assert!(events.try_recv().is_err() && c.outbox.lookup(random_id).is_some());
 }
 
+fn status(user_id: i64) -> UpdatesLike {
+    packet(
+        t::UpdateUserStatus {
+            user_id,
+            status: t::UserStatusRecently { by_me: false }.into(),
+        }
+        .into(),
+    )
+}
+
+fn inspect(up: &UpdatesLike) -> Result<(), Failure> {
+    crate::quote_reply_state::submit::queued(up, PeerId(6), MessageId(9))
+}
+
+async fn take_status(wire: &mut Wire, expected: i64) {
+    let UpdatesLike::Updates(e::Updates::UpdateShort(short)) = wire.next().await.unwrap() else {
+        panic!("expected presence before later packets")
+    };
+    assert!(matches!(short.update, e::Update::UserStatus(u) if u.user_id == expected));
+}
+
 #[tokio::test]
 async fn inspected_packets_retain_fifo_and_backpressure_is_bounded() {
     let (a, _events) = account(Arc::new(TestVault::default()));
     let mut c = live_fixture(&a, scripted(vec![])).await;
     let (tx, rx) = mpsc::channel(32);
     c.wire = Wire::fixture_with(c.wire.session.clone(), scripted(vec![]), rx);
-    let status = |user_id| {
-        packet(
-            t::UpdateUserStatus {
-                user_id,
-                status: t::UserStatusRecently { by_me: false }.into(),
-            }
-            .into(),
-        )
-    };
-    let inspect =
-        |up: &UpdatesLike| crate::quote_reply_state::submit::queued(up, PeerId(6), MessageId(9));
     for n in 1..=16 {
         tx.try_send(status(n)).unwrap();
     }
@@ -498,11 +509,7 @@ async fn inspected_packets_retain_fifo_and_backpressure_is_bounded() {
     assert_eq!(c.wire.check_waiting(inspect), Err(Failure::Stale));
     assert_eq!(c.wire.waiting(), 18);
     for n in 1..=17 {
-        assert!(
-            matches!(c.wire.next().await.unwrap(), UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort {
-            update: e::Update::UserStatus(u), ..
-        })) if u.user_id == n)
-        );
+        take_status(&mut c.wire, n).await;
     }
     assert_eq!(c.wire.check_waiting(inspect), Err(Failure::Changed));
     assert_eq!(c.wire.waiting(), 1);
@@ -514,21 +521,54 @@ async fn inspected_packets_retain_fifo_and_backpressure_is_bounded() {
         }))
     ));
     assert_eq!(c.wire.waiting(), 0);
+    tx.try_send(status(18)).unwrap();
+    assert_eq!(c.wire.check_waiting(inspect), Ok(()));
     drop(tx);
     assert_eq!(c.wire.check_waiting(inspect), Err(Failure::Stale));
+    take_status(&mut c.wire, 18).await;
+}
+
+#[tokio::test]
+async fn already_inspected_presence_cannot_hide_or_shift_a_receiver_overflow() {
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = live_fixture(&a, scripted(vec![])).await;
+    let (tx, rx) = mpsc::channel(ROOM);
+    c.wire = Wire::fixture_with(c.wire.session.clone(), scripted(vec![]), rx);
+    tx.try_send(status(1)).unwrap();
+    assert_eq!(c.wire.check_waiting(inspect), Ok(()));
+    let end = ROOM as i64 + 1;
+    for n in 2..=end {
+        tx.try_send(status(n)).unwrap();
+    }
+    assert!(tx.try_send(status(end + 1)).is_err());
+    assert_eq!(c.wire.check_waiting(inspect), Err(Failure::Stale));
+    take_status(&mut c.wire, 1).await;
+    take_status(&mut c.wire, 2).await;
+    tx.try_send(status(end + 2)).unwrap();
+    for n in 3..=end {
+        take_status(&mut c.wire, n).await;
+    }
+    assert_eq!(c.wire.check_waiting(inspect), Err(Failure::Stale));
+    assert!(matches!(
+        c.wire.next().await.unwrap(),
+        UpdatesLike::ConnectionClosed
+    ));
+    take_status(&mut c.wire, end + 2).await;
+    assert_eq!(c.wire.waiting(), 0);
 }
 
 #[tokio::test]
 async fn separate_lane_session_refusal_waits_for_actor_recovery_not_quote_dispatch() {
     let (a, _events) = account(Arc::new(TestVault::default()));
-    let mut c = live_fixture(
-        &a,
-        scripted(vec![(
-            f::updates::GetState::CONSTRUCTOR_ID,
-            Err(RpcFailure::Other(Failure::Revoked)),
-        )]),
-    )
-    .await;
+    let mut c = live_fixture(&a, scripted(vec![])).await;
+    let (tx, rx) = mpsc::channel(8);
+    let rpc = scripted(vec![(
+        f::updates::GetState::CONSTRUCTOR_ID,
+        Err(RpcFailure::Other(Failure::Revoked)),
+    )]);
+    c.wire = Wire::fixture_with(c.wire.session.clone(), rpc, rx);
+    tx.try_send(status(7)).unwrap();
+    assert_eq!(c.wire.check_waiting(inspect), Ok(()));
     let lane = c.wire.courier();
     assert!(matches!(
         lane.ask(&f::updates::GetState {}).await,
@@ -540,6 +580,7 @@ async fn separate_lane_session_refusal_waits_for_actor_recovery_not_quote_dispat
         Err(Failure::Stale)
     );
     assert!(c.outbox.pending().is_empty());
+    take_status(&mut c.wire, 7).await;
     assert!(matches!(
         c.wire.next().await.unwrap(),
         UpdatesLike::ConnectionClosed
