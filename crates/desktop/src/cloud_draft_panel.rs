@@ -67,7 +67,7 @@ enum Phase {
     Ready(Inspection),
     Recheck(Inspection),
     Write(Body),
-    Done(Key, Status),
+    Done(Current, Status),
 }
 
 pub(crate) struct Panel {
@@ -86,6 +86,12 @@ impl Default for Panel {
 
 fn admissible(current: Current) -> bool {
     current.key.valid() && current.revision > 0 && current.ordinary
+}
+
+/// A completed comparison claiming equality is only true of that exact
+/// editor revision; historical save/receipt statuses are not equality proofs.
+fn done_current(bound: Current, status: Status, current: Current) -> bool {
+    admissible(current) && current.key == bound.key && (status != Status::Same || current == bound)
 }
 
 impl Panel {
@@ -121,8 +127,8 @@ impl Panel {
     }
 
     fn finish(&mut self, status: Status) {
-        let key = self.active.take().map(|(request, _)| request.current.key);
-        self.phase = key.map_or(Phase::Closed, |key| Phase::Done(key, status));
+        let current = self.active.take().map(|(request, _)| request.current);
+        self.phase = current.map_or(Phase::Closed, |current| Phase::Done(current, status));
     }
 
     fn owns(&self, request: Request, current: Current) -> bool {
@@ -137,8 +143,8 @@ impl Panel {
     /// Invoke on any editor revision, active-pane, rights or scope change.
     /// No text from an invalidated comparison remains visible.
     pub(crate) fn reconcile(&mut self, current: Option<Current>) {
-        if let Phase::Done(key, _) = &self.phase
-            && !current.is_some_and(|current| admissible(current) && current.key == *key)
+        if let Phase::Done(bound, status) = &self.phase
+            && !current.is_some_and(|current| done_current(*bound, *status, current))
         {
             self.close();
             return;
@@ -147,7 +153,7 @@ impl Panel {
             && !current.is_some_and(|current| self.owns(*request, current))
         {
             if matches!(self.phase, Phase::Write(_))
-                && current.is_some_and(|new| new.key == request.current.key)
+                && current.is_some_and(|new| admissible(new) && new.key == request.current.key)
             {
                 self.finish(Status::Unconfirmed);
             } else {
@@ -172,6 +178,13 @@ impl Panel {
                 Status::Changed
             };
             self.finish(status);
+        } else if let Phase::Done(bound, status) = &mut self.phase
+            && bound.key == key
+            && *status == Status::Same
+        {
+            // A live hint invalidates equality, not a historical durable save
+            // or an acknowledgement. It never authorizes an automatic read.
+            *status = Status::Changed;
         }
     }
 
@@ -326,7 +339,7 @@ impl Panel {
             Phase::Ready(_) => Status::Changed,
             Phase::Recheck(_) => Status::Rechecking,
             Phase::Write(_) => Status::Saving,
-            Phase::Done(key, status) if admissible(current) && current.key == *key => *status,
+            Phase::Done(bound, status) if done_current(*bound, *status, current) => *status,
             Phase::Done(_, _) => Status::Closed,
         }
     }

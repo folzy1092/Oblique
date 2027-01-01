@@ -531,3 +531,103 @@ fn retired_upload_or_wrong_owner_serial_cannot_change_active_write_status() {
     assert_eq!(panel.status(other, &local), Status::Closed);
     assert_eq!(panel.status(now, &local), Status::Closed);
 }
+
+#[test]
+fn equal_status_is_bound_to_exact_editor_revision_and_remote_hint() {
+    let now = current();
+    let newer = Current { revision: 2, ..now };
+    let local = body("same");
+    let mut panel = Panel::default();
+    let read = ready(&mut panel, now, &local, "same");
+    assert_eq!(read.lease.strong_count(), 0);
+    assert_eq!(panel.status(now, &local), Status::Same);
+    // Even retyping identical bytes is a different editor revision and is
+    // not evidence the remote state or current editor still matches.
+    assert_eq!(panel.status(newer, &local), Status::Closed);
+    panel.reconcile(Some(newer));
+    assert_eq!(panel.status(now, &local), Status::Closed);
+    // Fresh comparison is equal; hints for unrelated owner or peer do not
+    // change that display, but an exact same-key hint invalidates it.
+    ready(&mut panel, newer, &local, "same");
+    panel.remote_changed(Key {
+        owner: 17,
+        ..now.key
+    });
+    panel.remote_changed(Key {
+        peer: PeerId(45),
+        ..now.key
+    });
+    assert_eq!(panel.status(newer, &local), Status::Same);
+    panel.remote_changed(now.key);
+    assert_eq!(panel.status(newer, &local), Status::Changed);
+    assert!(panel.texts(newer, &local).is_none());
+    assert!(panel.keep_local(newer, &local).is_err());
+    assert!(panel.use_cloud(newer, &local).is_err());
+}
+
+#[test]
+fn historical_save_status_remains_truthful_but_never_means_current_equality() {
+    let now = current();
+    let newer = Current { revision: 2, ..now };
+    let local = body("local");
+    let mut panel = Panel::default();
+    ready(&mut panel, now, &local, "cloud");
+    let check = panel.use_cloud(now, &local).unwrap();
+    panel.observed(check.request, now, &local, remote("cloud", 1), |_, _, _| {
+        Ok(())
+    });
+    let after = body("edited again");
+    panel.reconcile(Some(newer));
+    panel.remote_changed(newer.key);
+    assert_eq!(panel.status(newer, &after), Status::LocalSaved);
+    ready(&mut panel, newer, &after, "cloud");
+    let upload = panel.keep_local(newer, &after).unwrap();
+    panel.uploaded(
+        upload.request,
+        newer,
+        &after,
+        Outcome::AcceptedNeedsReadback,
+    );
+    let next = Current { revision: 3, ..now };
+    panel.reconcile(Some(next));
+    panel.remote_changed(next.key);
+    assert_eq!(panel.status(next, &after), Status::AcceptedNeedsReadback);
+    assert_eq!(panel.status(other_owner(next), &after), Status::Closed);
+}
+
+#[test]
+fn uncertain_write_only_survives_admissible_same_key_editor_not_hidden_return() {
+    let now = current();
+    let local = body("local");
+    for unavailable in [
+        None,
+        Some(Current {
+            ordinary: false,
+            ..now
+        }),
+        Some(Current { revision: 0, ..now }),
+    ] {
+        let mut panel = Panel::default();
+        ready(&mut panel, now, &local, "cloud");
+        let retired = panel.keep_local(now, &local).unwrap();
+        panel.reconcile(unavailable);
+        assert_eq!(retired.lease.strong_count(), 0);
+        panel.reconcile(Some(now));
+        panel.uploaded(retired.request, now, &local, Outcome::AcceptedNeedsReadback);
+        assert_eq!(panel.status(now, &local), Status::Closed);
+    }
+    let mut panel = Panel::default();
+    ready(&mut panel, now, &local, "cloud");
+    let retired = panel.keep_local(now, &local).unwrap();
+    let newer = Current { revision: 2, ..now };
+    panel.reconcile(Some(newer));
+    assert_eq!(retired.lease.strong_count(), 0);
+    assert_eq!(panel.status(newer, &local), Status::Unconfirmed);
+    panel.uploaded(
+        retired.request,
+        newer,
+        &local,
+        Outcome::AcceptedNeedsReadback,
+    );
+    assert_eq!(panel.status(newer, &local), Status::Unconfirmed);
+}
