@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A single explicit forward. Its line in the other chat repeats it.
+use super::question::{Click, Control, Reply};
 use super::{active_window, content, question, shot};
 use crate::model::Model;
 use crate::theme::Palette;
@@ -75,6 +76,10 @@ impl Forward {
 
     fn source(&self) -> PeerId {
         self.rows[0].peer
+    }
+
+    fn id(&self) -> egui::Id {
+        egui::Id::unique(("forward", self.scope, self.source(), self.rows[0].id.0))
     }
 
     /// Why nothing can go on with it. The reason is empty if the person sees it
@@ -175,6 +180,8 @@ pub(crate) const EARLIER_WAITING: &str = "Одна из прошлых пере�
 pub(crate) const PAUSED: &str = "Пересылка ждёт над полем ввода в чате получателя.";
 
 const NOT_FORWARDED: &str = "Ничего не переслано.";
+const MORE: &str =
+    "Вместе с сообщением уйдёт и то, чего здесь не видно: кнопки, страница, картинка или файл.";
 const PAID: &str = "Этот чат берёт плату за сообщения. Oblique не платит.";
 const NO_VOICE: &str = "Получатель не принимает голосовые и видеосообщения.";
 
@@ -430,13 +437,21 @@ fn refused(reason: ForwardRefusal) -> String {
     text.into()
 }
 
+/// What one frame begins with.
+struct Frame {
+    first: bool,
+    ready: bool,
+    veiled: bool,
+    /// What the keys have asked for.
+    chord: Click,
+}
+
 pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, p: Palette) {
     revoke(m);
     let Some(f) = m.forward.as_mut() else { return };
     // Escape belongs to an input method as long as it composes.
-    let composes = f.targets.composes(ctx);
+    let composes = f.recipient.is_none() && f.targets.composes(ctx);
     let source = f.source();
-    f.pause.first(ctx);
     if !composes && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         return cancel(m);
     }
@@ -451,66 +466,84 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, p: Palette) 
     let hidden = |peer| targets::hidden(m, peer, p.streamer);
     if f.pending.is_none() && f.recipient.as_ref().is_some_and(|r| hidden(r.peer)) {
         f.recipient = None;
-        f.targets.left();
+        f.pause.again();
     }
+    // The person answers what the last frame has shown.
     let ready = f.pause.ready;
+    let first = f.pause.first(ctx);
     let group = m.dialog(source).and_then(|d| d.group.as_deref());
     let text = p.streamer.elsewhere(source, group).text;
     let veiled = f.rows.iter().any(|row| content::veiled(row, text, &p));
-    let mut close = false;
-    let mut confirm = false;
-    let asks = f.asks() && ready && !veiled;
-    if let Some(silent) = crate::chat_keys::sends(ctx).filter(|_| asks) {
-        f.silent |= silent;
-        confirm = true;
-    }
-    let dialog = egui::Modal::new(egui::Id::unique((
-        "forward",
-        f.scope,
-        source,
-        f.rows[0].id.0,
-    )))
-    .show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 70.).clamp(240., 460.));
+    let chords = crate::chat_keys::sends(ctx);
+    let chord = match chords[..] {
+        [] => Click::No,
+        _ if !f.asks() || !ready || veiled => Click::No,
+        [_] if !question::pressed(ctx) => Click::Own,
+        _ => Click::Unclear,
+    };
+    let shown = (f.hide, f.silent);
+    let mut reply = Reply::Waits;
+    let dialog = question::dialog(ctx, f.id(), p, |ui| {
         if f.recipient.is_some() {
-            question(ui, m, &mut f, veiled, &p, &mut close, &mut confirm);
+            let frame = Frame {
+                first,
+                ready,
+                veiled,
+                chord,
+            };
+            reply = question(ui, m, &mut f, &p, &frame);
             return;
         }
         ui.heading("Кому переслать?");
         ui.weak("Все загруженные чаты");
-        let height = (ctx.content_rect().height() - 295.).clamp(65., 350.);
-        let picked = f.targets.show(ui, m, &f.rows, height, p.streamer, composes);
-        if picked.is_some() {
-            f.recipient = picked;
-            f.pause = Default::default();
+        f.recipient = f.targets.show(ui, m, &f.rows, p.streamer, composes, ready);
+        if f.recipient.is_some() {
+            f.targets.left();
+            f.pause.again();
             ui.ctx().request_repaint();
         }
-        close = ui.add_enabled(ready, egui::Button::new("Отмена")).clicked();
+        let cancel = ui.add_enabled(f.pause.ready, egui::Button::new("Отмена"));
+        if ready && question::click(&cancel, Control::Cancel) == Click::Own {
+            reply = Reply::Cancels;
+        }
     });
-    // The second half of a double click can also land beside the window.
-    if close || dialog.should_close() && ready && !composes {
-        m.forward = Some(f);
-        cancel(m);
-        return;
+    // The window lies in front of the rest, also for a click which egui finds
+    // beside it only at the end of the frame.
+    let window = dialog.response.rect;
+    let inside = |event: &egui::Event| match event {
+        egui::Event::PointerButton { pos, .. } => window.contains(*pos),
+        _ => false,
+    };
+    let beside = dialog.backdrop_response.clicked();
+    if beside && ready && !ctx.input(|i| i.events.iter().any(inside)) {
+        reply = Reply::Cancels;
     }
-    if confirm {
-        f.confirm(m);
-        ctx.request_repaint();
+    match reply {
+        Reply::Waits => (),
+        Reply::Cancels => {
+            m.forward = Some(f);
+            return cancel(m);
+        }
+        Reply::Accepts => {
+            f.silent |= chords == [true];
+            f.confirm(m);
+            ctx.request_repaint();
+        }
+        // What goes is what the person has seen.
+        Reply::Unclear => {
+            (f.hide, f.silent) = shown;
+            f.pause.again();
+            ctx.request_repaint();
+        }
     }
     m.forward = Some(f);
 }
 
 /// Everything which goes, where to, and the last choices.
-fn question(
-    ui: &mut egui::Ui,
-    m: &Model,
-    f: &mut Forward,
-    veiled: bool,
-    p: &Palette,
-    close: &mut bool,
-    confirm: &mut bool,
-) {
-    let Some(r) = &f.recipient else { return };
+fn question(ui: &mut egui::Ui, m: &Model, f: &mut Forward, p: &Palette, frame: &Frame) -> Reply {
+    let Some(r) = &f.recipient else {
+        return Reply::Waits;
+    };
     ui.heading("Переслать?");
     let saved = m.saved_messages(r.peer) == Some(true);
     let hide = !saved && targets::hidden(m, r.peer, p.streamer);
@@ -530,12 +563,13 @@ fn question(
     ui.label(options::what(&f.rows));
     let more = f.rows.iter().any(|row| row.extra.more);
     // Room for what stands below.
-    let taken = 270. + if f.trouble.is_some() { 60. } else { 0. } + if more { 40. } else { 0. };
+    let notes = [f.trouble.is_some(), more].map(|note| if note { 45. } else { 0. });
+    let taken = 270. + notes.iter().sum::<f32>();
     egui::ScrollArea::vertical()
         .max_height((ui.ctx().content_rect().height() - taken).clamp(40., 350.))
         .show(ui, |ui| {
             for row in &f.rows {
-                let text = if veiled {
+                let text = if frame.veiled {
                     crate::streamer::HIDDEN.to_owned()
                 } else {
                     content::found(row)
@@ -544,52 +578,78 @@ fn question(
             }
         });
     if more {
-        ui.weak("В сообщении есть кнопки или ссылка на страницу, которые Oblique не показывает.");
+        ui.weak(MORE);
     }
     ui.separator();
     if f.pending.is_some() {
         ui.label("Проверяем права и пересылаем…");
         ui.weak("Закрытие окна не отзовёт уже отправленное.");
-        let button = egui::Button::new("Закрыть");
-        *close = ui.add_enabled(f.pause.ready, button).clicked();
-        return;
+        let close = ui.add_enabled(f.pause.ready, egui::Button::new("Закрыть"));
+        return match question::click(&close, Control::Accept) {
+            Click::No => Reply::Waits,
+            Click::Own => Reply::Cancels,
+            Click::Unclear => Reply::Unclear,
+        };
     }
-    // The clicks before were meant for something else.
-    ui.add_enabled_ui(f.pause.ready, |ui| {
-        options::show(ui, &f.rows, &mut f.hide);
+    // They are the same ones whatever else the question says by now.
+    let id = f.id();
+    let own = |part: &str| egui::UiBuilder::new().scope_id(id.with(part));
+    let boxes = ui.scope_builder(own("boxes"), |ui| {
+        // The clicks before were meant for something else.
+        if !f.pause.ready {
+            ui.disable();
+        }
+        let click = options::show(ui, &f.rows, &mut f.hide);
         ui.weak(if f.hide == Hide::Nothing {
             "Telegram может показать имя автора и ссылку на его профиль."
         } else {
             "Имена отправителей будут скрыты."
         });
-        ui.checkbox(&mut f.silent, "Без звука");
-        if let Some(text) = &f.trouble {
-            ui.colored_label(ui.visuals().error_fg_color, text);
-        }
-        // Nobody could tell what would go.
-        if veiled {
-            ui.label("Сообщение скрыто. Чтобы переслать его, выключите режим стримера.");
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Назад").clicked() {
-                f.recipient = None;
-                f.trouble = None;
-                f.targets.left();
-                f.pause = Default::default();
-            }
-            *close = ui.button("Отмена").clicked();
-            if !veiled {
-                let accept = ui.button("Переслать");
-                // The clicks before this one were meant for something else.
-                let repeated = accept.double_clicked() || accept.triple_clicked();
-                match question::click(&accept, question::Control::Accept) {
-                    question::Click::Own => *confirm |= !repeated,
-                    question::Click::Unclear => f.pause.again(),
-                    question::Click::No => (),
-                }
-            }
-        });
+        click.and(question::tick(ui, &mut f.silent, "Без звука"))
     });
+    if let Some(text) = &f.trouble {
+        ui.colored_label(ui.visuals().error_fg_color, text);
+    }
+    // Nobody could tell what would go.
+    if frame.veiled {
+        ui.label("Сообщение скрыто. Чтобы переслать его, выключите режим стримера.");
+    }
+    let buttons = ui.scope_builder(own("buttons"), |ui| {
+        let row = ui.horizontal_wrapped(|ui| {
+            let button =
+                |ui: &mut egui::Ui, word| ui.add_enabled(f.pause.ready, egui::Button::new(word));
+            let back = question::click(&button(ui, "Назад"), Control::Accept);
+            let cancel = ui.button("Отмена");
+            if frame.first {
+                cancel.request_focus();
+            }
+            let send = if frame.veiled {
+                Click::No
+            } else {
+                question::accepts(&button(ui, "Переслать"))
+            };
+            // Nobody has seen it for long enough before.
+            let cancel = match question::click(&cancel, Control::Cancel) {
+                _ if !frame.ready => Click::No,
+                click => click,
+            };
+            (back, cancel, send)
+        });
+        row.inner
+    });
+    let (back, cancel, send) = buttons.inner;
+    let send = send.and(frame.chord);
+    match boxes.inner.and(back).and(send) {
+        _ if cancel == Click::Own => return Reply::Cancels,
+        click if click.and(cancel) == Click::Unclear => return Reply::Unclear,
+        _ if send == Click::Own => return Reply::Accepts,
+        _ => (),
+    }
+    if back == Click::Own {
+        (f.recipient, f.trouble) = (None, None);
+        f.pause.again();
+    }
+    Reply::Waits
 }
 
 /// A forward after the question and its answer. The worker has the command.

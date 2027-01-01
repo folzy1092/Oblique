@@ -102,33 +102,33 @@ fn search_binding(key: Key, mods: Modifiers) -> Option<SearchKey> {
     }
 }
 
-/// Mod+Enter in a question which sends something: whether without a sound.
-/// Nothing else hears of the key, because it would also press the button which
-/// has the focus. One which is held since the last window does not count.
-pub fn sends(ctx: &Context) -> Option<bool> {
+/// Mod+Enter in a question which sends something: for every press whether it is
+/// without a sound. Nothing else hears of the key, because it would also press
+/// what has the focus. One which is held does not count.
+pub fn sends(ctx: &Context) -> Vec<bool> {
+    let mut presses = vec![];
     ctx.input_mut(|input| {
-        let sends = |event: &Event| match *event {
-            Event::Key {
+        input.events.retain(|event| {
+            let Event::Key {
                 key,
                 modifiers,
                 pressed: true,
                 repeat,
                 ..
-            } => match compose_binding(key, modifiers)? {
-                Compose::Submit => Some((false, repeat)),
-                Compose::Silent => Some((true, repeat)),
-                Compose::TogglePreview => None,
-            },
-            _ => None,
-        };
-        let (at, (silent, repeat)) = input
-            .events
-            .iter()
-            .enumerate()
-            .find_map(|(at, event)| Some((at, sends(event)?)))?;
-        input.events.remove(at);
-        (!repeat).then_some(silent)
-    })
+            } = *event
+            else {
+                return true;
+            };
+            let silent = match compose_binding(key, modifiers) {
+                Some(Compose::Submit) => false,
+                Some(Compose::Silent) => true,
+                _ => return true,
+            };
+            presses.extend((!repeat).then_some(silent));
+            false
+        });
+    });
+    presses
 }
 
 fn compose_binding(key: Key, mods: Modifiers) -> Option<Compose> {

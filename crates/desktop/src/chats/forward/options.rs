@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What goes to the other chat, and what its copies leave out. MawGram
 //! 005e8da8, ui/chat/forward_options_box.cpp.
-use crate::chats::presence::plural;
+use crate::chats::{
+    presence::plural,
+    question::{Click, tick},
+};
 use eframe::egui::Ui;
 use oblique_telegram::{Hide, Kind, Message, MessageId};
 
@@ -76,9 +79,9 @@ fn offered(rows: &[Message]) -> bool {
 
 /// Two switches for three choices: a copy without its caption never names the
 /// sender, and one with the name always has the caption.
-pub(super) fn show(ui: &mut Ui, rows: &[Message], hide: &mut Hide) {
+pub(super) fn show(ui: &mut Ui, rows: &[Message], hide: &mut Hide) -> Click {
     if !offered(rows) {
-        return;
+        return Click::No;
     }
     let album = rows[0].extra.album;
     let one = rows.len() == 1 || album.is_some() && rows.iter().all(|r| r.extra.album == album);
@@ -88,22 +91,25 @@ pub(super) fn show(ui: &mut Ui, rows: &[Message], hide: &mut Hide) {
     } else {
         "Показать имена отправителей"
     };
-    if ui.checkbox(&mut names, label).changed() {
+    let first = tick(ui, &mut names, label);
+    if first == Click::Own {
         *hide = if names { Hide::Nothing } else { Hide::Names };
     }
     let label = match captions(rows) {
-        0 => return,
+        0 => return first,
         1 => "Показать подпись",
         _ => "Показать подписи",
     };
     let mut captions = *hide != Hide::Captions;
-    if ui.checkbox(&mut captions, label).changed() {
+    let second = tick(ui, &mut captions, label);
+    if second == Click::Own {
         *hide = if captions {
             Hide::Names
         } else {
             Hide::Captions
         };
     }
+    first.and(second)
 }
 
 #[cfg(test)]

@@ -424,7 +424,10 @@ fn nothing_is_forwarded_to_a_chat_whose_name_is_hidden() {
     assert!(x.secrets().is_empty(), "{:?}", x.secrets());
 
     x.s.theme.streamer.set(MODE, false);
-    x.settle();
+    // The window grows to the length of the list.
+    for _ in 0..4 {
+        x.settle();
+    }
     assert!(!explained(&x));
     let target = x.spots.iter().find(|(text, _)| text.starts_with("2 · "));
     let target = target.expect("a chat to forward to").0.clone();

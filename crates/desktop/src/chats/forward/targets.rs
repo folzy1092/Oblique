@@ -3,6 +3,7 @@
 //! ShowForwardMessagesBox: Saved Messages first, then every loaded chat. The
 //! messages can also go into their own chat again.
 use super::{Recipient, target_bar};
+use crate::chats::question::meant;
 use crate::model::{Model, dialog_search};
 use crate::streamer::Streamer;
 use eframe::egui::{self, Event, ImeEvent, Key, Modifiers};
@@ -100,6 +101,11 @@ impl Keys {
                     choose |= !repeat;
                     false
                 }
+                // Enter was meant for the row which was marked then.
+                Event::Key {
+                    key: Key::ArrowDown | Key::ArrowUp,
+                    ..
+                } => !choose,
                 _ => true,
             });
             if composes {
@@ -142,7 +148,8 @@ impl Targets {
         busy
     }
 
-    /// The search gets the cursor again after a step back.
+    /// The question follows. After a step back the search gets the cursor again,
+    /// and nobody can tell what an input method has done since.
     pub(super) fn left(&mut self) {
         (self.focused, self.composing) = (false, false);
     }
@@ -182,11 +189,12 @@ impl Targets {
         ui: &mut egui::Ui,
         m: &Model,
         rows: &[Message],
-        height: f32,
         streamer: Streamer,
         composes: bool,
+        ready: bool,
     ) -> Option<Recipient> {
         self.complete_order(m);
+        let height = (ui.ctx().content_rect().height() - 295.).clamp(65., 350.);
         let id = egui::Id::unique(("forward-search", m.scope));
         let free = ui.memory(|mem| mem.focused().is_none_or(|focus| focus == id));
         let keys = if free {
@@ -219,15 +227,20 @@ impl Targets {
             .saturating_sub(keys.up);
         let at = open.get(next).map(|r| r.peer);
         // Nobody has seen yet what the last letter has found.
-        let mut chosen = at.filter(|_| keys.choose && !field.changed());
+        let mut chosen = at.filter(|_| ready && keys.choose && !field.changed());
         egui::ScrollArea::vertical()
             .max_height(height)
             .show(ui, |ui| {
                 for row in shown {
-                    let text = match m.saved_messages(row.peer) {
+                    let mut text = match m.saved_messages(row.peer) {
                         Some(true) => SAVED.to_owned(),
                         _ => format!("{} · {}", row.peer.0, row.title),
                     };
+                    // Also for whoever cannot hover over it.
+                    if let Some(bar) = &row.bar {
+                        text += " · ";
+                        text += bar;
+                    }
                     let button = egui::Button::new(text)
                         .truncate()
                         .selected(at == Some(row.peer));
@@ -243,7 +256,7 @@ impl Targets {
                     if at == Some(row.peer) && keys.down + keys.up > 0 {
                         button.scroll_to_me(None);
                     }
-                    if button.clicked() {
+                    if ready && meant(&button) {
                         chosen = Some(row.peer);
                     }
                     if let Some(bar) = &row.bar {

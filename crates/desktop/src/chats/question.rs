@@ -116,6 +116,16 @@ pub(super) enum Click {
     Unclear,
 }
 
+impl Click {
+    /// Two answers in one frame are none.
+    pub(super) fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::No, click) | (click, Self::No) => click,
+            _ => Self::Unclear,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
     /// Nothing can be lost here, so whoever wants out gets out.
@@ -209,6 +219,42 @@ pub(crate) fn meant(response: &Response) -> bool {
     click(response, Control::Accept) == Click::Own
 }
 
+/// For the button which cannot be taken back. The second click of a double one
+/// was meant for something else.
+pub(super) fn accepts(button: &Response) -> Click {
+    let repeated = button.double_clicked() || button.triple_clicked();
+    match click(button, Control::Accept) {
+        Click::Own if repeated => Click::No,
+        click => click,
+    }
+}
+
+/// Whether the frame holds anything by which a control can be meant.
+pub(super) fn pressed(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| match event {
+            Event::PointerButton { .. } | Event::AccessKitActionRequest(_) => true,
+            Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                ..
+            } => matches!(
+                key,
+                Key::Enter
+                    | Key::Space
+                    | Key::Tab
+                    | Key::Escape
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+            ),
+            _ => false,
+        })
+    })
+}
+
 /// What the person does with the buttons of a question.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reply {
@@ -234,18 +280,12 @@ pub(super) fn buttons(
         if first {
             cancel.request_focus();
         }
-        let mut accepts = Click::No;
+        let mut confirms = Click::No;
         if let Some((word, ready)) = accept {
             let label = RichText::new(word).color(p.danger);
-            let accept = ui.add_enabled(ready, Button::new(label));
-            // The clicks before this one were meant for something else.
-            let repeated = accept.double_clicked() || accept.triple_clicked();
-            accepts = match click(&accept, Control::Accept) {
-                Click::Own if repeated => Click::No,
-                click => click,
-            };
+            confirms = accepts(&ui.add_enabled(ready, Button::new(label)));
         }
-        match (click(&cancel, Control::Cancel), accepts) {
+        match (click(&cancel, Control::Cancel), confirms) {
             (Click::Own, _) => Reply::Cancels,
             (Click::Unclear, _) | (_, Click::Unclear) => Reply::Unclear,
             (_, Click::Own) => Reply::Accepts,
