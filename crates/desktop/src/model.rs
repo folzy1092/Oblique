@@ -425,6 +425,9 @@ pub struct Model {
     pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
+    pub(crate) moderation: Option<crate::chats::moderation::Panel>,
+    pub(crate) moderation_wanted: Option<PeerId>,
+    pub(crate) moderation_width: f32,
     pub(crate) removal: Option<crate::chats::removal::Removal>,
     pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
     pub(crate) deletion: Option<crate::chats::deletion::Deletion>,
@@ -549,6 +552,9 @@ impl Model {
             message_link: None,
             shot: None,
             poll: None,
+            moderation: None,
+            moderation_wanted: None,
+            moderation_width: 0.,
             removal: None,
             removal_doubts: vec![],
             deletion: None,
@@ -1744,7 +1750,33 @@ impl Model {
             }
             _ => (),
         }
+        match &event {
+            Event::Auth(auth) if *auth != Auth::Authorized => {
+                crate::chats::moderation::cancel(self)
+            }
+            Event::Qr(_) | Event::Repairing | Event::SyncDelayed(true) => {
+                crate::chats::moderation::cancel(self)
+            }
+            Event::HistoryReset { peer } => crate::chats::moderation::changed(self, *peer),
+            Event::Groups(changes) => {
+                for (peer, _) in changes {
+                    crate::chats::moderation::changed(self, Some(*peer));
+                }
+            }
+            Event::Sharing(changes) => {
+                for (peer, _) in changes {
+                    crate::chats::moderation::changed(self, Some(*peer));
+                }
+            }
+            _ => (),
+        }
         match event {
+            Event::ModerationViewed { request, result } => {
+                crate::chats::moderation::viewed(self, request, result)
+            }
+            Event::ModerationRemoved { request, result } => {
+                crate::chats::moderation::removed(self, request, result)
+            }
             Event::PollViewed { request, result } => {
                 crate::chats::poll::finished(self, request, result)
             }
@@ -2618,6 +2650,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
+        crate::chats::moderation::revoke(self);
         crate::chats::question::revoke(self);
     }
 }

@@ -331,6 +331,7 @@ impl App {
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::question::close(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::moderation::cancel(&mut self.model);
             crate::chats::message_link::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
@@ -517,6 +518,7 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        crate::chats::moderation::cancel(&mut self.model);
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
@@ -857,6 +859,11 @@ impl App {
     /// Whatever is on the screen, the account goes on. Nobody sees a chat which
     /// is `covered` by an open photograph, so nothing says that it is read.
     fn end_frame(&mut self, ctx: &egui::Context, covered: bool) {
+        if covered {
+            chats::moderation::cancel(&mut self.model);
+        } else {
+            self.revoke_moderation(ctx);
+        }
         self.ask_about_chats(ctx);
         self.tell_drawn(ctx);
         if self.photo_viewer.is_open() {
@@ -970,7 +977,26 @@ impl App {
             self.model.shared_history_cancel();
         }
     }
+    fn revoke_moderation(&mut self, ctx: &egui::Context) {
+        if !self.shared_history_route_allowed() || self.unseen(ctx) || !self.model.shows_chats() {
+            chats::moderation::cancel(&mut self.model);
+        } else {
+            chats::moderation::sync(ctx, &mut self.model, self.settings.theme.streamer);
+        }
+    }
     fn submit(&mut self, command: Command) {
+        if matches!(
+            &command,
+            Command::OpenModeration { .. } | Command::RemoveBasicMember { .. }
+        ) && (!self.shared_history_route_allowed()
+            || !chats::moderation::admits_command(
+                &self.model,
+                &command,
+                self.settings.theme.streamer,
+            ))
+        {
+            return;
+        }
         if self.photo_viewer.is_open()
             && matches!(
                 &command,
@@ -1118,6 +1144,20 @@ impl App {
                         // Saved Messages.
                         owner: Some(tg::PeerId(900_000)),
                     }),
+                ),
+                Command::OpenModeration { request, .. } => self.model.ingest(
+                    scope,
+                    tg::Event::ModerationViewed {
+                        request,
+                        result: Err(tg::Failure::Unsupported),
+                    },
+                ),
+                Command::RemoveBasicMember { ref intent } => self.model.ingest(
+                    scope,
+                    tg::Event::ModerationRemoved {
+                        request: intent.request(),
+                        result: Err(tg::Failure::Unsupported),
+                    },
                 ),
                 Command::Contacts { request } => {
                     let contacts = crate::contacts::lab::contacts(&self.model);
@@ -1564,6 +1604,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.revoke_moderation(ctx);
         chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         // Raw Escape/focus/close revokes history before worker ingress, even
         // if another widget consumes Escape later this frame.
@@ -1728,6 +1769,7 @@ impl App {
                 }
             };
             self.diagnostics.received(event_number == 63);
+            self.revoke_moderation(ctx);
             self.receive(ctx, event);
             if event_number == 63 {
                 ctx.request_repaint();
@@ -2692,6 +2734,7 @@ impl eframe::App for App {
         self.sync_inline_copy(&ctx);
         crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
         crate::streamer::Streamer::cover(&ctx);
+        self.model.moderation_wanted = None;
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
         let revoked = std::mem::take(&mut self.photo_viewer_revoke);

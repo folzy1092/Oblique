@@ -1,0 +1,792 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Synthetic basic-group roster and deliberate remove RPC; never a live account.
+use super::*;
+use crate::moderation as m;
+
+const READ: u32 = f::messages::GetFullChat::CONSTRUCTOR_ID;
+const REMOVE: u32 = f::messages::DeleteChatUser::CONSTRUCTOR_ID;
+fn scope(generation: u64) -> Scope {
+    Scope {
+        account: AccountId(2),
+        generation,
+    }
+}
+// Production admission must come from the current ordered worker and UI
+// scope, not from the saved roster. These wrappers set the explicit fixture
+// admission only for the existing positive/negative scripted scenarios.
+fn admitted(scope: Scope, peer: PeerId) -> m::Admission {
+    m::Admission {
+        scope,
+        peer,
+        allowed: true,
+        ordered: true,
+    }
+}
+async fn open(
+    wire: &Wire,
+    scope: Scope,
+    peer: PeerId,
+    ticket: &m::ModerationTicket,
+) -> Result<m::ModerationView, Failure> {
+    m::open(wire, admitted(scope, peer), ticket).await
+}
+fn selected(
+    view: &m::ModerationView,
+    index: usize,
+    ticket: &m::ModerationTicket,
+) -> m::RemovalIntent<()> {
+    m::RemovalIntent::for_test(1, (), view.clone(), index, ticket)
+}
+async fn remove(
+    wire: &Wire,
+    view: &m::ModerationView,
+    index: usize,
+    ticket: &m::ModerationTicket,
+) -> Result<m::ModerationOutcome, Failure> {
+    m::remove(
+        wire,
+        &selected(view, index, ticket),
+        admitted(view.scope(), view.peer()),
+    )
+    .await
+}
+async fn remove_with(
+    wire: &Wire,
+    view: &m::ModerationView,
+    index: usize,
+    ticket: &m::ModerationTicket,
+    before: impl FnOnce(),
+) -> Result<m::ModerationOutcome, Failure> {
+    m::remove_with(
+        wire,
+        &selected(view, index, ticket),
+        admitted(view.scope(), view.peer()),
+        || {
+            before();
+            Ok(true)
+        },
+    )
+    .await
+}
+fn person(id: i64, name: &str) -> e::User {
+    let e::User::User(mut u) = user(id, id == 5) else {
+        panic!("fixture")
+    };
+    u.first_name = Some(name.into());
+    u.access_hash = Some(id + 10);
+    u.into()
+}
+fn creator(id: i64) -> e::ChatParticipant {
+    t::ChatParticipantCreator {
+        user_id: id,
+        rank: None,
+    }
+    .into()
+}
+fn member(id: i64) -> e::ChatParticipant {
+    t::ChatParticipant {
+        user_id: id,
+        inviter_id: 5,
+        date: 123,
+        rank: None,
+    }
+    .into()
+}
+fn admin(id: i64) -> e::ChatParticipant {
+    t::ChatParticipantAdmin {
+        user_id: id,
+        inviter_id: 5,
+        date: 123,
+        rank: None,
+    }
+    .into()
+}
+fn group(
+    id: i64,
+    owner: bool,
+    participants: Vec<e::ChatParticipant>,
+    users: Vec<e::User>,
+) -> e::messages::ChatFull {
+    let count = participants.len() as i32;
+    // Layer233 chat / chatFull flags=0 except creator, no optional fields.
+    let mut cb = u32::from(owner).to_le_bytes().to_vec();
+    cb.extend(id.to_le_bytes());
+    cb.extend("Synthetic group".to_owned().to_bytes());
+    cb.extend(0x37c1011cu32.to_le_bytes()); // chatPhotoEmpty
+    cb.extend(count.to_le_bytes());
+    cb.extend(123i32.to_le_bytes());
+    cb.extend(1i32.to_le_bytes());
+    let chat = t::Chat::from_bytes(&cb).unwrap();
+    let participants: e::ChatParticipants = t::ChatParticipants {
+        chat_id: id,
+        participants,
+        version: 1,
+    }
+    .into();
+    let mut fb = vec![0; 4];
+    fb.extend(id.to_le_bytes());
+    fb.extend(String::new().to_bytes());
+    fb.extend(participants.to_bytes());
+    fb.extend(0x99622c0cu32.to_le_bytes());
+    fb.extend([0; 4]); // peerNotifySettings flags=0
+    let info = t::ChatFull::from_bytes(&fb).unwrap();
+    t::messages::ChatFull {
+        full_chat: info.into(),
+        chats: vec![chat.into()],
+        users,
+    }
+    .into()
+}
+fn roster(id: i64) -> e::messages::ChatFull {
+    group(
+        id,
+        true,
+        vec![creator(5), member(6), admin(7)],
+        vec![person(5, "Owner"), person(6, "Member"), person(7, "Admin")],
+    )
+}
+fn after(id: i64) -> e::messages::ChatFull {
+    group(
+        id,
+        true,
+        vec![creator(5), admin(7)],
+        vec![person(5, "Owner"), person(7, "Admin")],
+    )
+}
+fn role_changed(id: i64) -> e::messages::ChatFull {
+    group(
+        id,
+        true,
+        vec![creator(5), admin(6), admin(7)],
+        vec![person(5, "Owner"), person(6, "Member"), person(7, "Admin")],
+    )
+}
+fn reply(v: e::messages::ChatFull) -> (u32, Result<Vec<u8>, RpcFailure>) {
+    (READ, Ok(v.to_bytes()))
+}
+fn terminal() -> (u32, Result<Vec<u8>, RpcFailure>) {
+    (REMOVE, Ok(0xe317af7eu32.to_le_bytes().to_vec()))
+} // UpdatesTooLong, refresh is authoritative.
+
+#[tokio::test]
+async fn owner_removes_only_selected_ordinary_member_without_revoking_history() {
+    let id = 71101;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let script = scripted(vec![
+        reply(roster(id)),
+        reply(roster(id)),
+        terminal(),
+        reply(after(id)),
+    ]);
+    let rpc: Script = Box::new(move |bytes| {
+        let kind = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        if kind == REMOVE {
+            let request = f::messages::DeleteChatUser::from_boxed_bytes(&bytes).unwrap();
+            assert_eq!(request.chat_id, id);
+            assert!(!request.revoke_history);
+            assert!(
+                matches!(request.user_id,e::InputUser::User(u) if u.user_id==6 && u.access_hash==16)
+            );
+        } else {
+            let request = f::messages::GetFullChat::from_boxed_bytes(&bytes).unwrap();
+            assert_eq!(request.chat_id, id);
+        }
+        script(bytes)
+    });
+    let c = authorized_fixture(&a, rpc).await;
+    let ticket = m::ModerationConsent::default();
+    let weak = ticket.ticket();
+    let view = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert_eq!(view.members().count(), 3);
+    assert!(!view.can_remove(0));
+    assert!(view.can_remove(1));
+    assert!(!view.can_remove(2));
+    assert!(matches!(
+        remove(&c.wire, &view, 0, &weak).await,
+        Err(Failure::Denied)
+    ));
+    assert!(matches!(
+        remove(&c.wire, &view, 2, &weak).await,
+        Err(Failure::Denied)
+    ));
+    let outcome = remove(&c.wire, &view, 1, &weak).await.unwrap();
+    assert!(outcome.confirmed_absent);
+    assert_eq!(outcome.view.unwrap().members().count(), 2);
+}
+
+#[tokio::test]
+async fn sealed_second_eligible_member_is_the_only_mutation_and_cannot_replay() {
+    let id = 71114;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let before = || {
+        group(
+            id,
+            true,
+            vec![creator(5), member(6), member(7)],
+            vec![person(5, "Owner"), person(6, "First"), person(7, "Second")],
+        )
+    };
+    let after = group(
+        id,
+        true,
+        vec![creator(5), member(6)],
+        vec![person(5, "Owner"), person(6, "First")],
+    );
+    let script = scripted(vec![
+        reply(before()),
+        reply(before()),
+        terminal(),
+        reply(after),
+    ]);
+    let rpc: Script = Box::new(move |bytes| {
+        if u32::from_le_bytes(bytes[..4].try_into().unwrap()) == REMOVE {
+            let r = f::messages::DeleteChatUser::from_boxed_bytes(&bytes).unwrap();
+            assert!(
+                matches!(r.user_id, e::InputUser::User(u) if u.user_id == 7 && u.access_hash == 17)
+            );
+            assert_eq!(r.chat_id, id);
+            assert!(!r.revoke_history);
+        }
+        script(bytes)
+    });
+    let c = authorized_fixture(&a, rpc).await;
+    let consent = m::ModerationConsent::default();
+    let admission = admitted(scope(1), PeerId(-id));
+    let view = m::open(&c.wire, admission, &consent.ticket())
+        .await
+        .unwrap();
+    assert!(view.can_remove(1) && view.can_remove(2));
+    let (seal, chosen) = consent.select_removal(17, admission.peer, view, 2);
+    assert!(seal.admits(&chosen, &consent));
+    assert!(
+        m::remove(&c.wire, &chosen, admission)
+            .await
+            .unwrap()
+            .confirmed_absent
+    );
+    assert!(!seal.admits(&chosen, &consent));
+    assert!(matches!(
+        m::remove(&c.wire, &chosen, admission).await,
+        Err(Failure::Stale)
+    ));
+}
+
+#[tokio::test]
+async fn changed_target_permission_and_ambiguous_names_never_dispatch_mutation() {
+    let id = 71102;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let duplicate_names = group(
+        id,
+        true,
+        vec![creator(5), member(6), member(7)],
+        vec![person(5, "Owner"), person(6, "Same"), person(7, "Same")],
+    );
+    let c = authorized_fixture(
+        &a,
+        scripted(vec![
+            reply(roster(id)),
+            reply(role_changed(id)),
+            reply(duplicate_names),
+        ]),
+    )
+    .await;
+    let ticket = m::ModerationConsent::default();
+    let weak = ticket.ticket();
+    let view = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert!(matches!(
+        remove(&c.wire, &view, 1, &weak).await,
+        Err(Failure::Changed)
+    ));
+    let same = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert!(!same.can_remove(1) && !same.can_remove(2));
+}
+
+#[tokio::test]
+async fn unknown_remove_outcome_retains_process_fence_across_worker_generation() {
+    let id = 71103;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let c = authorized_fixture(
+        &a,
+        scripted(vec![
+            reply(roster(id)),
+            reply(roster(id)),
+            (REMOVE, Err(RpcFailure::Other(Failure::Timeout))),
+        ]),
+    )
+    .await;
+    let ticket = m::ModerationConsent::default();
+    let weak = ticket.ticket();
+    let old = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert!(matches!(
+        remove(&c.wire, &old, 1, &weak).await,
+        Err(Failure::Unconfirmed)
+    ));
+    drop(c);
+    let c = authorized_fixture(&a, scripted(vec![reply(roster(id))])).await;
+    let next_consent = m::ModerationConsent::default();
+    let weak = next_consent.ticket();
+    let next = open(&c.wire, scope(2), PeerId(-id), &weak).await.unwrap();
+    assert!(!next.can_remove(1));
+    assert!(matches!(
+        remove(&c.wire, &next, 1, &weak).await,
+        Err(Failure::Denied)
+    ));
+}
+
+#[tokio::test]
+async fn mismatched_roster_and_lost_ticket_fail_closed_before_remove() {
+    let id = 71104;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let duplicate = group(
+        id,
+        true,
+        vec![creator(5), member(6), member(6)],
+        vec![person(5, "Owner"), person(6, "Member")],
+    );
+    let c = authorized_fixture(&a, scripted(vec![reply(duplicate), reply(roster(id))])).await;
+    let ticket = m::ModerationConsent::default();
+    let weak = ticket.ticket();
+    assert!(matches!(
+        open(&c.wire, scope(1), PeerId(-id), &weak).await,
+        Err(Failure::Unconfirmed)
+    ));
+    let view = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    drop(ticket);
+    assert!(matches!(
+        remove(&c.wire, &view, 1, &weak).await,
+        Err(Failure::Stale)
+    ));
+}
+
+#[tokio::test]
+async fn ordinary_member_can_read_but_not_remove_and_channels_are_rejected() {
+    let id = 71105;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let other_owner = group(
+        id,
+        false,
+        vec![member(5), creator(6), member(7)],
+        vec![person(5, "Me"), person(6, "Owner"), person(7, "Member")],
+    );
+    let c = authorized_fixture(&a, scripted(vec![reply(other_owner)])).await;
+    let ticket = m::ModerationConsent::default();
+    let weak = ticket.ticket();
+    assert!(matches!(
+        open(&c.wire, scope(1), PeerId(-1_000_000_000_001), &weak).await,
+        Err(Failure::Unsupported)
+    ));
+    let view = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert_eq!(view.members().count(), 3);
+    assert!(!view.can_remove(2));
+    assert!(matches!(
+        remove(&c.wire, &view, 2, &weak).await,
+        Err(Failure::Denied)
+    ));
+}
+
+#[tokio::test]
+async fn newer_roster_same_member_requires_fresh_confirmation() {
+    let id = 71106;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let e::messages::ChatFull::Full(mut newer) = roster(id);
+    let e::ChatFull::Full(ref mut details) = newer.full_chat else {
+        panic!()
+    };
+    let e::ChatParticipants::Participants(ref mut participants) = details.participants else {
+        panic!()
+    };
+    participants.version = 2;
+    let e::Chat::Chat(ref mut chat) = newer.chats[0] else {
+        panic!()
+    };
+    chat.version = 2;
+    let c = authorized_fixture(&a, scripted(vec![reply(roster(id)), reply(newer.into())])).await;
+    let ticket = m::ModerationConsent::default();
+    let weak = ticket.ticket();
+    let view = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert!(matches!(
+        remove(&c.wire, &view, 1, &weak).await,
+        Err(Failure::Changed)
+    ));
+}
+
+#[tokio::test]
+async fn visually_ambiguous_names_need_distinct_verified_public_handles() {
+    fn named(id: i64, name: &str, username: &str) -> e::User {
+        let e::User::User(mut user) = person(id, name) else {
+            panic!("fixture")
+        };
+        user.username = Some(username.into());
+        user.into()
+    }
+    let id = 71108;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let make = |users| group(id, true, vec![creator(5), member(6), member(7)], users);
+    let initial = make(vec![
+        person(5, "Owner"),
+        person(6, "Member"),
+        person(7, "Mem\u{200b}ber"),
+    ]);
+    let normalized = make(vec![
+        person(5, "Owner"),
+        person(6, "Same Name"),
+        person(7, "same  name"),
+    ]);
+    let canonical = make(vec![
+        person(5, "Owner"),
+        person(6, "Café"),
+        person(7, "Cafe\u{301}"),
+    ]);
+    let distinct = make(vec![
+        person(5, "Владелец"),
+        named(6, "Участник", "member_first"),
+        named(7, "Участник", "member_second"),
+    ]);
+    let changed = make(vec![
+        person(5, "Владелец"),
+        named(6, "Участник", "member_changed"),
+        named(7, "Участник", "member_second"),
+    ]);
+    let unrelated = make(vec![
+        person(5, "Владелец"),
+        named(6, "Участник", "member_first"),
+        person(7, "Уча\u{200b}стник"),
+    ]);
+    let duplicate = make(vec![
+        person(5, "Owner"),
+        named(6, "Same", "member_first"),
+        named(7, "Same", "MEMBER_FIRST"),
+    ]);
+    let c = authorized_fixture(
+        &a,
+        scripted(vec![
+            reply(initial),
+            reply(normalized),
+            reply(canonical),
+            reply(distinct),
+            reply(changed),
+            reply(unrelated),
+            reply(duplicate),
+        ]),
+    )
+    .await;
+    let ticket = m::ModerationConsent::default();
+    let weak = ticket.ticket();
+    for _ in 0..3 {
+        let v = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+        assert!(!v.can_remove(1) && !v.can_remove(2));
+    }
+    let v = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert_eq!(v.action_identity(1).as_deref(), Some("@member_first"));
+    assert_eq!(v.action_identity(2).as_deref(), Some("@member_second"));
+    assert!(v.can_remove(1) && v.can_remove(2));
+    assert!(matches!(
+        remove(&c.wire, &v, 1, &weak).await,
+        Err(Failure::Changed)
+    ));
+    let v = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert!(v.can_remove(1) && !v.can_remove(2));
+    let v = open(&c.wire, scope(1), PeerId(-id), &weak).await.unwrap();
+    assert!(!v.can_remove(1) && !v.can_remove(2));
+}
+
+#[tokio::test]
+async fn cancellation_at_reserved_fence_prevents_delete_rpc() {
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let id = 71109;
+    // Exactly two read replies. Any DELETE or retry panics the scripted endpoint.
+    let c = authorized_fixture(&a, scripted(vec![reply(roster(id)), reply(roster(id))])).await;
+    let consent = m::ModerationConsent::default();
+    let ticket = consent.ticket();
+    let v = open(&c.wire, scope(1), PeerId(-id), &ticket).await.unwrap();
+    assert!(matches!(
+        remove_with(&c.wire, &v, 1, &ticket, || consent.cancel()).await,
+        Err(Failure::Stale)
+    ));
+    assert!(v.can_remove(1)); // canceled reservation released; no ambiguous mutation.
+    assert!(matches!(
+        remove(&c.wire, &v, 1, &ticket).await,
+        Err(Failure::Stale)
+    ));
+}
+
+#[tokio::test]
+async fn explicit_current_scope_and_ordered_admission_required_before_any_rpc() {
+    let id = 71110;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let c = authorized_fixture(&a, scripted(vec![reply(roster(id))])).await;
+    let consent = m::ModerationConsent::default();
+    let ticket = consent.ticket();
+    let yes = admitted(scope(1), PeerId(-id));
+    assert!(matches!(
+        m::open(
+            &c.wire,
+            m::Admission {
+                allowed: false,
+                ..yes
+            },
+            &ticket
+        )
+        .await,
+        Err(Failure::Denied)
+    ));
+    assert!(matches!(
+        m::open(
+            &c.wire,
+            m::Admission {
+                ordered: false,
+                ..yes
+            },
+            &ticket
+        )
+        .await,
+        Err(Failure::Stale)
+    ));
+    let view = m::open(&c.wire, yes, &ticket).await.unwrap();
+    for stale in [
+        m::Admission {
+            scope: scope(2),
+            ..yes
+        },
+        m::Admission {
+            peer: PeerId(-id - 1),
+            ..yes
+        },
+        m::Admission {
+            ordered: false,
+            ..yes
+        },
+    ] {
+        assert!(matches!(
+            m::remove(&c.wire, &selected(&view, 1, &ticket), stale).await,
+            Err(Failure::Stale)
+        ));
+    }
+    assert!(matches!(
+        m::remove(
+            &c.wire,
+            &selected(&view, 1, &ticket),
+            m::Admission {
+                allowed: false,
+                ..yes
+            }
+        )
+        .await,
+        Err(Failure::Denied)
+    ));
+    assert!(view.can_remove(1));
+}
+
+fn queued_packet() -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::Updates(t::Updates {
+        updates: vec![],
+        users: vec![],
+        chats: vec![],
+        date: 5,
+        seq: 0,
+    }))
+}
+
+#[tokio::test]
+async fn ordered_packet_arrival_revokes_roster_and_blocks_mutation_before_dispatch() {
+    let id = 71111;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let (tx, updates) = mpsc::channel(4);
+    let count = std::cell::Cell::new(0);
+    let tx2 = tx.clone();
+    c.wire = Wire::fixture_with(
+        c.wire.session.clone(),
+        Box::new(move |bytes| {
+            assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), READ);
+            let n = count.get() + 1;
+            count.set(n);
+            assert!(n <= 2);
+            if n == 2 {
+                tx2.try_send(queued_packet()).unwrap();
+            }
+            Ok(roster(id).to_bytes())
+        }),
+        updates,
+    );
+    let consent = m::ModerationConsent::default();
+    let ticket = consent.ticket();
+    let view = open(&c.wire, scope(1), PeerId(-id), &ticket).await.unwrap();
+    assert!(matches!(
+        remove(&c.wire, &view, 1, &ticket).await,
+        Err(Failure::Stale)
+    ));
+    assert_eq!(c.wire.waiting(), 1);
+    // A buffered update also prevents opening another roster.
+    assert!(matches!(
+        open(&c.wire, scope(1), PeerId(-id), &ticket).await,
+        Err(Failure::Stale)
+    ));
+}
+
+#[tokio::test]
+async fn malformed_read_payload_is_scoped_but_transport_protocol_stays_transport() {
+    let id = 71112;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let c = authorized_fixture(
+        &a,
+        scripted(vec![
+            (READ, Ok(vec![1, 2])),
+            (READ, Err(RpcFailure::Other(Failure::Protocol))),
+        ]),
+    )
+    .await;
+    let consent = m::ModerationConsent::default();
+    let ticket = consent.ticket();
+    assert!(matches!(
+        open(&c.wire, scope(1), PeerId(-id), &ticket).await,
+        Err(Failure::Unconfirmed)
+    ));
+    assert!(matches!(
+        open(&c.wire, scope(1), PeerId(-id), &ticket).await,
+        Err(Failure::Protocol)
+    ));
+}
+
+#[tokio::test]
+async fn accepted_remove_with_failed_refresh_is_not_replayed_or_reported_as_failed() {
+    let id = 71113;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let c = authorized_fixture(
+        &a,
+        scripted(vec![
+            reply(roster(id)),
+            reply(roster(id)),
+            terminal(),
+            (READ, Err(RpcFailure::Other(Failure::FloodWait(7)))),
+        ]),
+    )
+    .await;
+    let consent = m::ModerationConsent::default();
+    let ticket = consent.ticket();
+    let view = open(&c.wire, scope(1), PeerId(-id), &ticket).await.unwrap();
+    let result = remove(&c.wire, &view, 1, &ticket).await.unwrap();
+    assert!(result.view.is_none() && !result.confirmed_absent);
+    assert_eq!(result.refresh_wait, Some(7));
+    assert!(matches!(
+        remove(&c.wire, &view, 1, &ticket).await,
+        Err(Failure::Stale)
+    ));
+}
+
+// Actual registered actor test: history barrier invalidates only affected
+// selected peer. No real account or RPC outside the script.
+#[tokio::test]
+async fn registered_actor_scopes_and_dispatch_history_barriers_preserve_other_chats() {
+    let (mut owner, mut events) = account(Arc::new(TestVault::default()));
+    owner.generation = Some(1);
+    let id = 71115;
+    let peer = PeerId(-id);
+    owner.shown.send_replace([Some(peer), None]);
+    let target = m::Target {
+        scope: scope(1),
+        peer,
+        secondary: false,
+        epoch: 1,
+    };
+    let mut c = authorized_fixture(
+        &owner,
+        scripted(vec![
+            reply(roster(id)),
+            reply(roster(id)),
+            reply(roster(id)),
+            terminal(),
+            reply(after(id)),
+        ]),
+    )
+    .await;
+    let e::messages::ChatFull::Full(full) = roster(id);
+    c.groups.watch(&[crate::Dialog {
+        peer,
+        group: Some(crate::GroupInfo::project(&full.chats[0]).into()),
+        title: "Synthetic".into(),
+        preview: String::new(),
+        head: Default::default(),
+        top_message: MessageId(0),
+        read_inbox_max_id: MessageId(0),
+        unread: 0,
+        unread_mark: None,
+        pinned: false,
+        mute: crate::dialog_mute::DialogMute::Unknown,
+        archived: false,
+    }]);
+    let consent = m::ModerationConsent::default();
+    let open = Command::OpenModeration {
+        request: 1,
+        target,
+        ticket: consent.ticket(),
+    };
+    assert_eq!(open.validate(), Ok(()));
+    let failure = open.failure_scope();
+    c.command(open).await.unwrap();
+    let Event::ModerationViewed {
+        request: 1,
+        result: Ok(view),
+    } = events.try_recv().unwrap()
+    else {
+        panic!("registered roster missing")
+    };
+    let (_seal, intent) = consent.select_removal(2, target, view, 1);
+    let command = Command::RemoveBasicMember { intent };
+    let dispatch = Dispatch {
+        observed: 0,
+        history_seen: 0,
+        command,
+    };
+    c.reads.reset(Some(PeerId(-id - 1))).unwrap();
+    assert!(!c.reads.stale(&dispatch));
+    c.reads.reset(Some(peer)).unwrap();
+    assert!(c.reads.stale(&dispatch));
+    let removed = dispatch.command.failure_scope();
+    c.process(Input::Stale(removed)).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::ModerationRemoved {
+            request: 2,
+            result: Err(Failure::Stale)
+        })
+    ));
+    c.process(Input::Stale(failure)).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::ModerationViewed {
+            request: 1,
+            result: Err(Failure::Stale)
+        })
+    ));
+    consent.cancel();
+    drop(dispatch);
+    // New explicit roster and newly selected participant after the reset.
+    let consent = m::ModerationConsent::default();
+    let target = m::Target { epoch: 3, ..target };
+    c.command(Command::OpenModeration {
+        request: 3,
+        target,
+        ticket: consent.ticket(),
+    })
+    .await
+    .unwrap();
+    let Event::ModerationViewed {
+        request: 3,
+        result: Ok(view),
+    } = events.try_recv().unwrap()
+    else {
+        panic!("new roster missing")
+    };
+    let (_seal, intent) = consent.select_removal(4, target, view, 1);
+    let dispatch = Dispatch {
+        observed: 0,
+        history_seen: c.reads.issued,
+        command: Command::RemoveBasicMember { intent },
+    };
+    assert!(!c.reads.stale(&dispatch));
+    c.command(dispatch.command).await.unwrap();
+    assert!(
+        matches!(events.try_recv(),Ok(Event::ModerationRemoved{request:4,result:Ok(outcome)}) if outcome.confirmed_absent)
+    );
+}

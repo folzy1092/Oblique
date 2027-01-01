@@ -1024,6 +1024,7 @@ mod link;
 mod marks;
 mod message_delete;
 mod message_link;
+mod moderation;
 mod mutations;
 mod mute;
 mod mute_change;

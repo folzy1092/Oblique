@@ -30,6 +30,7 @@ pub(crate) use inline_buttons::{
 pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
+pub(crate) mod moderation;
 mod mute_menu;
 pub(crate) mod older;
 mod pending;
@@ -2806,6 +2807,7 @@ pub fn render(
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p);
     poll::show(ui.ctx(), m, split, p.streamer);
+    moderation::present(ui.ctx(), m, p.streamer);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }
@@ -2818,6 +2820,7 @@ pub fn render(
         || m.shot.is_some()
         || m.save_document.is_some()
         || m.poll.is_some()
+        || m.moderation.is_some()
         || m.global_search.is_open()
         || m.guard.pending.is_some()
     {

@@ -167,6 +167,7 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
     let mut again = false;
     let mut contact = None;
     let mut invite = false;
+    let mut members = false;
     // A just-requested forum page wins over the wheel momentum from the
     // previous frame. Only this first reveal is immediate; later scrolling
     // remains ordinary and never snaps back to the history.
@@ -275,12 +276,21 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
                     );
                 });
             }
-            if close || jump.is_some() || invite || contact.is_some() {
+            if super::moderation::available(m, peer, p.streamer) {
+                members = p.action(ui, "Участники", false).clicked();
+            }
+            if close || jump.is_some() || invite || contact.is_some() || members {
                 super::forum_topics::close(m);
             } else {
                 super::forum_topics::present(ui, m, peer, modal, !hide.name && !hide.text);
             }
         });
+    if members {
+        m.shared_history_cancel();
+        m.moderation_wanted = Some(peer);
+        shared::dismiss(ui.ctx());
+        return true;
+    }
     if again {
         m.request_profile(peer);
     }

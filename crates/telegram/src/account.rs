@@ -108,6 +108,8 @@ impl ReadBarrier {
     fn stale(&self, d: &Dispatch) -> bool {
         let target = match &d.command {
             Command::Read { peer, .. } => Some((*peer, false)),
+            Command::OpenModeration { target, .. } => Some((target.peer, false)),
+            Command::RemoveBasicMember { intent } => Some((intent.target().peer, false)),
             Command::ForumTopics { key, .. } => Some((key.peer, true)),
             Command::ForumHistory { key, .. } => Some((key.target.peer, true)),
             Command::SharedHistory { request, .. } => Some((PeerId(request.key().peer), false)),
@@ -926,6 +928,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Download(..)
                     | crate::FailureScope::Poll(..)
+                    | crate::FailureScope::ModerationView(..)
+                    | crate::FailureScope::ModerationRemove(..)
                     | crate::FailureScope::ForumTopics(..)
                     | crate::FailureScope::ForumHistory(..)
                     | crate::FailureScope::Read(..)
@@ -1090,6 +1094,10 @@ impl<'a> Connected<'a> {
                 let item = self.outbox.lookup(*id);
                 item.map(|item| (item.method(), item.peer))
             }
+            Command::RemoveBasicMember { intent } => Some((
+                f::messages::DeleteChatUser::CONSTRUCTOR_ID,
+                intent.target().peer,
+            )),
             Command::VotePoll { view, .. } => {
                 Some((f::messages::SendVote::CONSTRUCTOR_ID, view.peer()))
             }
@@ -1162,6 +1170,31 @@ impl<'a> Connected<'a> {
             && self.account.sharing.search_allowed(peer))
     }
 
+    fn moderation_admission(
+        &self,
+        target: crate::moderation::Target,
+        removal: bool,
+    ) -> Result<crate::moderation::Admission, Failure> {
+        let active = crate::Scope {
+            account: self.account.id,
+            generation: self.account.generation.ok_or(Failure::Stale)?,
+        };
+        if active != target.scope {
+            return Err(Failure::Stale);
+        }
+        let allowed=self.auth==Auth::Authorized
+            && self.account.shown.borrow()[usize::from(target.secondary)]==Some(target.peer)
+            && self.groups.get(target.peer).is_some_and(|group| matches!(group,crate::GroupInfo::Active(g)
+                if g.kind==crate::GroupKind::Group && !g.protected && !g.community && g.role.is_some()
+                    && (!removal || g.role==Some(crate::GroupRole::Owner))
+                    && [&g.personal,&g.defaults].into_iter().flatten().all(|l| !l.actions.contains(&crate::GroupAction::ViewMessages))));
+        Ok(crate::moderation::Admission {
+            scope: active,
+            peer: target.peer,
+            allowed,
+            ordered: !self.search_sync_uncertain(),
+        })
+    }
     async fn execute(&mut self, mut command: Command) -> Result<(), Failure> {
         let event = match command {
             Command::LoginQr if matches!(self.auth, Auth::Login | Auth::Qr) => {
@@ -1192,6 +1225,52 @@ impl<'a> Connected<'a> {
                 return self.authorize(Proof::Password).await;
             }
             _ if self.auth != Auth::Authorized => return Err(Failure::State),
+            Command::OpenModeration {
+                request,
+                target,
+                ref ticket,
+            } => {
+                let admission = self.moderation_admission(target, false)?;
+                let result = Box::pin(crate::moderation::open(&self.wire, admission, ticket)).await;
+                if let Err(Failure::FloodWait(seconds)) = result {
+                    self.scoped_wait(seconds, Some(target.peer))?;
+                }
+                let current = self.moderation_admission(target, false)?;
+                let result = if current.allowed && current.ordered {
+                    result
+                } else {
+                    Err(Failure::Stale)
+                };
+                Event::ModerationViewed { request, result }
+            }
+            Command::RemoveBasicMember { ref intent } => {
+                let target = *intent.target();
+                let request = intent.request();
+                let admission = self.moderation_admission(target, true)?;
+                let result = Box::pin(crate::moderation::remove_with(
+                    &self.wire,
+                    intent,
+                    admission,
+                    || {
+                        let current = self.moderation_admission(target, true)?;
+                        Ok(current.allowed && current.ordered)
+                    },
+                ))
+                .await;
+                if let Err(Failure::FloodWait(seconds)) = result {
+                    self.scoped_wait(seconds, Some(target.peer))?;
+                }
+                if let Ok(outcome) = &result
+                    && let Some(seconds) = outcome.refresh_wait
+                {
+                    let persisted = self.scoped_wait(seconds, Some(target.peer));
+                    self.account
+                        .emit(Event::ModerationRemoved { request, result })
+                        .await?;
+                    return persisted;
+                }
+                Event::ModerationRemoved { request, result }
+            }
             Command::OpenPoll {
                 request,
                 scope,

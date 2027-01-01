@@ -34,6 +34,7 @@ mod groups;
 mod headers;
 pub mod inline_buttons;
 mod link;
+pub mod moderation;
 mod mute;
 mod mute_change;
 mod notify_defaults;
@@ -428,6 +429,14 @@ pub enum Command {
         ids: Vec<MessageId>,
     },
     /// Explicit read of a currently selected poll row.
+    OpenModeration {
+        request: u64,
+        target: moderation::Target,
+        ticket: moderation::ModerationTicket,
+    },
+    RemoveBasicMember {
+        intent: moderation::RemovalIntent<moderation::Target>,
+    },
     OpenPoll {
         request: u64,
         scope: Scope,
@@ -897,6 +906,14 @@ pub enum Event {
     /// The same difference also establishes a new incoming delivery. Keep
     /// the final edited projection without displaying the original first.
     RecoveredMessage(Message),
+    ModerationViewed {
+        request: u64,
+        result: Result<moderation::ModerationView, Failure>,
+    },
+    ModerationRemoved {
+        request: u64,
+        result: Result<moderation::ModerationOutcome, Failure>,
+    },
     PollViewed {
         request: u64,
         result: Result<PollView, Failure>,
@@ -1418,6 +1435,11 @@ impl Telegram {
         {
             return Err(Failure::Stale);
         }
+        if matches!(&command,Command::OpenModeration {target,..} if target.scope != scope)
+            || matches!(&command,Command::RemoveBasicMember {intent} if intent.target().scope != scope)
+        {
+            return Err(Failure::Stale);
+        }
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
@@ -1576,6 +1598,8 @@ pub enum FailureScope {
     Shot(u64),
     Download(u64),
     Poll(u64),
+    ModerationView(u64),
+    ModerationRemove(u64),
     Dialogs(bool),
     Folders(folder_projection::Ticket),
     FolderChats(folder_projection::Ticket),
@@ -1613,6 +1637,14 @@ impl FailureScope {
             Self::Forward(request) => Event::Forwarded {
                 request,
                 outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
+            },
+            Self::ModerationView(request) => Event::ModerationViewed {
+                request,
+                result: Err(error),
+            },
+            Self::ModerationRemove(request) => Event::ModerationRemoved {
+                request,
+                result: Err(error),
             },
             Self::Poll(request) => Event::PollViewed {
                 request,
@@ -1784,6 +1816,12 @@ impl Event {
                 outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
                 ..
             }
+            | Self::ModerationViewed {
+                result: Err(error), ..
+            }
+            | Self::ModerationRemoved {
+                result: Err(error), ..
+            }
             | Self::PollViewed {
                 result: Err(error), ..
             }
@@ -1884,6 +1922,10 @@ impl Command {
             Self::CopyMessageLink { request, .. } => FailureScope::MessageLink(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
             Self::Download { request, .. } => FailureScope::Download(request),
+            Self::OpenModeration { request, .. } => FailureScope::ModerationView(request),
+            Self::RemoveBasicMember { ref intent } => {
+                FailureScope::ModerationRemove(intent.request())
+            }
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }
@@ -2069,6 +2111,10 @@ impl Command {
                     && shot::valid(rows)
                     && rows.iter().all(|row| row.text_kind == TextKind::Plain)
             }
+            Self::OpenModeration {
+                request, target, ..
+            } => *request > 0 && target.valid(),
+            Self::RemoveBasicMember { intent } => intent.valid(),
             Self::OpenPoll {
                 request, peer, id, ..
             } => *request > 0 && peer.0 != 0 && id.0 > 0,
