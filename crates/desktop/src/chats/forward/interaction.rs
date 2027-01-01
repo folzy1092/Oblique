@@ -841,7 +841,6 @@ fn a_double_click_which_closes_the_window_reaches_no_line_behind_it() {
     assert!(met > 4, "{met}");
 }
 
-/// Whoever clicks and goes on has not clicked where the pointer is by now.
 /// In a narrow window the chat takes the place of the list, and its lines were
 /// seen before.
 #[test]
@@ -858,7 +857,11 @@ fn a_double_click_which_opens_a_chat_reaches_no_line_in_it() {
             };
             chat.model.ingest(chat.model.scope, line);
         }
-        let buttons = ["Повторить", "Отменить повтор"].map(|label| chat.place(label));
+        // The rail covers the place of the first button up to its last letters.
+        let buttons = [
+            Pos2::new(80., chat.place("Повторить").y),
+            chat.place("Отменить повтор"),
+        ];
         for peer in 1..=30 {
             chat.model.open(PeerId(peer));
             for _ in 0..4 {
@@ -876,12 +879,14 @@ fn a_double_click_which_opens_a_chat_reaches_no_line_in_it() {
             assert!(!chat.model.commands.iter().any(line), "{size:?}");
         }
         // Half a second later the same button does what it says.
+        chat.model.commands.clear();
         chat.click("Отменить повтор");
         let abort = |c: &Command| matches!(c, Command::Abort(_));
         assert!(chat.model.commands.iter().any(abort), "{size:?}");
     }
 }
 
+/// Whoever clicks and goes on has not clicked where the pointer is by now.
 #[test]
 fn a_click_and_the_way_to_something_else_in_one_frame_do_nothing() {
     let on = |chat: &mut Chat, from: &str, to: Pos2| {

@@ -213,7 +213,10 @@ fn digest(mut hasher: impl Hasher, m: &t::Message, extra: &Extra) -> u64 {
     let look = m.entities.as_ref().filter(|list| !list.is_empty());
     let look = look.map(|list| list.to_bytes());
     let shown = (&m.message, look, kind, extra.more, extra.album);
-    (shown, media, edited(m), aims(m)).hash(&mut hasher);
+    (shown, media, edited(m)).hash(&mut hasher);
+    for aim in aims(m) {
+        aim.hash(&mut hasher);
+    }
     hasher.finish()
 }
 
