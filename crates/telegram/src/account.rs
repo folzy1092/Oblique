@@ -36,6 +36,7 @@ mod login;
 mod message_delete;
 mod pins;
 mod recovery;
+mod self_profile_edit;
 pub(crate) use login::LoginControl;
 
 pub(crate) struct Account {
@@ -162,6 +163,7 @@ struct Connected<'a> {
     later: VecDeque<Dispatch>,
     typing: crate::typing::Ingress,
     presence: crate::profile::Loaded,
+    self_profile_editor: self_profile_edit::Editor,
     reactions: crate::reaction_counts::Watches,
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
     pins: [Option<pins::ActivePins>; 2],
@@ -711,6 +713,7 @@ impl<'a> Connected<'a> {
             later: Default::default(),
             typing: Default::default(),
             presence: crate::profile::Loaded::new(&account.shown),
+            self_profile_editor: Default::default(),
             reactions: Default::default(),
             poll_watch: None,
             pins: Default::default(),
@@ -836,6 +839,7 @@ impl<'a> Connected<'a> {
             self.later = Default::default();
             self.typing = Default::default();
             self.presence = crate::profile::Loaded::new(&self.account.shown);
+            self.self_profile_editor.clear();
             self.reactions = Default::default();
             self.restrictions = Default::default();
             self.calls = Default::default();
@@ -949,6 +953,9 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::History(..)
                     | crate::FailureScope::Contacts(..)
                     | crate::FailureScope::Profile(..)
+                    | crate::FailureScope::SelfProfileIdentity
+                    | crate::FailureScope::SelfProfileRead(..)
+                    | crate::FailureScope::SelfProfileSave(..)
                     | crate::FailureScope::Mute(..)
                     | crate::FailureScope::UnreadMark(..)
                     | crate::FailureScope::Removal(..)
@@ -1250,6 +1257,59 @@ impl<'a> Connected<'a> {
                 .is_ok_and(|current| current == Some(owner))
     }
 
+    fn poll_scope_current(&self, scope: crate::Scope) -> bool {
+        self.auth == Auth::Authorized
+            && scope.account == self.account.id
+            && (1..=100).contains(&scope.account.0)
+            && scope.generation > 0
+            && self.account.generation == Some(scope.generation)
+            && !self.search_sync_uncertain()
+    }
+
+    /// The result queue may suspend a completed read. A positive view must
+    /// still belong to this actor, authenticated owner and live lease after
+    /// backpressure, before the result (including a quiz solution) is exposed.
+    async fn publish_poll(
+        &mut self,
+        request: u64,
+        scope: crate::Scope,
+        ticket: &std::sync::Weak<()>,
+        result: Result<crate::PollView, Failure>,
+        watch: bool,
+    ) -> Result<(), Failure> {
+        let permit = self
+            .account
+            .events
+            .reserve()
+            .await
+            .map_err(|_| Failure::Stopped)?;
+        tokio::task::yield_now().await;
+        // Never replace a genuine existing failure with a synthetic one.
+        let result = result.and_then(|view| {
+            if !self.poll_scope_current(scope) {
+                return Err(Failure::Stale);
+            }
+            view.delivery_current(&self.wire, scope, ticket)?;
+            Ok(view)
+        });
+        if watch {
+            self.poll_watch = result
+                .as_ref()
+                .ok()
+                .map(|view| (view.poll_id(), ticket.clone()));
+        } else if result.is_err()
+            && self
+                .poll_watch
+                .as_ref()
+                .is_some_and(|(_, old)| old.ptr_eq(ticket))
+        {
+            self.poll_watch = None;
+        }
+        permit.send(Event::PollViewed { request, result });
+        self.account.notify();
+        Ok(())
+    }
+
     async fn execute(&mut self, mut command: Command) -> Result<(), Failure> {
         let event = match command {
             Command::LoginQr if matches!(self.auth, Auth::Login | Auth::Qr) => {
@@ -1536,19 +1596,18 @@ impl<'a> Connected<'a> {
             Command::OpenPoll {
                 request,
                 scope,
+                owner,
                 peer,
                 id,
                 ref ticket,
             } => {
-                if scope.account != self.account.id {
+                if !self.poll_scope_current(scope) {
                     return Err(Failure::Stale);
                 }
-                let result = crate::polls::open(&self.wire, scope, peer, id, ticket).await;
-                self.poll_watch = result
-                    .as_ref()
-                    .ok()
-                    .map(|view| (view.poll_id(), ticket.clone()));
-                Event::PollViewed { request, result }
+                let result = crate::polls::open(&self.wire, owner, scope, peer, id, ticket).await;
+                return self
+                    .publish_poll(request, scope, ticket, result, true)
+                    .await;
             }
             Command::VotePoll {
                 request,
@@ -1556,7 +1615,7 @@ impl<'a> Connected<'a> {
                 ref indices,
                 ref ticket,
             } => {
-                if view.scope().account != self.account.id {
+                if !self.poll_scope_current(view.scope()) {
                     return Err(Failure::Stale);
                 }
                 // The exact scoped result goes to the UI; ambiguity holds the
@@ -1565,7 +1624,9 @@ impl<'a> Connected<'a> {
                 if let Err(Failure::FloodWait(seconds)) = result {
                     self.scoped_wait(seconds, Some(view.peer()))?;
                 }
-                Event::PollViewed { request, result }
+                return self
+                    .publish_poll(request, view.scope(), ticket, result, false)
+                    .await;
             }
             Command::Dialogs { archived } | Command::FolderPage { archived } => {
                 let index = usize::from(archived);
@@ -1827,6 +1888,48 @@ impl<'a> Connected<'a> {
                 ) => Event::ContactsFailed { request, error },
                 Err(error) => return Err(error),
             },
+            Command::SelfProfileIdentity { scope } => {
+                return self.self_profile_identity(scope).await;
+            }
+            Command::ReadSelfProfile {
+                request,
+                current,
+                owner,
+                ref ticket,
+            } => {
+                return self
+                    .read_self_profile(
+                        request,
+                        self_profile_edit::Target {
+                            current,
+                            owner,
+                            ticket: ticket.clone(),
+                        },
+                    )
+                    .await;
+            }
+            Command::SaveSelfProfile {
+                request,
+                current,
+                owner,
+                ref ticket,
+                serial,
+                ref mut edit,
+            } => {
+                let edit = edit.take().ok_or(Failure::Stale)?;
+                return self
+                    .save_self_profile(
+                        request,
+                        self_profile_edit::Target {
+                            current,
+                            owner,
+                            ticket: ticket.clone(),
+                        },
+                        serial,
+                        edit,
+                    )
+                    .await;
+            }
             Command::Profile { peer, .. } if self.groups.unavailable(peer) => {
                 return Err(Failure::UnknownPeer);
             }

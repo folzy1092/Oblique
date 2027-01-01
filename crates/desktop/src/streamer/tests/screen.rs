@@ -572,6 +572,7 @@ fn a_hidden_picture_opens_neither_by_a_click_nor_after_the_mode_is_turned_on() {
 #[test]
 fn a_hidden_poll_opens_neither_by_a_click_nor_stays_open_after_the_mode_is_turned_on() {
     let mut x = Screen::new(MODE | FULL);
+    x.m.ingest(x.m.scope, Telegram::Owner(PeerId(5)));
     #[cfg(feature = "lab")]
     {
         x.m.offline_fixture = false;

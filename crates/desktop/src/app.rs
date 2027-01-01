@@ -27,6 +27,7 @@ pub(crate) mod idle_lock;
 mod login;
 mod network;
 mod notice_settings;
+mod self_profile_edit;
 mod start;
 
 #[cfg(feature = "lab")]
@@ -145,6 +146,7 @@ pub struct App {
     wallpaper: oblique_wallpaper::Wallpaper,
     photo_viewer: crate::photo_viewer_integration::Session,
     photo_viewer_revoke: bool,
+    self_profile: self_profile_edit::SelfProfile,
     local: Option<Local>,
     model: Model,
     /// Advice about an unknown result waits here until its account is open again.
@@ -231,6 +233,7 @@ impl App {
             wallpaper: Default::default(),
             photo_viewer: Default::default(),
             photo_viewer_revoke: false,
+            self_profile: Default::default(),
             model,
             advice: Default::default(),
             choices: Default::default(),
@@ -390,6 +393,9 @@ impl App {
         if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
             return;
         }
+        if page != self.page {
+            self.self_profile.revoke();
+        }
         self.entry.zeroize();
         self.repeat.zeroize();
         if page != Page::Login {
@@ -501,6 +507,7 @@ impl App {
         }
     }
     fn reset_slot(&mut self, slot: u64) {
+        self.self_profile.forget_identity();
         self.diagnostics = Default::default();
         self.keep_advice();
         self.keep_choices();
@@ -602,6 +609,7 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        self.self_profile.revoke();
         crate::chats::moderation::cancel(&mut self.model);
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
@@ -814,6 +822,8 @@ impl App {
         submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        self.self_profile.revoke();
+        self.sync_self_profile(ctx);
         self.model.text_selection.revoke();
         crate::chats::reaction_picker::close_model(&mut self.model);
         chats::moderation::cancel(&mut self.model);
@@ -1733,6 +1743,7 @@ impl App {
     }
 
     fn receive(&mut self, ctx: &egui::Context, event: tg::Event) {
+        self.sync_self_profile(ctx);
         let event = match event {
             // Without chats there is nothing to keep.
             tg::Event::Repairing if !self.model.shows_chats() => tg::Event::Auth(Auth::Offline),
@@ -1743,8 +1754,29 @@ impl App {
         match event {
             tg::Event::Auth(auth) => self.change_auth(ctx, auth),
             tg::Event::Repairing => self.keep_chats(),
+            tg::Event::SyncDelayed(true) => {
+                self.self_profile.revoke();
+                self.desk
+                    .deliver(&mut self.model, tg::Event::SyncDelayed(true));
+            }
+            tg::Event::Owner(peer) => {
+                self.self_profile_owner(peer);
+                self.desk.deliver(&mut self.model, tg::Event::Owner(peer));
+            }
+            tg::Event::SelfProfileIdentityUnavailable => self.self_profile_identity_failed(),
+            tg::Event::SelfProfileRead { request, result } => self.self_profile_receipt(
+                ctx,
+                request,
+                profile::self_edit_panel::Receipt::Read(result),
+            ),
+            tg::Event::SelfProfileSaved { request, result } => self.self_profile_receipt(
+                ctx,
+                request,
+                profile::self_edit_panel::Receipt::Saved(result),
+            ),
             event => self.desk.deliver(&mut self.model, event),
         }
+        self.sync_self_profile(ctx);
         // Keep authorization boundaries sticky across the whole poll batch.
         crate::chats::reconcile_inline_copy(ctx, &self.model, true);
     }
@@ -1752,6 +1784,9 @@ impl App {
     /// Whatever ends the chats goes through here, so that nothing of them
     /// stays beside an empty page.
     fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
+        if auth != Auth::Authorized || self.model.auth != Auth::Authorized {
+            self.self_profile.forget_identity();
+        }
         if auth != Auth::Authorized {
             crate::chats::pinned_bar::close_all(&mut self.model);
             crate::chats::revoke_inline_copy(ctx);
@@ -1770,6 +1805,7 @@ impl App {
     /// The worker repairs the connection by itself. Whoever writes, reads or
     /// listens to music goes on.
     fn keep_chats(&mut self) {
+        self.self_profile.forget_identity();
         let signing_out = self.desk.signs_out();
         self.overview.refresh();
         self.page = self.page.after_break();
@@ -1780,6 +1816,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.sync_self_profile(ctx);
         self.sync_reaction_picker(ctx);
         self.revoke_moderation(ctx);
         chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
@@ -2078,6 +2115,9 @@ impl App {
     }
     fn settings(&mut self, ui: &mut Ui, p: Palette) {
         ui.heading("Настройки");
+        if self.self_profile_settings(ui, p) {
+            return;
+        }
         ui.strong("Оформление");
         let mut dirty = false;
         ui.horizontal_wrapped(|ui| {
@@ -2800,6 +2840,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.diagnostics.begin_frame();
+        self.sync_self_profile(ctx);
         if ctx.input(chats::message_link::left) {
             chats::message_link::interrupt(&mut self.model);
         }
@@ -2881,13 +2922,18 @@ impl eframe::App for App {
             self.model.global_search.close();
         }
         crate::chats::global_search::tidy(ctx, &self.model);
-        let account = if self.photo_viewer.is_open() || self.chat_modal_blocking() {
+        self.sync_self_profile(ctx);
+        let account = if self.photo_viewer.is_open()
+            || self.chat_modal_blocking()
+            || self.self_profile.blocking()
+        {
             None
         } else {
             self.account_key(ctx)
         };
         self.revoke_shared_history(ctx);
         self.poll(ctx);
+        self.sync_self_profile(ctx);
         // Before anything of the new events is drawn.
         if let Some(wait) = self.model.expire() {
             ctx.request_repaint_after(wait);
@@ -2922,6 +2968,7 @@ impl eframe::App for App {
         self.model.forum_topics.begin_frame();
         chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         let ctx = ui.ctx().clone();
+        self.sync_self_profile(&ctx);
         self.sync_inline_copy(&ctx);
         self.sync_text_selection(&ctx);
         self.sync_reaction_picker(&ctx);
@@ -2976,6 +3023,19 @@ impl eframe::App for App {
         if self.skip_picture(&ctx) {
             chats::forum_topics::close(&mut self.model);
             self.model.shared_history_cancel();
+            return;
+        }
+        if self.self_profile.blocking() {
+            let p = self
+                .settings
+                .theme
+                .palette(ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark));
+            p.apply(ui);
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.surface))
+                .show(ui, |_| {});
+            self.show_self_profile(&ctx);
+            self.end_frame(&ctx, true, false);
             return;
         }
         if self.model.reaction_picker.blocking() && self.page == Page::Chats {
@@ -3343,6 +3403,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.self_profile.revoke();
         chats::reaction_picker::close_model(&mut self.model);
         chats::moderation::cancel(&mut self.model);
         if let Some(client) = &self.client {
@@ -3395,6 +3456,7 @@ mod tests {
     mod photo_viewer;
     mod pinned_bar;
     mod reaction_foreground;
+    mod self_profile;
     mod start;
     mod streamer;
     mod unlock;

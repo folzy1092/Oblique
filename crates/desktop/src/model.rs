@@ -2311,6 +2311,10 @@ impl Model {
                 self.reader
                     .read(archived, self.pages[usize::from(archived)]);
             }
+            // The profile form is a separate host-owned, non-persistent modal.
+            Event::SelfProfileIdentityUnavailable
+            | Event::SelfProfileRead { .. }
+            | Event::SelfProfileSaved { .. } => (),
             Event::Owner(peer) => {
                 self.notify_defaults.owner = Some(peer);
                 self.folders.dirty |= self.folders.custom(self.scope);

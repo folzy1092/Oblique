@@ -1058,6 +1058,7 @@ mod reaction_send;
 mod receipts;
 mod recovery_backoff;
 mod recovery_isolation;
+mod self_profile_edit;
 mod sent_author;
 mod shared_history;
 mod shot;

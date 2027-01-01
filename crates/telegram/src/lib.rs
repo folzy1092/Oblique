@@ -80,6 +80,7 @@ pub mod profile;
 pub mod quote_reply_state;
 mod reaction_counts;
 mod reaction_presence;
+pub mod self_profile_edit;
 pub use reaction_presence::ReactionView;
 mod reaction_send;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
@@ -326,6 +327,26 @@ pub enum Command {
         peer: PeerId,
         ticket: std::sync::Weak<()>,
     },
+    /// Obtain the actual current worker's self identity even in an empty account.
+    SelfProfileIdentity {
+        scope: Scope,
+    },
+    /// A visible, explicitly opened own profile. The UI holds the only lease.
+    ReadSelfProfile {
+        request: u64,
+        current: self_profile_edit::Current,
+        owner: i64,
+        ticket: std::sync::Weak<()>,
+    },
+    /// An explicit one-shot edit of the observed self name/bio, never an outbox item.
+    SaveSelfProfile {
+        request: u64,
+        current: self_profile_edit::Current,
+        owner: i64,
+        ticket: std::sync::Weak<()>,
+        serial: u64,
+        edit: Option<self_profile_edit::Edit>,
+    },
     /// Find somebody by an exact public name, or add or remove one contact.
     Person {
         request: u64,
@@ -438,6 +459,8 @@ pub enum Command {
     OpenPoll {
         request: u64,
         scope: Scope,
+        // The current verified owner displayed by the native UI.
+        owner: i64,
         peer: PeerId,
         id: MessageId,
         ticket: std::sync::Weak<()>,
@@ -747,6 +770,15 @@ pub enum Event {
         request: u64,
         peer: PeerId,
         result: Result<Box<profile::Profile>, Failure>,
+    },
+    SelfProfileIdentityUnavailable,
+    SelfProfileRead {
+        request: u64,
+        result: Result<self_profile_edit::presentation::Snapshot, self_profile_edit::Error>,
+    },
+    SelfProfileSaved {
+        request: u64,
+        result: Result<self_profile_edit::presentation::Verified, self_profile_edit::Error>,
     },
     /// Latest visits of people in the private chats on the screen, see
     /// `Telegram::show`. Presentation only.
@@ -1527,6 +1559,11 @@ impl Telegram {
         {
             return Err(Failure::Stale);
         }
+        if matches!(&command, Command::SelfProfileIdentity { scope: sent } if *sent != scope)
+            || matches!(&command, Command::ReadSelfProfile { current, .. } | Command::SaveSelfProfile { current, .. } if current.scope != scope)
+        {
+            return Err(Failure::Stale);
+        }
         if matches!(&command,Command::OpenModeration {target,..} if target.scope != scope)
             || matches!(&command,Command::RemoveBasicMember {intent} if intent.target().scope != scope)
         {
@@ -1704,6 +1741,9 @@ pub enum FailureScope {
     Deletion(u64, PeerId),
     Contacts(u64),
     Profile(PeerId, u64),
+    SelfProfileIdentity,
+    SelfProfileRead(u64),
+    SelfProfileSave(u64),
     PeerDialog(u64),
     GroupCreation(u64),
     ChannelCreation(u64),
@@ -1850,6 +1890,15 @@ impl FailureScope {
                 request,
                 peer,
                 result: Err(error),
+            },
+            Self::SelfProfileIdentity => Event::SelfProfileIdentityUnavailable,
+            Self::SelfProfileRead(request) => Event::SelfProfileRead {
+                request,
+                result: Err(self_profile_edit::Error::Stale),
+            },
+            Self::SelfProfileSave(request) => Event::SelfProfileSaved {
+                request,
+                result: Err(self_profile_edit::Error::Uncertain),
             },
             Self::PeerDialog(request) => Event::PeerDialogFailed { request, error },
             Self::GroupCreation(request) => Event::GroupCreation {
@@ -2008,6 +2057,9 @@ impl Command {
             Self::DeleteMessages { request, peer, .. } => FailureScope::Deletion(request, peer),
             Self::Contacts { request } => FailureScope::Contacts(request),
             Self::Profile { peer, request, .. } => FailureScope::Profile(peer, request),
+            Self::SelfProfileIdentity { .. } => FailureScope::SelfProfileIdentity,
+            Self::ReadSelfProfile { request, .. } => FailureScope::SelfProfileRead(request),
+            Self::SaveSelfProfile { request, .. } => FailureScope::SelfProfileSave(request),
             Self::PeerDialog { request, .. } => FailureScope::PeerDialog(request),
             Self::CreateGroup { request, .. } => FailureScope::GroupCreation(request),
             Self::CreateChannel { request, .. } => FailureScope::ChannelCreation(request),
@@ -2183,6 +2235,30 @@ impl Command {
                 request, peer, id, ..
             } => *request > 0 && MessageLink::private(*peer, *id).is_some(),
             Self::Profile { request, peer, .. } => *request > 0 && peer.0 != 0,
+            Self::SelfProfileIdentity { scope } => {
+                (1..=100).contains(&scope.account.0) && scope.generation > 0
+            }
+            Self::ReadSelfProfile {
+                request,
+                current,
+                owner,
+                ticket,
+            } => *request > 0 && current.valid() && *owner > 0 && ticket.strong_count() > 0,
+            Self::SaveSelfProfile {
+                request,
+                current,
+                owner,
+                ticket,
+                serial,
+                edit,
+            } => {
+                *request > 0
+                    && current.valid()
+                    && *owner > 0
+                    && ticket.strong_count() > 0
+                    && *serial > 0
+                    && edit.is_some()
+            }
             // A picture of the messages shows their words only.
             Self::CheckShot { rows, request, .. } => {
                 *request > 0
@@ -2200,8 +2276,12 @@ impl Command {
             } => *request > 0 && target.valid(),
             Self::RemoveBasicMember { intent } => intent.valid(),
             Self::OpenPoll {
-                request, peer, id, ..
-            } => *request > 0 && peer.0 != 0 && id.0 > 0,
+                request,
+                owner,
+                peer,
+                id,
+                ..
+            } => *request > 0 && *owner > 0 && peer.0 != 0 && id.0 > 0,
             Self::VotePoll {
                 request,
                 view,
