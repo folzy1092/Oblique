@@ -20,12 +20,38 @@ impl FolderState {
         }
     }
 
+    /// The actor can announce recovery before emitting its recovered updates.
+    /// A positive learned during the gap is not evidence that the final
+    /// recovered batch still leaves an unread mention. Retire on entry and
+    /// exit (but not an ordinary, repeated false notification).
+    pub(crate) fn mention_badges_sync(&mut self, was_delayed: bool, delayed: bool) {
+        if was_delayed || delayed {
+            self.mention_badges_reset(None);
+        }
+    }
+
+    /// Ordinary authentication or the new account scope clears FolderState.
+    /// If identity nevertheless changes inside one scope, a later metadata
+    /// event carries no owner with which to distinguish the old account.
+    /// Quarantine only this visual badge until the real scope/auth reset.
+    /// A missing notify-default owner is not a new identity.
+    pub(crate) fn mention_badges_owner(&mut self, owner: Option<PeerId>) {
+        if let Some(owner) = owner {
+            if owner.0 <= 0 || self.mention_badge_owner.is_some_and(|old| old != owner) {
+                self.mention_badge_owner_conflict = true;
+                self.mention_badges_reset(None);
+            }
+            self.mention_badge_owner = Some(owner);
+        }
+    }
+
     /// Caller supplies the current authorized/confirmed dialog observation.
     /// Only a new accepted explicit metadata fact clears badge doubt; an
     /// unrelated activity date or a prior positive retained by the folder
     /// projection does not. A mention is independent of unread count/mute.
     pub(crate) fn current_mention(&self, dialog: &Dialog, live: bool) -> bool {
-        live && !closed(dialog)
+        live && !self.mention_badge_owner_conflict
+            && !closed(dialog)
             && !self.mentions.contains(&dialog.peer)
             && !self.mention_badge_doubt.contains(&dialog.peer)
             && self
@@ -150,12 +176,94 @@ mod tests {
     }
 
     #[test]
+    fn gap_exit_retires_mid_gap_positives_until_new_explicit_authority() {
+        let mut m = setup();
+        tell(&mut m, vec![fact(A, Some(true)), fact(B, Some(true))]);
+        m.ingest(m.scope, Event::SyncDelayed(true));
+        assert!(!shown(&m, A) && !shown(&m, B));
+        tell(&mut m, vec![fact(A, Some(true)), fact(B, None)]);
+        assert!(!shown(&m, A) && !shown(&m, B));
+        m.ingest(m.scope, Event::SyncDelayed(false));
+        assert!(!shown(&m, A) && !shown(&m, B));
+        // Stale-scope facts and a stale retained positive don't end the doubt.
+        let stale = Scope {
+            generation: m.scope.generation + 1,
+            ..m.scope
+        };
+        m.ingest(stale, Event::FolderMetadata(vec![fact(A, Some(true))]));
+        tell(&mut m, vec![fact(A, None)]);
+        assert!(!shown(&m, A) && !shown(&m, B));
+        assert_eq!(m.folders.facts(A).unwrap().has_unread_mention, Some(true));
+        tell(&mut m, vec![fact(A, Some(true))]);
+        assert!(shown(&m, A) && !shown(&m, B));
+        m.ingest(m.scope, Event::SyncDelayed(false));
+        assert!(shown(&m, A) && !shown(&m, B));
+        assert!(m.commands.is_empty());
+    }
+
+    #[test]
+    fn same_scope_owner_conflict_quarantines_only_badge_even_on_new_receipts() {
+        for through_defaults in [false, true] {
+            let mut m = setup();
+            let first = PeerId(17);
+            let other = PeerId(23);
+            m.ingest(m.scope, Event::Owner(first));
+            tell(&mut m, vec![fact(A, Some(true)), fact(B, Some(true))]);
+            assert!(shown(&m, A) && shown(&m, B));
+            m.ingest(m.scope, Event::Owner(first));
+            assert!(shown(&m, A) && shown(&m, B));
+            let stale = Scope {
+                generation: m.scope.generation + 1,
+                ..m.scope
+            };
+            m.ingest(stale, Event::Owner(other));
+            assert!(shown(&m, A) && shown(&m, B));
+            m.ingest(m.scope, Event::NotifyDefaults(Default::default()));
+            // Lost notification defaults don't silently rebind the owner.
+            assert!(shown(&m, A) && shown(&m, B));
+            if through_defaults {
+                m.ingest(
+                    m.scope,
+                    Event::NotifyDefaults(oblique_telegram::NotifyDefaults {
+                        owner: Some(other),
+                        ..Default::default()
+                    }),
+                );
+            } else {
+                m.ingest(m.scope, Event::Owner(other));
+            }
+            assert!(!shown(&m, A) && !shown(&m, B));
+            assert_eq!(m.folders.facts(A).unwrap().has_unread_mention, Some(true));
+            tell(&mut m, vec![fact(A, Some(true)), fact(B, Some(true))]);
+            m.ingest(m.scope, Event::Owner(first));
+            tell(&mut m, vec![fact(A, Some(true))]);
+            assert!(!shown(&m, A) && !shown(&m, B));
+            assert!(m.folders.mention_badge_owner_conflict);
+            assert!(m.commands.is_empty());
+            m.ingest(m.scope, Event::Auth(oblique_telegram::Auth::Login));
+            assert!(!m.folders.mention_badge_owner_conflict);
+            assert!(m.folders.mention_badge_owner.is_none());
+            fixture::load(&mut m, 3, 5);
+            m.ingest(m.scope, Event::Owner(other));
+            tell(&mut m, vec![fact(A, Some(true))]);
+            assert!(shown(&m, A) && !shown(&m, B));
+        }
+    }
+
+    #[test]
     fn mention_badges_require_live_available_chat() {
         let mut m = setup();
         tell(&mut m, vec![fact(A, Some(true))]);
         assert!(shown(&m, A));
         m.ingest(m.scope, Event::SyncDelayed(true));
         assert!(!shown(&m, A));
+        m.ingest(m.scope, Event::SyncDelayed(false));
+        // Delay ended before the actor has published the recovered updates.
+        assert!(!shown(&m, A));
+        tell(&mut m, vec![fact(A, None)]);
+        assert!(!shown(&m, A));
+        tell(&mut m, vec![fact(A, Some(true))]);
+        assert!(shown(&m, A));
         m.ingest(m.scope, Event::SyncDelayed(false));
         assert!(shown(&m, A));
         m.untold.insert(A);

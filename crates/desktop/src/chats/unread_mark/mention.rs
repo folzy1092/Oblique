@@ -293,6 +293,40 @@ mod tests {
     }
 
     #[test]
+    fn actual_list_never_flashes_after_delay_exit_or_same_scope_owner_conflict() {
+        let mut m = setup();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let s = Settings::default();
+        let id = chat_keys::row_id(m.scope, PEER);
+        let draw_mark = |m: &mut Model, expected: bool| {
+            let out = draw(&ctx, m, &s, s.theme.palette(false), 224.);
+            let row = ctx.read_response(id).unwrap().rect;
+            assert_eq!(at_mark(&out, row).is_some(), expected);
+            assert_eq!(
+                node(&out, id).description().unwrap().contains(MENTION),
+                expected
+            );
+        };
+        m.ingest(m.scope, Event::Owner(PeerId(17)));
+        mention(&mut m, Some(true));
+        draw_mark(&mut m, true);
+        m.ingest(m.scope, Event::SyncDelayed(true));
+        draw_mark(&mut m, false);
+        mention(&mut m, Some(true));
+        draw_mark(&mut m, false);
+        m.ingest(m.scope, Event::SyncDelayed(false));
+        draw_mark(&mut m, false);
+        mention(&mut m, Some(true));
+        draw_mark(&mut m, true);
+        m.ingest(m.scope, Event::Owner(PeerId(23)));
+        draw_mark(&mut m, false);
+        mention(&mut m, Some(true));
+        draw_mark(&mut m, false);
+        assert!(m.commands.is_empty());
+    }
+
+    #[test]
     fn mention_keeps_the_existing_keyboard_row_and_passive_open() {
         let mut m = setup();
         chat_keys::open_passive(&mut m, PEER);
