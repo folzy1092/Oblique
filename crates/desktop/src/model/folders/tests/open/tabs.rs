@@ -380,3 +380,120 @@ fn a_pinned_chat_takes_its_place_among_the_pins() {
         assert_eq!(numbers(&mut m)[..4], order);
     }
 }
+
+/// What the tabs say to a screen reader.
+fn tabs(screen: &mut Screen, m: &mut Model) -> Vec<String> {
+    let out = screen.settle(m);
+    let tree = out.platform_output.accesskit_update.unwrap();
+    let labels = tree.nodes.iter().filter_map(|(_, node)| node.label());
+    let labels: Vec<_> = labels.collect();
+    let tab = |title| {
+        let whole = |label: &&&str| {
+            let rest = label.strip_prefix(title);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(", "))
+        };
+        labels.iter().find(whole).map(|label| (*label).to_owned())
+    };
+    ["Все чаты", "Все", "Люди"]
+        .into_iter()
+        .filter_map(tab)
+        .collect()
+}
+
+fn unread(m: &mut Model, id: i64, count: u32) {
+    let peer = PeerId(id);
+    let i = m.indices[&peer];
+    m.dialogs[i].unread = count;
+    // Any event may have changed it.
+    m.ingest(SCOPE, Event::FolderMetadata(vec![]));
+}
+
+#[test]
+fn a_tab_has_the_number_of_its_unread_chats() {
+    let mut m = people(5);
+    let people = Rules {
+        exclude_archived: true,
+        ..PEOPLE
+    };
+    let named = [PeerId(1), PeerId(2), PeerId(3)];
+    let folders = [("Все", &[][..], PEOPLE), ("Люди", &named[..], people)];
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(lab_folders(&folders)));
+    m.primary = None;
+    let mut screen = Screen::new();
+    assert_eq!(tabs(&mut screen, &mut m), ["Все чаты", "Все", "Люди"]);
+
+    // Chats count, not messages, and a mark counts as well.
+    unread(&mut m, 4, 70);
+    let marked = Some(true);
+    let peer = PeerId(5);
+    m.ingest(SCOPE, Event::DialogUnreadMark { peer, marked });
+    let two = ["Все чаты", "Все", "Люди"].map(|tab| format!("{tab}, 2 непрочитанных чата"));
+    assert_eq!(tabs(&mut screen, &mut m), two);
+
+    // The archive is a place of its own, but a folder can name a chat there.
+    for id in [3, 4] {
+        m.ingest(
+            SCOPE,
+            Event::Archived {
+                peer: PeerId(id),
+                archived: true,
+            },
+        );
+    }
+    unread(&mut m, 3, 1);
+    let now = [
+        "Все чаты, 1 непрочитанный чат",
+        "Все, 3 непрочитанных чата",
+        "Люди, 2 непрочитанных чата",
+    ];
+    assert_eq!(tabs(&mut screen, &mut m), now);
+
+    // Nobody can read a chat which the account has lost.
+    let i = m.indices[&PeerId(3)];
+    m.dialogs[i].group = Some(std::sync::Arc::new(GroupInfo::Unavailable));
+    unread(&mut m, 4, 0);
+    let one = ["Все чаты", "Все", "Люди"].map(|tab| format!("{tab}, 1 непрочитанный чат"));
+    assert_eq!(tabs(&mut screen, &mut m), one);
+}
+
+/// The fill of the number on the first tab.
+fn fill(out: &FullOutput) -> Option<eframe::egui::Color32> {
+    let pill = |shape: &eframe::egui::epaint::ClippedShape| match &shape.shape {
+        Shape::Rect(rect) if rect.rect.height() == 18. => Some(rect.fill),
+        _ => None,
+    };
+    out.shapes.iter().find_map(pill)
+}
+
+#[test]
+fn a_number_is_grey_until_one_of_its_chats_gets_the_sound_back() {
+    let mut m = people(3);
+    for id in [1, 2] {
+        let end = UnixTime::new(1_000 + 100 * id).unwrap();
+        let i = m.indices[&PeerId(id)];
+        m.dialogs[i].mute = DialogMute::Explicit(MuteSetting::Until(end));
+        m.dialogs[i].unread = 1;
+    }
+    all_chats(&mut m);
+    m.primary = None;
+    let mut screen = Screen::new();
+    let p = screen.s.theme.palette(false);
+    let out = screen.settle(&mut m);
+    assert_eq!(fill(&out), Some(p.highest));
+    screen.s.theme.loud_folders = true;
+    assert_eq!(tabs(&mut screen, &mut m)[0], "Все чаты");
+    // No event tells this, only the time.
+    m.clock.set(1_100, Instant::now());
+    assert_eq!(
+        tabs(&mut screen, &mut m)[0],
+        "Все чаты, 1 непрочитанный чат"
+    );
+    screen.s.theme.loud_folders = false;
+    let out = screen.settle(&mut m);
+    assert_eq!(fill(&out), Some(p.primary));
+    assert_eq!(
+        tabs(&mut screen, &mut m)[0],
+        "Все чаты, 2 непрочитанных чата"
+    );
+}

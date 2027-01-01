@@ -98,6 +98,12 @@ pub struct DialogFacts {
     pub activity_date: Option<i32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    pub chats: u32,
+    pub muted: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Membership {
     Included,
@@ -658,6 +664,24 @@ impl FolderBook {
             return &[];
         }
         self.snapshot.as_ref().map_or(&[], FolderSet::tabs)
+    }
+
+    /// How many of these chats each tab has, in the order of `tabs`, and how
+    /// many of them are muted. Only what is known for certain counts.
+    pub fn count(&self, scope: Scope, chats: &[DialogFacts]) -> Vec<Count> {
+        let has = |tab: &Tab, chat: DialogFacts| match tab {
+            Tab::All => chat.archived == Some(false),
+            Tab::Folder(folder) => folder.membership(chat) == Membership::Included,
+        };
+        let count = |tab| {
+            let mut count = Count::default();
+            for chat in chats.iter().filter(|chat| has(tab, **chat)) {
+                count.chats += 1;
+                count.muted += u32::from(chat.muted == Some(true));
+            }
+            count
+        };
+        self.tabs(scope).iter().map(count).collect()
     }
 
     /// Leaving a custom folder for the ordinary/archive navigation is an

@@ -1655,6 +1655,7 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        self.folders.recount();
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);

@@ -20,6 +20,7 @@ fn bound(key: &str) -> bool {
             | "avatar_corners"
             | "name_accent"
             | "disable_number_rounding"
+            | "folder_counter"
             | "maw_avatar_rotate"
             | "maw_glass_radius"
             | "maw_glass_bubble_opacity"
@@ -116,7 +117,7 @@ mod tests {
         assert_eq!(count, Preferences::supported_keys().len());
         assert_eq!(
             Preferences::supported_keys().filter(|k| bound(k)).count(),
-            61
+            62
         );
     }
 }

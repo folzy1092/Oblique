@@ -90,6 +90,8 @@
 * Если собеседник запретил копировать сообщения, Oblique узнаёт об этом сразу
   после открытия чата.
 * В списке чатов видно время последнего сообщения, а в группах и имя автора.
+* На вкладках папок видно число непрочитанных чатов. Оно серое, если у всех
+  этих чатов отключены уведомления. Можно считать только чаты с уведомлениями.
 * Над полем ввода видно, на какое сообщение вы отвечаете. Раньше там был
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
@@ -130,6 +132,7 @@ The line above the message field names the answered message instead of its numbe
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.
+The folder tabs show how many of their chats are unread.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account

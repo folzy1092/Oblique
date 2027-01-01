@@ -35,6 +35,7 @@ pub(crate) mod pinned_bar;
 pub(crate) mod poll;
 mod portraits;
 mod presence;
+pub(crate) use presence::plural;
 mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
@@ -674,16 +675,15 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     if global.shown {
         return;
     }
-    if let Some(action) =
-        crate::folder_view::show(ui, &m.folders.book, m.scope, m.folders.plan.refused())
-    {
+    if let Some(action) = crate::folder_view::show(ui, &m.folders, m.scope, &s.theme, p) {
         m.folder_action(action);
     }
     let custom = m.folders.custom(m.scope);
     // A folder also takes chats from the archive.
     let page = if custom { m.folder_page() } else { m.page() };
+    m.folders
+        .schedule_mute_refresh(ui.ctx(), m.scope, m.folder_time());
     if custom {
-        m.folders.schedule_mute_refresh(ui.ctx(), m.folder_time());
         let waits = m.folder_waits();
         crate::folder_view::hint(ui, m.folders.unknown, m.folder_limited(), waits);
     }

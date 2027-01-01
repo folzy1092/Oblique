@@ -109,6 +109,9 @@ pub struct Theme {
     pub name_accent: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disable_number_rounding: bool,
+    /// The numbers on the folders leave muted chats out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub loud_folders: bool,
     pub shape: u8,
     pub spin: bool,
     pub seconds: bool,
@@ -150,6 +153,7 @@ impl Default for Theme {
             avatar_corners: crate::avatar::MAX_CORNERS,
             name_accent: false,
             disable_number_rounding: false,
+            loud_folders: false,
             shape: 1,
             spin: false,
             seconds: false,
@@ -439,13 +443,18 @@ impl Theme {
     pub const REMOVE_TAIL: &str = "Убрать хвост сообщения";
     pub const NAME_ACCENT: &str = "Выделять имена и названия чатов цветом";
     pub const EXACT_UNREAD: &str = "Точное число непрочитанных";
+    pub const LOUD_FOLDERS: &str = "На папках считать только чаты с уведомлениями";
 
     pub fn list_controls(&mut self, ui: &mut egui::Ui) -> bool {
         let changed = ui
             .checkbox(&mut self.name_accent, Self::NAME_ACCENT)
             .changed();
-        ui.checkbox(&mut self.disable_number_rounding, Self::EXACT_UNREAD)
+        let changed = ui
+            .checkbox(&mut self.disable_number_rounding, Self::EXACT_UNREAD)
             .on_hover_text("Показывать число целиком вместо «999+» в списке чатов.")
+            .changed()
+            || changed;
+        ui.checkbox(&mut self.loud_folders, Self::LOUD_FOLDERS)
             .changed()
             || changed
     }
@@ -1076,7 +1085,8 @@ mod tests {
         assert!(click(&mut theme, Theme::NAME_ACCENT));
         assert!(theme.name_accent && !theme.disable_number_rounding);
         assert!(click(&mut theme, Theme::EXACT_UNREAD));
-        assert!(theme.name_accent && theme.disable_number_rounding);
+        assert!(theme.name_accent && theme.disable_number_rounding && !theme.loud_folders);
+        assert!(click(&mut theme, Theme::LOUD_FOLDERS) && theme.loud_folders);
         for mode in Mode::ALL {
             for dark in [false, true] {
                 for accent in [[166, 151, 156], [0, 0, 255], [255, 255, 0], [0, 255, 0]] {
@@ -1105,6 +1115,7 @@ mod tests {
         }
         assert!(click(&mut theme, Theme::NAME_ACCENT));
         assert!(click(&mut theme, Theme::EXACT_UNREAD));
+        assert!(click(&mut theme, Theme::LOUD_FOLDERS));
         assert!(theme == Theme::default());
     }
 

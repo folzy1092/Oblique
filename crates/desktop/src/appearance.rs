@@ -356,6 +356,9 @@ impl Settings {
         }
         t.name_accent = flag("name_accent", t.name_accent);
         t.disable_number_rounding = flag("disable_number_rounding", t.disable_number_rounding);
+        if has("folder_counter") {
+            t.loud_folders = next.loud_folders;
+        }
         t.spin = flag("maw_avatar_rotate", t.spin);
         t.hide_avatars = flag("maw_hide_chatlist_avatars", t.hide_avatars);
         t.seconds = flag("time_with_seconds", t.seconds);
