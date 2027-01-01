@@ -22,7 +22,7 @@ fn active(ticket: &Weak<()>) -> Result<(), Failure> {
 async fn gate(wire: &Wire, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
     tokio::task::yield_now().await;
     active(ticket)?;
-    if wire.session.owner()? != Some(owner) || wire.waiting() != 0 {
+    if wire.session.owner()? != Some(owner) || !wire.mutation_clear() {
         return Err(Failure::Stale);
     }
     Ok(())

@@ -606,6 +606,13 @@ impl Wire {
         self.inspected.len() + self.updates.len() + usize::from(self.before_gap.is_some())
     }
 
+    /// Snapshot for reads which can expose history or authorize a later action.
+    /// Unlike quote lookahead, observing it must not move any packet or consume
+    /// the pending transport marker. Only the account loop processes recovery.
+    pub(crate) fn mutation_clear(&self) -> bool {
+        self.waiting() == 0 && !self.shared.refusal_pending.get() && !self.updates.is_closed()
+    }
+
     /// Look at already-received packets without reordering or applying them.
     /// A busy receiver costs at most a small fixed number of inspections; it
     /// must return to the ordinary actor loop rather than outrun recovery.

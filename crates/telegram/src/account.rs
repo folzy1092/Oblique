@@ -1158,7 +1158,7 @@ impl<'a> Connected<'a> {
             && ticket.strong_count() != 0
             && self.auth == Auth::Authorized
             && self.wire.session.owner()? == Some(owner)
-            && self.wire.waiting() == 0
+            && self.wire.mutation_clear()
             && !self.search_sync_uncertain()
             && self.typing.allows(peer.0)
             && self.account.sharing.search_allowed(peer))
@@ -1629,7 +1629,10 @@ impl<'a> Connected<'a> {
                     account: self.account.id,
                     generation: self.account.generation.ok_or(Failure::Stale)?,
                 };
-                if active != key.scope || self.search_sync_uncertain() {
+                if active != key.scope
+                    || self.search_sync_uncertain()
+                    || !self.wire.mutation_clear()
+                {
                     return Err(Failure::Stale);
                 }
                 let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
@@ -1663,7 +1666,7 @@ impl<'a> Connected<'a> {
                 }
                 if self.auth != Auth::Authorized
                     || self.wire.session.owner()? != Some(owner)
-                    || self.wire.waiting() != 0
+                    || !self.wire.mutation_clear()
                     || self.search_sync_uncertain()
                     || self.groups.eligible_forum(key.peer).is_none()
                 {
@@ -1682,7 +1685,10 @@ impl<'a> Connected<'a> {
                     generation: self.account.generation.ok_or(Failure::Stale)?,
                 };
                 let peer = key.target.peer;
-                if active != key.target.scope || self.search_sync_uncertain() {
+                if active != key.target.scope
+                    || self.search_sync_uncertain()
+                    || !self.wire.mutation_clear()
+                {
                     return Err(Failure::Stale);
                 }
                 let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
@@ -1713,7 +1719,7 @@ impl<'a> Connected<'a> {
                 }
                 if self.auth != Auth::Authorized
                     || self.wire.session.owner()? != Some(owner)
-                    || self.wire.waiting() != 0
+                    || !self.wire.mutation_clear()
                     || self.search_sync_uncertain()
                     || self.groups.eligible_forum(peer).is_none()
                 {
@@ -1742,7 +1748,7 @@ impl<'a> Connected<'a> {
                 ref request,
                 ref ticket,
             } => {
-                if self.search_sync_uncertain() {
+                if self.search_sync_uncertain() || !self.wire.mutation_clear() {
                     return Err(Failure::Busy);
                 }
                 let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
@@ -1782,7 +1788,7 @@ impl<'a> Connected<'a> {
                 ref jump,
                 ref ticket,
             } => {
-                if self.search_sync_uncertain() {
+                if self.search_sync_uncertain() || !self.wire.mutation_clear() {
                     return Err(Failure::Busy);
                 }
                 let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;

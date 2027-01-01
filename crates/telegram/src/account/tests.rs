@@ -242,6 +242,14 @@ async fn authorized_fixture(account: &Account, script: Script) -> Connected<'_> 
     c
 }
 
+// Opt-in only: these scoped read tests model a live update subscription.
+// Other tests intentionally exercise a receiver whose producer is gone.
+async fn active_read_fixture(account: &Account, rpc: Script) -> Connected<'_> {
+    let mut c = authorized_fixture(account, scripted(vec![])).await;
+    c.wire = Wire::fixture_active(c.wire.session.clone(), rpc);
+    c
+}
+
 #[tokio::test]
 async fn phone_wrong_code_password_and_cancel_are_separate_steps() {
     let (account, _) = account(Arc::new(TestVault::default()));

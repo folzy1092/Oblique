@@ -17,7 +17,7 @@ use std::sync::Weak;
 
 async fn active(wire: &Wire, ticket: &Weak<()>) -> Result<(), Failure> {
     tokio::task::yield_now().await;
-    if ticket.strong_count() == 0 || wire.waiting() != 0 {
+    if ticket.strong_count() == 0 || !wire.mutation_clear() {
         Err(Failure::Stale)
     } else {
         Ok(())
