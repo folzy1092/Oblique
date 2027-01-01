@@ -50,7 +50,9 @@ const QUICK: Duration = Duration::from_secs(1);
 pub(super) const SLOW: Duration = Duration::from_secs(5);
 /// During a longer wait the window hears that it goes on later.
 const LONG: Duration = Duration::from_secs(5);
-/// So many short waits in a row without an answer are a failure. The window
+/// What has been loaded already is worth a longer one, see `Order::part`.
+const WORTH: Duration = Duration::from_secs(60);
+/// So many waits in a row without an answer are a failure. The window
 /// tries such a picture again a few times only, so this has an end.
 const WAITS: usize = 5;
 /// The seconds after which the window asks again at the latest.
@@ -533,10 +535,11 @@ impl Order {
         share.filter(|_| !self.stop.get()).ok_or(Trouble::Stopped)
     }
 
-    /// One part of the file. The others stay where they are during a short
-    /// wait: with a wait after every few parts a picture which begins anew
-    /// would never come.
+    /// One part of the file. The others stay where they are during a wait:
+    /// with one after every few parts a picture which begins anew would never
+    /// come. Before the first part only a short one is waited for.
     async fn part(&self, request: &f::upload::GetFile) -> Result<e::upload::File, Trouble> {
+        let most = if request.offset > 0 { WORTH } else { LONG };
         for _ in 0..WAITS {
             match self.ask(request).await {
                 Err(Trouble::Paused) => (),
@@ -547,12 +550,16 @@ impl Order {
                 None => self.courier.ready_at(FILE),
             };
             let until = until.unwrap_or_else(Instant::now);
-            if until - Instant::now() > LONG {
+            if until - Instant::now() > most {
                 return Err(Trouble::Stopped);
             }
-            sleep_until(until).await;
-            if self.stop.get() {
-                return Err(Trouble::Stopped);
+            // Nobody is told when it leaves the list, and then it must not
+            // keep its place.
+            while Instant::now() < until {
+                sleep_until(until.min(Instant::now() + QUICK)).await;
+                if self.stop.get() {
+                    return Err(Trouble::Stopped);
+                }
             }
         }
         Err(PictureFailure::Later.into())

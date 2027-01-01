@@ -135,16 +135,17 @@ async fn a_wait_concerns_its_data_centre_alone_and_outlives_a_restart() {
 }
 
 /// The same file at home or elsewhere, in twelve parts. An answer takes 1.5
-/// seconds, and `waits` says which of them demand a wait of three seconds.
+/// seconds, and `waits` says which of them demand a wait of so many seconds.
 /// Returns how often a part has been asked for.
-async fn with_short_waits(
+async fn with_waits(
     dc: i32,
+    seconds: u32,
     waits: fn(usize) -> bool,
     ui: impl AsyncFnOnce(&mut Window) + 'static,
 ) -> usize {
     const SIZE: usize = 12 * FIRST;
     let refuse = move |before| {
-        let wait = RpcFailure::Other(Failure::FloodWait(3));
+        let wait = RpcFailure::Other(Failure::FloodWait(seconds));
         waits(before).then_some((0, Err(wait)))
     };
     let town = Town::on(None, SIZE, move |_, did, before| {
@@ -169,11 +170,28 @@ async fn with_short_waits(
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_loaded_parts_outlive_a_short_wait() {
+async fn the_loaded_parts_outlive_a_wait() {
     for dc in [2, 4] {
-        let ui = async |w: &mut Window| assert!(w.picture().await.1.is_ok());
-        let asked = with_short_waits(dc, |before| before % 8 == 7, ui).await;
-        assert_eq!(asked, 12 + 1, "{dc}");
+        for seconds in [3, 6, 30] {
+            let ui = async |w: &mut Window| assert!(w.picture().await.1.is_ok());
+            let asked = with_waits(dc, seconds, |before| before % 8 == 7, ui).await;
+            assert_eq!(asked, 12 + 1, "{dc} {seconds}");
+        }
+    }
+}
+
+/// The window says so, and the picture begins anew after it.
+#[tokio::test(start_paused = true)]
+async fn nothing_waits_for_minutes_or_before_its_first_part() {
+    let longer: [(_, fn(usize) -> bool, _); 2] = [(300, |n| n == 2, 3), (30, |n| n == 0, 1)];
+    for dc in [2, 4] {
+        for (seconds, waits, parts) in longer {
+            let ui = async move |w: &mut Window| {
+                assert!(near(w.picture().await.1.err(), Some(Wait(seconds + 1))));
+            };
+            let asked = with_waits(dc, seconds, waits, ui).await;
+            assert_eq!(asked, parts, "{dc} {seconds}");
+        }
     }
 }
 
@@ -187,21 +205,23 @@ async fn short_waits_without_an_end_are_a_failure() {
             assert!(begun.elapsed() < Duration::from_secs(30));
             w.rest(300).await;
         };
-        let asked = with_short_waits(dc, |before| before > 2, ui).await;
+        let asked = with_waits(dc, 3, |before| before > 2, ui).await;
         assert_eq!(asked, 3 + 5, "{dc}");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn nothing_goes_on_after_a_short_wait_which_nobody_sees() {
+async fn nothing_goes_on_after_a_wait_which_nobody_sees() {
     for dc in [2, 4] {
-        let ui = async |w: &mut Window| {
-            w.rest(6).await;
-            w.want(&[]);
-            w.rest(30).await;
-        };
-        let asked = with_short_waits(dc, |before| before == 2, ui).await;
-        assert_eq!(asked, 3, "{dc}");
+        for seconds in [3, 50] {
+            let ui = async |w: &mut Window| {
+                w.rest(6).await;
+                w.want(&[]);
+                w.rest(90).await;
+            };
+            let asked = with_waits(dc, seconds, |before| before == 2, ui).await;
+            assert_eq!(asked, 3, "{dc} {seconds}");
+        }
     }
 }
 
