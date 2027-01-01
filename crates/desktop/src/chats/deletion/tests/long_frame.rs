@@ -550,8 +550,13 @@ fn a_click_from_before_the_button_was_ready_answers_nothing() {
     };
     let mut x = appeared();
     x.at(x.time + 0.7, click(danger));
-    x.settle();
+    // It does not have to wait once more. In a slow window the next click could
+    // meet the same again and again.
+    x.draw(vec![]);
     assert!(x.asking() && x.m.commands.is_empty());
+    assert_eq!(x.enabled(DELETE), Some(true));
+    x.at(x.time + 0.7, click(danger));
+    assert!(x.sent().1);
 
     let mut x = appeared();
     x.at(x.time + 0.3, vec![]);

@@ -131,9 +131,9 @@ enum Control {
 /// the end of a click which egui then finds too long.
 fn click(response: &Response, control: Control) -> Click {
     // The person has seen the last frame, and this one can lie elsewhere.
-    let seen = response.ctx.viewport(|v| {
+    let (seen, enabled) = response.ctx.viewport(|v| {
         let seen = v.prev_pass.widgets.get(response.id);
-        seen.map_or(Rect::NOTHING, |seen| seen.interact_rect)
+        seen.map_or((Rect::NOTHING, false), |w| (w.interact_rect, w.enabled))
     });
     // How often the main button was let go here, and what else it has done.
     let (mut here, mut beside, mut pointer) = (0, false, false);
@@ -187,7 +187,8 @@ fn click(response: &Response, control: Control) -> Click {
         return Click::Own;
     }
     let clicked = response.clicked();
-    let lost = here > 0 && !clicked && response.enabled();
+    // A click on a button which could not be pressed yet is no answer at all.
+    let lost = here > 0 && !clicked && enabled && response.enabled();
     // Two of them can be meant for two buttons.
     let mixed = fresh > 0 && (pointer || moved || focused);
     let twice = control == Control::Tick && here + fresh + asked > 1;
