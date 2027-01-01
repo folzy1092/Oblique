@@ -353,7 +353,7 @@ impl Panel {
                         let label = ui.label(label);
                         let id = fields_id(i);
                         let mut field = egui::TextEdit::singleline(&mut *d.fields[i]).id(id).show(ui);
-                        edited |= field.response.labelled_by(label.id).changed();
+                        edited |= field.response.response.labelled_by(label.id).changed();
                         field.state.clear_undoer();
                         field.state.store(ctx, id);
                     }

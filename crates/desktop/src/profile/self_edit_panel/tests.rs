@@ -43,7 +43,8 @@ fn normal() -> RawInput {
     }
 }
 fn run(ctx: &Context, raw: RawInput, mut work: impl FnMut(&Context)) {
-    let _ = ctx.run_ui(raw, |ui| work(ui.ctx()));
+    let mut output = ctx.run_ui(raw, |ui| work(ui.ctx()));
+    output.textures_delta.clear();
 }
 
 #[test]
@@ -137,6 +138,7 @@ fn bad_raw(mode: usize) -> RawInput {
                 },
             );
         }
+        7 => r.viewports.get_mut(&ViewportId::ROOT).unwrap().occluded = Some(true),
         _ => unreachable!(),
     }
     r
@@ -144,7 +146,7 @@ fn bad_raw(mode: usize) -> RawInput {
 
 #[test]
 fn every_raw_barrier_precedes_ingress_paint_and_dispatch_even_if_consumed() {
-    for mode in 0..7 {
+    for mode in 0..8 {
         for stage in 0..3 {
             let ctx = Context::default();
             let t = target();
@@ -243,9 +245,9 @@ fn actual_egui_button_click_submits_once_dismissal_discards_fields() {
         let mut output = ctx.run_ui(r, |ui| {
             if step == 1 && p.form.is_none() {
                 form(p, ui.ctx(), t);
-                if let Phase::Editing(d) = &mut p.form.as_mut().unwrap().phase {
-                    *d.fields[1] = "Фамилия".into();
-                }
+            }
+            if step == 3 {
+                ui.ctx().memory_mut(|m| m.request_focus(fields_id(1)));
             }
             p.show(ui.ctx(), Some(t));
             p.dispatch(ui.ctx(), Some(t), |c| {
@@ -265,6 +267,10 @@ fn actual_egui_button_click_submits_once_dismissal_discards_fields() {
     for _ in 0..3 {
         frame(&mut p, vec![]);
     }
+    frame(&mut p, vec![Event::Text("Н".into())]);
+    assert!(
+        matches!(&p.form.as_ref().unwrap().phase, Phase::Editing(d) if d.fields[1].contains('Н'))
+    );
     let pos = frame(&mut p, vec![]).expect("native modal contains Save");
     let click = |pressed| Event::PointerButton {
         pos,
