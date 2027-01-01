@@ -15,7 +15,7 @@ fn emoji(value: &str, count: i32) -> e::ReactionCount {
     .into()
 }
 
-fn summary(results: Vec<e::ReactionCount>) -> t::MessageReactions {
+pub(super) fn summary(results: Vec<e::ReactionCount>) -> t::MessageReactions {
     t::MessageReactions {
         min: false,
         can_see_list: false,
@@ -26,7 +26,7 @@ fn summary(results: Vec<e::ReactionCount>) -> t::MessageReactions {
     }
 }
 
-fn message(id: i32, snapshot: t::MessageReactions) -> t::Message {
+pub(super) fn message(id: i32, snapshot: t::MessageReactions) -> t::Message {
     let mut m = text(id);
     m.reactions = Some(snapshot.into());
     m
@@ -36,7 +36,7 @@ fn good(id: i32) -> t::Message {
     message(id, summary(vec![emoji("❤", 2), emoji("👍", 1)]))
 }
 
-fn history(rows: Vec<t::Message>) -> (u32, Result<Vec<u8>, RpcFailure>) {
+pub(super) fn history(rows: Vec<t::Message>) -> (u32, Result<Vec<u8>, RpcFailure>) {
     history_with_users(rows, vec![user(6, false)])
 }
 
@@ -57,7 +57,7 @@ fn history_with_users(
     )
 }
 
-async fn load(c: &mut Connected<'_>) {
+pub(super) async fn load(c: &mut Connected<'_>) {
     c.command(Command::History {
         request: 1,
         peer: DIRECT,
@@ -67,7 +67,7 @@ async fn load(c: &mut Connected<'_>) {
     .unwrap();
 }
 
-fn live(id: i32, value: &str) -> t::UpdateMessageReactions {
+pub(super) fn live(id: i32, value: &str) -> t::UpdateMessageReactions {
     t::UpdateMessageReactions {
         peer: peer(),
         msg_id: id,
@@ -77,7 +77,7 @@ fn live(id: i32, value: &str) -> t::UpdateMessageReactions {
     }
 }
 
-fn incoming(date: i32, updates: Vec<e::Update>) -> Input {
+pub(super) fn incoming(date: i32, updates: Vec<e::Update>) -> Input {
     let packet = e::Updates::Updates(t::Updates {
         updates,
         users: vec![],
@@ -90,7 +90,7 @@ fn incoming(date: i32, updates: Vec<e::Update>) -> Input {
     ))
 }
 
-fn current() -> i32 {
+pub(super) fn current() -> i32 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()

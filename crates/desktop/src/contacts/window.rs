@@ -2,6 +2,7 @@
 //! The window which adds or removes one contact, over the page or the chat it
 //! was opened from. Its buttons are always visible, whatever the names are.
 use super::{ADD, ADDING, CHECK, REFRESH, REMOVE, REMOVING, UNSURE};
+use crate::chats::question::meant;
 use crate::model::Model;
 use crate::model::contacts::State;
 use crate::model::contacts::people::{Form, Note, Stage, not_done, reason};
@@ -82,8 +83,11 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
         });
         // The second click of a pair may land next to the window. It must
         // neither close what the first has opened nor hide what it has started.
+        // No click there takes typed names away.
         let waiting = matches!(window.stage, Stage::Sending(_));
-        let beside = now - window.shown < 0.5 && result.backdrop_response.clicked();
+        let typed = matches!(&window.stage, Stage::Add(form) if form.typed);
+        let kept = typed || now - window.shown < 0.5;
+        let beside = kept && result.backdrop_response.clicked();
         let close = (!waiting && !beside && result.should_close()).then_some(Action::Close);
         let action = result.inner.or(close);
         let editing = matches!(window.stage, Stage::Add(_));
@@ -212,6 +216,7 @@ fn add(ui: &mut Ui, form: &mut Form, p: Palette, id: Id, fresh: bool, hide: bool
     }
     let first = field(ui, "Имя", &mut form.first, id.with("first"), hide);
     let last = field(ui, "Фамилия", &mut form.last, id.with("last"), hide);
+    form.typed |= first.changed() || last.changed();
     if fresh {
         first.request_focus();
     }
@@ -364,7 +369,7 @@ fn buttons(ui: &mut Ui, stage: &Stage, focus: Focus, early: bool, action: &mut O
     // this window is a choice in it.
     let chosen = |button: &egui::Response| {
         let pointer = button.clicked_by(egui::PointerButton::Primary);
-        button.clicked() && if pointer { !early } else { !held }
+        meant(button) && if pointer { !early } else { !held }
     };
     ui.horizontal_wrapped(|ui| {
         let close = ui.button(close);

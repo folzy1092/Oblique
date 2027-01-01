@@ -639,8 +639,8 @@ fn metadata_page_overlap_and_live_invalidation_do_not_guess_mentions() {
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].has_unread_mention, None);
     assert_eq!(cache.snapshot()[0].kind, Kind::Contact);
-    assert!(cache.deleted(PeerId(7), 2).is_none());
-    assert_eq!(cache.deleted(PeerId(7), 1).unwrap().activity, None);
+    assert!(cache.deleted(PeerId(7), &[2]).is_none());
+    assert_eq!(cache.deleted(PeerId(7), &[3, 1]).unwrap().activity, None);
     assert!(cache.take_unlisted().is_empty());
 }
 

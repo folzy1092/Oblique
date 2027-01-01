@@ -76,6 +76,16 @@ impl Timeline {
         })
     }
 
+    /// Whether the pages after a break have come down to this message. Above
+    /// them there can be a hole, and what is not there says nothing.
+    pub(super) fn covered(&self, id: MessageId) -> bool {
+        match &self.renewal {
+            Some(renewal) => renewal.from.is_some_and(|from| id.0 >= from),
+            // Another break leaves the holes of the last one.
+            None => self.holes.after.is_empty(),
+        }
+    }
+
     /// As `Model::waits_for`, for a chat which waits for this.
     pub(crate) fn waits_for(&self, chat: Option<Waits>, id: MessageId) -> Option<Waits> {
         chat.or_else(|| (!self.confirmed(id)).then_some(Waits::Message))

@@ -6,16 +6,16 @@ use crate::dialog_mute::{DialogMute, MuteSetting};
 use crate::{ChatRemoval, Dialog, GroupInfo, GroupRole};
 use std::sync::Weak;
 
-type Answer = (u32, Result<Vec<u8>, RpcFailure>);
-type Bodies = Arc<Mutex<Vec<Vec<u8>>>>;
+pub(super) type Answer = (u32, Result<Vec<u8>, RpcFailure>);
+pub(super) type Bodies = Arc<Mutex<Vec<Vec<u8>>>>;
 
 const PERSON: PeerId = PeerId(100_001);
-const GROUP: PeerId = PeerId(-34);
-const CHANNEL: PeerId = PeerId(-1_000_000_000_099);
+pub(super) const GROUP: PeerId = PeerId(-34);
+pub(super) const CHANNEL: PeerId = PeerId(-1_000_000_000_099);
 const REQUEST: u64 = 7;
 
 /// Records the requests. The ticket is dropped after `keep` of them.
-fn recorded(script: Vec<Answer>, keep: usize) -> (Script, Bodies, Weak<()>) {
+pub(super) fn recorded(script: Vec<Answer>, keep: usize) -> (Script, Bodies, Weak<()>) {
     let bodies = Bodies::default();
     let (seen, reply) = (bodies.clone(), scripted(script));
     let ticket = Arc::new(());
@@ -32,7 +32,7 @@ fn recorded(script: Vec<Answer>, keep: usize) -> (Script, Bodies, Weak<()>) {
     (script, bodies, weak)
 }
 
-fn group(change: impl FnOnce(&mut t::Chat)) -> e::Chat {
+pub(super) fn group(change: impl FnOnce(&mut t::Chat)) -> e::Chat {
     let mut chat = t::Chat {
         creator: false,
         left: false,
@@ -54,7 +54,7 @@ fn group(change: impl FnOnce(&mut t::Chat)) -> e::Chat {
     chat.into()
 }
 
-fn channel(change: impl FnOnce(&mut t::Channel)) -> e::Chat {
+pub(super) fn channel(change: impl FnOnce(&mut t::Channel)) -> e::Chat {
     let mut bare = vec![0; 8];
     bare.extend_from_slice(&99i64.to_le_bytes());
     bare.extend_from_slice(&"Synthetic channel".to_owned().to_bytes());
@@ -142,7 +142,7 @@ fn history(pts: i32, pts_count: i32, offset: i32) -> Answer {
     (write(PERSON), Ok(ack.to_bytes()))
 }
 
-fn fails(constructor: u32, error: Failure) -> Answer {
+pub(super) fn fails(constructor: u32, error: Failure) -> Answer {
     (constructor, Err(RpcFailure::Other(error)))
 }
 

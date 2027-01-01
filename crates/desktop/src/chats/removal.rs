@@ -2,10 +2,10 @@
 //! The question before a chat is left or deleted (OB-CHAT-MENU-01). MawGram
 //! 005e8da8, boxes/moderate_messages_box.cpp. One answer belongs to one chat of
 //! one connection and is used once. Nothing is ever repeated by itself.
-use super::active_window;
+use super::global_search::privacy_lost;
+use super::question::{Pause, Reply, Sent, buttons, dialog, left, name, waiting};
 use crate::{model::Model, streamer::Hide, theme::Palette};
-use eframe::egui::{self, Button, Context, Id, Key, PointerButton, Response, RichText};
-use oblique_telegram::contact_projection::blank;
+use eframe::egui::{Context, Id};
 use oblique_telegram::{
     Auth, ChatRemoval, Command, Dialog, Failure, GroupInfo, GroupKind, GroupRole, PeerId, Scope,
 };
@@ -151,16 +151,8 @@ pub(super) fn offer(m: &Model, d: &Dialog) -> Option<Offer> {
 }
 
 enum State {
-    Asking {
-        opened: Option<f64>,
-        ready: bool,
-    },
-    Sent {
-        request: u64,
-        /// The only strong one. The worker stops when it is gone.
-        ticket: Option<Arc<()>>,
-        hidden: bool,
-    },
+    Asking(Pause),
+    Sent(Sent),
 }
 
 pub(crate) struct Removal {
@@ -182,9 +174,9 @@ impl Removal {
     }
 
     fn sent(&self) -> Option<u64> {
-        match self.state {
-            State::Sent { request, .. } => Some(request),
-            State::Asking { .. } => None,
+        match &self.state {
+            State::Sent(sent) => Some(sent.request),
+            State::Asking(_) => None,
         }
     }
 
@@ -199,7 +191,7 @@ impl Removal {
     }
 
     pub(crate) fn visible(&self) -> bool {
-        !matches!(self.state, State::Sent { hidden: true, .. })
+        !matches!(&self.state, State::Sent(sent) if sent.hidden)
     }
 }
 
@@ -219,10 +211,7 @@ pub(super) fn ask(m: &mut Model, peer: PeerId, kind: Kind) {
         peer,
         kind,
         title,
-        state: State::Asking {
-            opened: None,
-            ready: false,
-        },
+        state: State::Asking(Pause::default()),
     });
 }
 
@@ -258,8 +247,7 @@ fn doubt(m: &mut Model, peer: PeerId, text: &'static str) {
     m.warn(text);
 }
 
-/// The notice comes back after a lock or a change of the account.
-pub(crate) fn recalled(m: &mut Model) {
+pub(super) fn recalled(m: &mut Model) {
     m.removal_doubts = DOUBTS.map(|text| (None, text)).into();
     doubts(m);
 }
@@ -300,36 +288,27 @@ fn accept(m: &mut Model) {
         ticket: Arc::downgrade(&ticket),
     });
     m.removal = Some(Removal {
-        state: State::Sent {
-            request,
-            ticket: Some(ticket),
-            hidden: false,
-        },
+        state: State::Sent(Sent::new(request, ticket)),
         ..r
     });
 }
 
-/// Another page is shown. A question is withdrawn, but a request goes on.
-pub(crate) fn close(m: &mut Model) {
+pub(super) fn close(m: &mut Model) {
     if m.removal.as_ref().is_some_and(|r| r.sent().is_none()) {
         m.removal = None;
     }
 }
 
-/// The screen is being locked or the account changed. This also stops a request
-/// which has not been sent yet, and the worker says whether it was in time.
-pub(crate) fn withdraw(m: &mut Model) {
+pub(super) fn withdraw(m: &mut Model) {
     close(m);
     if let Some(r) = &mut m.removal
-        && let State::Sent { ticket, hidden, .. } = &mut r.state
+        && let State::Sent(sent) = &mut r.state
     {
-        *ticket = None;
-        *hidden = true;
+        sent.withdraw();
     }
 }
 
-/// The connection or the model is gone, and with it the answer.
-pub(crate) fn cancel(m: &mut Model) {
+pub(super) fn cancel(m: &mut Model) {
     let Some(r) = m.removal.take() else { return };
     let Some(request) = r.sent() else { return };
     let queued =
@@ -339,7 +318,7 @@ pub(crate) fn cancel(m: &mut Model) {
     }
 }
 
-pub(crate) fn revoke(m: &mut Model) {
+pub(super) fn revoke(m: &mut Model) {
     let stale = |r: &Removal| r.sent().is_none() && !r.current(m);
     if m.removal.as_ref().is_some_and(stale) {
         m.removal = None;
@@ -382,34 +361,9 @@ pub(crate) fn finished(m: &mut Model, request: u64, peer: PeerId, result: Result
     m.warn(format!("{} {reason}", kind.refused()));
 }
 
-/// Long enough for the second click of a double click on the menu item, and to
-/// see what the question is about.
-const SETTLE: f64 = 0.5;
-
-/// A held key repeats, and a repeated press is not an answer.
-fn pressed(ctx: &Context, response: &Response) -> bool {
-    let held = || {
-        ctx.input(|i| {
-            let mut presses = i.events.iter().filter_map(|event| match event {
-                egui::Event::Key {
-                    key: Key::Enter | Key::Space,
-                    pressed: true,
-                    repeat,
-                    ..
-                } => Some(*repeat),
-                _ => None,
-            });
-            presses
-                .next()
-                .is_some_and(|first| first && presses.all(|repeat| repeat))
-        })
-    };
-    response.clicked() && (response.clicked_by(PointerButton::Primary) || !held())
-}
-
 pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     revoke(m);
-    if !ctx.input(active_window) {
+    if privacy_lost(ctx) {
         close(m);
     }
     let draft = m
@@ -424,43 +378,26 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         return;
     };
     let mut first = false;
-    if let State::Asking { opened, ready } = &mut r.state {
-        let (now, held) = ctx.input(|i| {
-            let keys = i.key_down(Key::Enter) || i.key_down(Key::Space);
-            (i.time, keys || i.pointer.any_down())
-        });
-        first = opened.is_none();
-        *ready |= !held && now - *opened.get_or_insert(now) >= SETTLE;
-        if !*ready {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        }
+    if let State::Asking(pause) = &mut r.state {
+        first = pause.first(ctx);
     }
-    let (mut cancelled, mut accepted) = (false, false);
+    let mut reply = Reply::Waits;
     let id = Id::unique(("chat-removal", r.scope, r.peer));
-    let dialog = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 64.).clamp(210., 396.));
+    let dialog = dialog(ctx, id, p, |ui| {
         ui.heading(match r.state {
-            State::Asking { .. } => r.kind.question(),
-            State::Sent { .. } => r.kind.working(),
+            State::Asking(_) => r.kind.question(),
+            State::Sent(_) => r.kind.working(),
         });
         // The only place in this file which shows the name of a chat.
-        let title = match crate::model::short_line(&r.title, 60) {
-            title if title.chars().all(blank) => "Без имени".into(),
-            title => title,
-        };
-        let account = r.scope.account.0;
-        ui.strong(format!("Аккаунт №{account} · {}", hide.name(&title)));
+        name(ui, r.scope, &r.title, hide);
         // Names can be alike. The number would give a hidden one away.
         if !hide.name {
             ui.monospace(format!("ID {}", r.peer.0));
         }
-        let State::Asking { ready, .. } = r.state else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Ждём ответа Telegram.");
-            });
-            ui.label("Закрытие этого сообщения не отменит запрос.");
-            cancelled = ui.button("Закрыть").clicked();
+        let State::Asking(Pause { ready, .. }) = r.state else {
+            if waiting(ui) {
+                reply = Reply::Cancels;
+            }
             return;
         };
         ui.label(r.kind.consequences());
@@ -471,34 +408,24 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
         if hide.name {
             ui.label(HIDDEN);
         }
-        ui.horizontal_wrapped(|ui| {
-            let cancel = ui.button("Отмена");
-            if first {
-                cancel.request_focus();
-            }
-            cancelled = pressed(ctx, &cancel);
-            if hide.name {
-                return;
-            }
-            let label = RichText::new(r.kind.accept()).color(p.danger);
-            let accept = ui.add_enabled(ready, Button::new(label));
-            // The clicks before this one were meant for something else.
-            let repeated = accept.double_clicked() || accept.triple_clicked();
-            accepted = pressed(ctx, &accept) && !repeated;
-        });
+        let accept = (!hide.name).then_some((r.kind.accept(), ready));
+        reply = buttons(ui, id, p, first, accept);
     });
     match &mut r.state {
-        State::Asking { ready, .. } => {
-            // The same early click may land outside of the question.
-            let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-            cancelled |= dialog.should_close() && (*ready || escape);
-            if cancelled {
-                m.removal = None;
-            } else if accepted {
-                accept(m);
-                ctx.request_repaint();
+        State::Asking(pause) => {
+            if left(&dialog, pause.ready, reply) {
+                reply = Reply::Cancels;
+            }
+            match reply {
+                Reply::Waits => (),
+                Reply::Unclear => pause.again(),
+                Reply::Cancels => m.removal = None,
+                Reply::Accepts => {
+                    accept(m);
+                    ctx.request_repaint();
+                }
             }
         }
-        State::Sent { hidden, .. } => *hidden = cancelled || dialog.should_close(),
+        State::Sent(sent) => sent.hidden = reply == Reply::Cancels || dialog.should_close(),
     }
 }

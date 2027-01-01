@@ -3,6 +3,7 @@ mod coverage;
 #[cfg(test)]
 mod interaction;
 mod review;
+use crate::chats::question::{meant, pressed};
 use crate::picker::Picker;
 use crate::profile::Settings;
 use crate::theme::{DoubleClick, Mode, Palette, Theme};
@@ -997,7 +998,7 @@ impl Wizard {
             ui.spinner();
             if self.cancel.load(Ordering::Acquire) {
                 ui.label("Проверяем, можно ли ещё отменить операцию…");
-            } else if p.action(ui, "Отменить операцию", false).clicked() {
+            } else if meant(&p.action(ui, "Отменить операцию", false)) {
                 self.cancel.store(true, Ordering::Release);
             }
             return None;
@@ -1094,7 +1095,7 @@ impl Wizard {
                 ui.label("Можно восстановить оформление, действия в чате и проверку перед отправкой по резервной копии в этом профиле.");
                 Self::undo_effects(ui, active, p, active.undo_effects(), active.undo_layout());
                 Self::undo_changes(ui, active);
-                if p.action(ui, "Завершить прерванный откат", true).clicked()
+                if meant(&p.action(ui, "Завершить прерванный откат", true))
                 {
                     self.status = None;
                     return Some(Action::FinishUndo);
@@ -1237,7 +1238,7 @@ impl Wizard {
                 .is_some_and(|space| !space.sufficient())
             {
                 ui.colored_label(p.danger,"Места для записи в журнал недостаточно. Освободите место и откройте предпросмотр заново.");
-            } else if p.action(ui, label, true).clicked() {
+            } else if meant(&p.action(ui, label, true)) {
                 let plan = self.plan.take()?;
                 self.run(&ctx, move |cancel| {
                     let patch = plan.sparse_overrides().cloned();
@@ -1248,7 +1249,7 @@ impl Wizard {
                 });
                 return None;
             }
-            if p.action(ui, "Отменить", false).clicked() {
+            if meant(&p.action(ui, "Отменить", false)) {
                 self.plan = None;
             }
             return None;
@@ -1309,7 +1310,7 @@ impl Wizard {
                         }
                     }
                 }
-                if p.action(ui, "Подтвердить откат", true).clicked() {
+                if pressed(&p.action(ui, "Подтвердить откат", true)) {
                     let review = self.undo.take()?;
                     self.run(&ctx, move |cancel| {
                         review
@@ -1319,7 +1320,7 @@ impl Wizard {
                             })
                             .map(Step::Undone)
                     });
-                } else if p.action(ui, "Оставить как есть", false).clicked() {
+                } else if meant(&p.action(ui, "Оставить как есть", false)) {
                     self.undo = None;
                 }
                 return None;

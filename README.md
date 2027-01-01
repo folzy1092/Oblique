@@ -209,6 +209,44 @@ cargo run --locked -p oblique --features lab -- --lab-wizard
 В автономном стенде эти действия сразу получают успешный ответ. В чате
 «Фотоклуб» вы владелец, поэтому выйти из него нельзя.
 
+## Удаление сообщения
+
+Щёлкните сообщение правой кнопкой мыши и выберите **Удалить…**. Пункт есть
+у своих и чужих сообщений любого вида. В супергруппе и канале чужие сообщения
+удаляют только владелец и администраторы с таким правом.
+
+Сначала Oblique спрашивает у Telegram, у кого сообщение можно удалить. Затем
+вопрос говорит, у кого оно исчезнет:
+
+- В личном чате и обычной группе можно удалить сообщение у себя или у всех.
+  Если Telegram разрешает второе, флажок «Также удалить у собеседника» или
+  «Удалить у всех участников» сразу установлен, и его можно снять.
+- В чате с ботом сообщение исчезает только из вашей истории. Ваше сообщение бот
+  уже получил.
+- В супергруппе и канале сообщение исчезает у всех.
+- Из «Избранного» оно исчезает на всех ваших устройствах.
+
+Из альбома удаляется только выбранное сообщение. Отменить удаление нельзя.
+Публикацию, за которую ещё не пришла оплата, Oblique не удаляет.
+
+Кнопка «Удалить» включается через полсекунды, а Enter сразу после открытия
+окна выбирает «Отмена». Если окно на миг зависло и непонятно, какую кнопку вы
+нажали, Oblique ничего не удаляет и ждёт нового ответа. Флажок он при этом может
+снять, чтобы не удалить лишнего. Вопрос закрывается, если сообщение изменилось
+или уже удалено, окно стало неактивным, экран заблокирован или связь пропала.
+Если сообщение изменилось ещё до вопроса, Oblique скажет об этом. Если имя чата
+или текст скрыты режимом стримера, подтвердить удаление нельзя.
+
+Сообщение остаётся на экране, пока Telegram не ответит. До ответа нельзя удалить
+другое сообщение или сменить аккаунт, а блокировка и закрытие программы ждут его.
+Telegram не сообщает, исчезла ли копия на другой стороне. Если она могла
+остаться, Oblique предупредит об этом. Если связь прервалась во время запроса,
+результат неизвестен. Oblique скажет об этом и не повторит запрос: проверьте
+чат, прежде чем пробовать ещё раз.
+
+Удалить сразу несколько сообщений пока нельзя. В автономном стенде удаление
+сразу получает успешный ответ. На настоящих чатах оно ещё не проверено.
+
 ## Когда собеседник печатает
 
 В заголовке личного чата под именем вместо времени посещения появляется
@@ -260,7 +298,7 @@ Oblique сначала покажет адрес и спросит. Другие
 оформление не пропало. Это относится и к сообщению, для которого автор сам
 выбрал размер или адрес карточки сайта. Сами карточки Oblique пока не
 показывает, поэтому сообщение с карточкой другого сайта, чем в тексте, можно
-только прочитать.
+только прочитать и удалить.
 
 ## Ответы и пересланные сообщения
 
@@ -877,6 +915,29 @@ tab with all chats, then the first folder opens instead. Folders cannot be creat
 edited here yet. Ctrl+Shift+Down and Ctrl+Shift+Up (Command on a Mac) open the
 next and the previous one unless a text field has the focus.
 
+**Удалить…** in the menu of a message deletes it, whoever has written it and
+whatever kind it is. In a supergroup or a channel the messages of others need
+the right to delete them. Oblique first asks Telegram who can lose the message,
+and the question then says it. In a private chat or an ordinary group a box
+decides whether the other side loses it too. The box is there only if Telegram
+allows that, and it is ticked at first. In a chat with a bot the message only
+leaves your own history, and the bot has already got what you wrote.
+A supergroup or a channel loses it for everyone, and Saved Messages on all your
+devices. Of an album only the chosen message goes. A post whose payment has not
+arrived yet is not deleted here. **Удалить** works after half a second, and Enter
+right after the question has opened means no. If the window was stuck and it is
+unclear which button a click was meant for, nothing is deleted, the box may be
+unticked, and the question waits for a new answer. The question closes when the
+message changes, the window loses the focus, the screen is locked or the
+connection breaks. If the message has changed before the question could come,
+Oblique says so. It cannot be confirmed while streamer mode hides the chat or the
+text. The message stays on the screen until Telegram answers. Until then no other
+message can be deleted, the account cannot be changed, and a lock waits.
+Telegram does not tell whether the other side has really lost its copy, so
+Oblique warns if it may have stayed. After a break in the middle of the request
+the result is unknown. Oblique says so and does not repeat it. Several messages
+at once cannot be deleted yet, and none of this has been tried with real chats.
+
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as
 well. Choosing a contact opens its chat. If the
@@ -933,7 +994,8 @@ Hashtags, @names and `t.me` links do not work inside Oblique yet. A message with
 such a look can be forwarded and deleted, but not edited or put into a snapshot,
 because it would lose its look. The same goes for a message whose author has
 chosen the size or the address of the card of a site. Oblique shows no cards yet,
-so a message with a card of another site than its text can only be read.
+so a message with a card of another site than its text can only be read and
+deleted.
 
 An answer shows the name and one line of the message it answers above its text,
 or the part which the sender has quoted, in at most two lines. A click there, or

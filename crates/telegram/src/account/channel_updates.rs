@@ -210,6 +210,12 @@ pub(super) fn socket(
         UpdatesLike::Updates(u) => u,
         UpdatesLike::InvitedUsers(u) => &mut u.updates,
         UpdatesLike::ChatInviteJoinResult(u) => &mut u.updates,
+        // Grammers puts the numbers of the request here, whatever Telegram has
+        // really deleted. Only the command knows what is gone.
+        UpdatesLike::AffectedChannelMessages { message_ids, .. } => {
+            message_ids.clear();
+            return Ok(());
+        }
         _ => return Ok(()),
     };
     let (updates, seq_start) = match packet {

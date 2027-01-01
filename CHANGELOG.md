@@ -104,6 +104,10 @@
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
   переслать и удалить.
+* Удалить можно любое сообщение, на которое у вас есть право, и не только
+  у себя. Вопрос говорит, у кого оно исчезнет, а флажок выбирает, удалять ли
+  его у собеседника или у участников группы. Раньше удалялись только свои тексты
+  и только из своей истории.
 * Чат сразу открывается на последнем сообщении. Раньше окно несколько кадров
   подстраивалось под высоту строк.
 * По желанию можно включить переключение мест в сохранённом порядке
@@ -132,6 +136,8 @@ collection entries. The builds improve dialog search and the measured row index.
 Enter sends in new profiles and Shift+Enter starts a line. Existing profiles
 keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
 The next message can be sent while the one before is still being prepared.
+Any message can be deleted if you have the right to, also for the other side.
+The question says who loses it.
 A click on a chat puts the cursor into the message field, and Enter unlocks.
 Older messages load while scrolling up, and tall rows no longer push the text away.
 An answer shows the name and a line of the message it answers, or the quoted part.

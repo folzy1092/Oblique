@@ -1185,6 +1185,66 @@ fn message_edit_requires_fresh_review_after_every_change() {
     );
 }
 
+/// The window was busy, and egui gives the click to the place where the pointer
+/// has gone in the meantime.
+fn drift(ctx: &Context, m: &mut Model, label: &str, end: &str) {
+    for _ in 0..3 {
+        draw(ctx, m, vec![], "");
+    }
+    let pos = draw(ctx, m, vec![], label).expect("visible button");
+    let end = draw(ctx, m, vec![], end).expect("visible button");
+    let button = |pressed| Input::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    let events = vec![
+        Input::PointerMoved(pos),
+        button(true),
+        button(false),
+        Input::PointerMoved(end),
+    ];
+    draw(ctx, m, events, "");
+}
+
+#[test]
+fn a_click_on_another_button_neither_sends_a_secret_nor_deletes_a_draft() {
+    const SEND: &str = "Всё равно отправить";
+    let ctx = Context::default();
+    let mut m = model();
+    m.secondary = None;
+    m.update_composer(&ctx, A, "pin=0000".into());
+    draw(&ctx, &mut m, vec![], "");
+    m.request_send(A);
+    m.commands.clear();
+    for (label, end) in [("Отмена", SEND), (SEND, "Отмена")] {
+        drift(&ctx, &mut m, label, end);
+        assert!(m.guard.pending.is_some() && m.commands.is_empty());
+    }
+    click(&ctx, &mut m, SEND);
+    assert!(matches!(
+        m.commands.as_slice(),
+        [Command::Send { peer: A, .. }]
+    ));
+
+    const FIRST: &str = "Удалить первый и оставить второй";
+    const SECOND: &str = "Удалить второй и вернуть первый";
+    for (label, end) in [(FIRST, SECOND), (SECOND, FIRST), ("Отмена", FIRST)] {
+        let ctx = Context::default();
+        let mut m = model();
+        m.secondary = None;
+        m.update_composer(&ctx, A, "первый".into());
+        m.request_send(A);
+        let sent = m.commands.pop().unwrap().failure_scope();
+        m.update_composer(&ctx, A, "второй".into());
+        m.ingest(m.scope, sent.failed(oblique_telegram::Failure::Busy));
+        click(&ctx, &mut m, "Выбрать черновик");
+        drift(&ctx, &mut m, label, end);
+        assert!(m.draft_pair(A).is_some(), "{label}");
+    }
+}
+
 #[test]
 fn multiline_title_keeps_both_secret_confirmation_choices_visible() {
     let ctx = Context::default();

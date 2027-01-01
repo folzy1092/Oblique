@@ -195,7 +195,7 @@ fn a_correction_which_a_lock_has_closed_is_told_after_unlocking() {
         let rows = m.timelines[&CHAT].rows.iter();
         let row = rows
             .rev()
-            .find(|row| Change::eligible(row, Operation::Edit))
+            .find(|row| Change::eligible(row))
             .unwrap()
             .clone();
         m.change = Change::new(m.scope, &row, Operation::Edit);
