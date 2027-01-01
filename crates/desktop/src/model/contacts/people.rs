@@ -161,6 +161,10 @@ impl People {
         Some(sent.adding)
     }
 
+    pub(crate) fn modal_open(&self) -> bool {
+        self.window.is_some()
+    }
+
     pub fn take_window(&mut self) -> Option<Window> {
         self.window.take()
     }

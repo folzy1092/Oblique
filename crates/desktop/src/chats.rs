@@ -1,6 +1,6 @@
 mod above;
 mod bubbles;
-mod calls;
+pub(crate) mod calls;
 mod chat_menu;
 pub(crate) mod connection;
 pub(crate) mod content;

@@ -27,6 +27,7 @@ use crate::{
     Record, Vault,
 };
 
+mod call_decline;
 mod channel_updates;
 mod chat_removal;
 mod common_updates;
@@ -937,6 +938,7 @@ impl<'a> Connected<'a> {
                 // A generic error could dismiss an unrelated new dialog.
                 match scope {
                     crate::FailureScope::Send(..)
+                    | crate::FailureScope::CallDecline(..)
                     | crate::FailureScope::Forward(..)
                     | crate::FailureScope::MessageLink(..)
                     | crate::FailureScope::Shot(..)
@@ -1340,6 +1342,41 @@ impl<'a> Connected<'a> {
                 return self.authorize(Proof::Password).await;
             }
             _ if self.auth != Auth::Authorized => return Err(Failure::State),
+            Command::DeclineIncoming {
+                request,
+                ref intent,
+            } => {
+                let (mut result, followup_error) = match Box::pin(self.decline_incoming(intent))
+                    .await
+                {
+                    Ok((outcome, error)) => (Ok(outcome), error),
+                    Err(error) if call_decline::fatal_decline_error(&error) => return Err(error),
+                    Err(error) => (Err(error), None),
+                };
+                let mut slots = self
+                    .account
+                    .events
+                    .reserve_many(2)
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                let (live, publication_error) = self.decline_publication(intent);
+                if matches!(result, Ok(crate::DeclineOutcome::Confirmed)) && !live {
+                    result = Ok(crate::DeclineOutcome::Unconfirmed);
+                }
+                // The exact receipt precedes the updated notice. Nothing
+                // awaits between final fence and synchronous publication.
+                slots
+                    .next()
+                    .ok_or(Failure::Stopped)?
+                    .send(Event::CallDeclined { request, result });
+                slots
+                    .next()
+                    .ok_or(Failure::Stopped)?
+                    .send(Event::IncomingCall(self.calls.hint()));
+                self.account.notify();
+                return followup_error.or(publication_error).map_or(Ok(()), Err);
+            }
             Command::InspectReaction {
                 request,
                 scope,
@@ -2789,8 +2826,53 @@ impl<'a> Connected<'a> {
         if self.folders_requested && changed_folders {
             self.account.emit(Event::FoldersInvalidated).await?;
         }
-        if let Some(event) = self.calls.changes(&mut batch, owner) {
-            self.account.emit(event).await?;
+        let call_admission = observed.and_then(|(server_now, _)| {
+            (recovered.is_none()
+                && self.auth == Auth::Authorized
+                && self.wire.mutation_clear()
+                && !self.search_sync_uncertain())
+            .then_some(crate::calls::AdmissionContext {
+                scope: crate::Scope {
+                    account: self.account.id,
+                    generation: self.account.generation?,
+                },
+                server_now,
+            })
+        });
+        let call_changed = self
+            .calls
+            .changes(&mut batch, owner, call_admission)
+            .is_some();
+        let caller_restricted = self
+            .calls
+            .offered_peer()
+            .is_some_and(|peer| !self.decline_peer_allowed(peer));
+        if caller_restricted {
+            self.calls.revoke_offer();
+        }
+        if call_changed || caller_restricted {
+            let slot = self
+                .account
+                .events
+                .reserve()
+                .await
+                .map_err(|_| Failure::Stopped)?;
+            tokio::task::yield_now().await;
+            // The session owner can block on the mutex. Never sample the
+            // pending-update transport gate before that lookup.
+            if self.wire.session.owner()? != Some(owner) {
+                self.calls.clear_hint();
+            } else if self
+                .calls
+                .offered_peer()
+                .is_some_and(|peer| !self.decline_peer_allowed(peer))
+                || self.search_sync_uncertain()
+                || !self.wire.mutation_clear()
+            {
+                self.calls.revoke_offer();
+            }
+            slot.send(Event::IncomingCall(self.calls.hint()));
+            self.account.notify();
         }
         for peer in self.groups.forum_changes(&batch, owner) {
             self.reads.invalidate_forum(peer)?;

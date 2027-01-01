@@ -480,6 +480,9 @@ pub struct Model {
     reader: whole_list::Reader,
     pub typing: crate::chats::typing::Indicators,
     pub incoming_call: Option<oblique_telegram::IncomingCall>,
+    pub(crate) call_feedback: Option<crate::chats::calls::Feedback>,
+    pub(crate) call_revision: u64,
+    pub(crate) call_surface_active: bool,
     pub dialogs: Vec<Dialog>,
     pub indices: HashMap<PeerId, usize>,
     pub contacts: contacts::Contacts,
@@ -599,6 +602,9 @@ impl Model {
             reader: Default::default(),
             typing: Default::default(),
             incoming_call: None,
+            call_feedback: None,
+            call_revision: 0,
+            call_surface_active: false,
             dialogs: vec![],
             indices: HashMap::new(),
             contacts: contacts::Contacts::new(scope),
@@ -1949,7 +1955,8 @@ impl Model {
                     } else {
                         self.links.forget();
                     }
-                    self.incoming_call = None;
+                    crate::chats::calls::hide(self);
+                    crate::chats::calls::replace(self, None);
                     self.settle_consumed(None);
                     self.suspend_pairs(auth);
                     self.suspend_choices(auth);
@@ -2033,7 +2040,8 @@ impl Model {
                 self.folders.clear(self.scope);
                 crate::chats::forward::cancel(self);
                 self.shot = None;
-                self.incoming_call = None;
+                crate::chats::calls::hide(self);
+                crate::chats::calls::replace(self, None);
                 self.typing.clear();
                 self.set_auth(Auth::Qr);
                 self.qr = Some(image);
@@ -2054,7 +2062,13 @@ impl Model {
             }
             Event::IncomingCall(hint) => {
                 if self.auth == Auth::Authorized {
-                    self.incoming_call = hint.filter(|h| !h.remaining().is_zero());
+                    crate::chats::calls::replace(self, hint.filter(|h| !h.remaining().is_zero()));
+                }
+                return;
+            }
+            Event::CallDeclined { request, result } => {
+                if self.auth == Auth::Authorized {
+                    crate::chats::calls::finished(self, request, result);
                 }
                 return;
             }
@@ -2062,6 +2076,9 @@ impl Model {
                 let next = delayed && self.auth == Auth::Authorized;
                 self.folders.mention_badges_sync(self.sync_delayed, next);
                 self.sync_delayed = next;
+                if self.sync_delayed {
+                    crate::chats::calls::withdraw_action(self);
+                }
             }
             Event::Failed(err) => self.worker_failure(err),
             Event::ActionFailed(err) => self.fail_action(crate::errors::network(err)),
@@ -2319,6 +2336,10 @@ impl Model {
             | Event::SelfProfileSaved { .. } => (),
             Event::Owner(peer) => {
                 self.folders.mention_badges_owner(Some(peer));
+                if self.notify_defaults.owner.is_some_and(|old| old != peer) {
+                    crate::chats::calls::hide(self);
+                    crate::chats::calls::replace(self, None);
+                }
                 self.notify_defaults.owner = Some(peer);
                 self.folders.dirty |= self.folders.custom(self.scope);
             }
@@ -2344,6 +2365,15 @@ impl Model {
                     self.notify_asked = false;
                 }
                 let changed = self.notify_defaults != defaults;
+                if self.notify_defaults.owner != defaults.owner
+                    && self
+                        .incoming_call
+                        .as_ref()
+                        .is_some_and(|h| h.caller().is_some())
+                {
+                    crate::chats::calls::hide(self);
+                    crate::chats::calls::replace(self, None);
+                }
                 self.notify_defaults = defaults;
                 if changed && self.folders.custom(self.scope) {
                     self.folders.dirty = true;
