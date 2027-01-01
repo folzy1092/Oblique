@@ -408,7 +408,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             Some(17),
             gone_channel,
         )),
-        Err(Failure::Denied),
+        // No subsequent search RPC for that forbidden boundary.
         Ok(own(101, Some(18))),
         // A message of a chat which cannot be.
         Ok(page(vec![posted(i64::MIN, 9)], None, vec![])),
@@ -833,6 +833,47 @@ async fn revoked_retry_boundary_is_terminal_partial_without_rpc() {
     c.command(ask(3, Some(next), &lease)).await.unwrap();
     let (_, rows, end) = found(events.try_recv().unwrap());
     assert!(rows.is_empty() && end == End::Partial);
+}
+
+/// Search-only peers have no full dialog record. Neither a forbidden record
+/// nor a later membership loss may spend a second RPC on their boundary.
+#[tokio::test]
+async fn lost_search_only_channel_boundary_sends_no_rpc() {
+    for forbidden in [false, true] {
+        let chat = if forbidden {
+            t::ChannelForbidden {
+                broadcast: true,
+                megagroup: false,
+                monoforum: false,
+                id: 71,
+                access_hash: 17,
+                title: "Канал".into(),
+                until_date: None,
+            }
+            .into()
+        } else {
+            channel(71, |c| c.min = true)
+        };
+        let first = page(vec![private(5, 10), posted(71, 9)], Some(7), vec![chat]);
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        // The script panics on any non-scripted RPC.
+        let mut c = authorized_fixture(&a, scripted(vec![(SEARCH, Ok(first))])).await;
+        let lease = Arc::new(());
+        c.command(ask(1, None, &lease)).await.unwrap();
+        let (_, _, End::More(next)) = found(events.try_recv().unwrap()) else {
+            panic!("expected channel boundary")
+        };
+        if !forbidden {
+            c.process(Input::Update(Box::new(gone(71)))).await.unwrap();
+            assert!(lost(&mut events));
+        }
+        assert!(c.groups.get(number(71)).is_none());
+        c.command(ask(2, Some(next), &lease)).await.unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::GlobalSearch {
+            request: 2, rows, end: End::Partial, redactions, hidden: true, ..
+        }) if rows.is_empty() && redactions.peers == [number(71)]));
+        assert_eq!(c.auth, Auth::Authorized);
+    }
 }
 
 #[tokio::test]

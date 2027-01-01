@@ -23,7 +23,7 @@ impl Connected<'_> {
         // group has no such secret.
         let last = after.map(|after| after.peer);
         let last = last.filter(|last| last.0 < -1_000_000_000_000);
-        let lost = |last| self.groups.get(last).is_some_and(|group| group.lost(last));
+        let lost = |last| self.groups.closed(last, &[]);
         let page = if let Some(peer) = last.filter(|peer| lost(*peer)) {
             Ok(global_search::Page::revoked(peer))
         } else {
