@@ -39,9 +39,12 @@ impl Connected<'_> {
         };
         self.visits().await?;
         let mut page = page.map_err(|error| match error {
-            // A later command finds a dead connection. This one can be asked
-            // for again.
-            Failure::Timeout => Failure::Slow,
+            // This page can be asked for again. Whether the connection is dead
+            // shows when the account asks for missed updates now.
+            Failure::Timeout => {
+                self.wire.doubt();
+                Failure::Slow
+            }
             error => error,
         })?;
         // The found chats can be opened after a break as well.

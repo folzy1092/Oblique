@@ -263,7 +263,7 @@ struct Shared {
     answered: Cell<Option<Instant>>,
     /// By method. The account stores a wait only when it is free again.
     waits: RefCell<HashMap<u32, Instant>>,
-    /// The session has been refused beside the account.
+    /// The session has been refused beside the account, or nothing answers.
     refused: Notify,
     doubted: Cell<Option<Instant>>,
 }
@@ -548,8 +548,14 @@ impl Wire {
         self.statuses.keep(users, self.waiting());
     }
 
+    /// A read was given up, and nothing has answered for a while. See `next`.
+    pub(crate) fn doubt(&self) {
+        self.shared.refused.notify_one();
+    }
+
     /// The next update. A session which has been refused for a picture makes
-    /// the account ask for missed updates, and the answer to that decides.
+    /// the account ask for missed updates, and the answer to that decides. So
+    /// does a connection which may be dead.
     pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {
         tokio::select! {
             biased;

@@ -595,6 +595,87 @@ async fn a_chat_which_is_known_as_closed_gives_no_rows() {
     }
 }
 
+/// From the search on nothing answers any more. It can be repeated, and the
+/// account finds out meanwhile that it needs another connection.
+#[tokio::test(start_paused = true)]
+async fn a_search_without_an_answer_lets_the_account_check_the_connection() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    drop(authorized_fixture(&a, scripted(vec![])).await);
+    let count = || std::rc::Rc::new(std::cell::Cell::new(0));
+    let (started, current) = (count(), count());
+    let (tx, commands) = mpsc::channel(8);
+    let (starts, checks) = (started.clone(), current.clone());
+    let run = a.run_with_transport(commands, move |session, _, _| {
+        starts.set(starts.get() + 1);
+        let (silent, checks) = (std::cell::Cell::new(false), checks.clone());
+        Wire::fixture_slow(
+            session,
+            Box::new(move |bytes| {
+                let constructor = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                if constructor == SEARCH {
+                    silent.set(true);
+                }
+                if silent.get() {
+                    // As long as a request on a real connection waits.
+                    return Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Err(RpcFailure::Other(Failure::Timeout))
+                    });
+                }
+                let answer = match constructor {
+                    f::users::GetUsers::CONSTRUCTOR_ID => vec![user(5, true)].to_bytes(),
+                    f::updates::GetDifference::CONSTRUCTOR_ID => {
+                        checks.set(checks.get() + 1);
+                        let (date, seq) = (6, 3);
+                        let nothing = t::updates::DifferenceEmpty { date, seq };
+                        e::updates::Difference::Empty(nothing).to_bytes()
+                    }
+                    _ => panic!("unexpected RPC"),
+                };
+                Box::pin(std::future::ready(Ok(answer)))
+            }),
+        )
+    });
+    let ui = async move {
+        tx.send(disconnected(Command::Connect)).await.unwrap();
+        while !matches!(events.recv().await, Some(Event::Auth(Auth::Authorized))) {}
+        // What the login itself asks for has been answered.
+        while current.get() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let lease = Arc::new(());
+        let command = ask(1, None, &lease);
+        let (observed, history_seen) = (1, 0);
+        let dispatch = Dispatch {
+            observed,
+            history_seen,
+            command,
+        };
+        tx.send(dispatch).await.unwrap();
+        let mut refused = None;
+        let breaks = async {
+            loop {
+                match events.recv().await.expect("the worker runs") {
+                    Event::GlobalSearchFailed { error, .. } => refused = Some(error),
+                    Event::Repairing => break,
+                    _ => (),
+                }
+            }
+        };
+        let minute = Duration::from_secs(60);
+        let checked = tokio::time::timeout(minute, breaks).await;
+        assert!(checked.is_ok(), "nobody has asked for missed updates");
+        assert_eq!(refused, Some(Failure::Slow));
+        while !matches!(events.recv().await, Some(Event::Auth(Auth::Authorized))) {}
+        assert_eq!(started.get(), 2);
+    };
+    tokio::select! {
+        biased;
+        () = ui => (),
+        result = run => panic!("worker ended early: {result:?}"),
+    }
+}
+
 /// The list describes the group fully, and then its settings can be changed.
 #[tokio::test]
 async fn a_reduced_record_of_a_found_chat_does_not_hold_back_the_list() {
