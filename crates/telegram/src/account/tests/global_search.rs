@@ -487,10 +487,14 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
 }
 
 fn gone(channel_id: i64) -> UpdatesLike {
+    now(channel_id, |c| c.left = true)
+}
+
+fn now(channel_id: i64, change: impl FnOnce(&mut t::Channel)) -> UpdatesLike {
     UpdatesLike::Updates(e::Updates::Updates(t::Updates {
         updates: vec![t::UpdateChannel { channel_id }.into()],
         users: vec![],
-        chats: vec![channel(channel_id, |c| c.left = true)],
+        chats: vec![channel(channel_id, change)],
         date: 6,
         seq: 0,
     }))
@@ -546,9 +550,9 @@ async fn the_loss_of_a_found_chat_is_told_whatever_its_record_was() {
 #[tokio::test]
 async fn a_chat_which_is_known_as_closed_gives_no_rows() {
     let reduced = channel(71, |c| c.min = true);
-    let peer = t::PeerChannel { channel_id: 71 };
+    let peer = || t::PeerChannel { channel_id: 71 }.into();
     let script = scripted(vec![
-        list(peer.into(), closed()),
+        list(peer(), closed()),
         (SEARCH, Ok(page(vec![posted(71, 9)], None, vec![reduced]))),
     ]);
     let (a, mut events) = account(Arc::new(TestVault::default()));
@@ -557,6 +561,38 @@ async fn a_chat_which_is_known_as_closed_gives_no_rows() {
     c.command(Command::Dialogs { archived }).await.unwrap();
     c.command(ask(1, None, &Arc::new(()))).await.unwrap();
     assert_eq!(shown(&mut events), (vec![], true));
+
+    // Left on another device, while Telegram still finds its messages.
+    let one = |chat| (SEARCH, Ok(page(vec![posted(71, 9)], None, vec![chat])));
+    let (full, reduced) = (|| channel(71, |_| ()), || channel(71, |c| c.min = true));
+    for (known, joined) in (0..3).flat_map(|known| [(known, false), (known, true)]) {
+        let before = match known {
+            0 => list(peer(), full()),
+            1 => one(full()),
+            _ => one(reduced()),
+        };
+        // Only an update or a full record says that it is open again.
+        let after = if joined { reduced() } else { full() };
+        let script = scripted(vec![before, one(reduced()), one(after)]);
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, script).await;
+        let lease = Arc::new(());
+        let first = match known {
+            0 => Command::Dialogs { archived },
+            _ => ask(1, None, &lease),
+        };
+        c.command(first).await.unwrap();
+        c.process(Input::Update(Box::new(gone(71)))).await.unwrap();
+        assert!(lost(&mut events));
+        c.command(ask(2, None, &lease)).await.unwrap();
+        assert_eq!(shown(&mut events), (vec![], true));
+        if joined {
+            let news = Input::Update(Box::new(now(71, |_| ())));
+            c.process(news).await.unwrap();
+        }
+        c.command(ask(3, None, &lease)).await.unwrap();
+        assert_eq!(shown(&mut events), (vec![9], false));
+    }
 }
 
 /// The list describes the group fully, and then its settings can be changed.

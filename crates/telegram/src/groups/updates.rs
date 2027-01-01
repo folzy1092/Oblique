@@ -1,6 +1,6 @@
 //! Share immutable snapshots with the active view. An update for an unrelated
 //! peer must not expose its metadata or produce a separate UI notification.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use grammers_client::tl::enums as e;
@@ -14,9 +14,9 @@ use crate::{Dialog, Event, PeerId};
 #[derive(Default)]
 pub(crate) struct Loaded(
     HashMap<PeerId, Arc<GroupInfo>>,
-    /// Found chats without a full record. If one of them were kept above, the
-    /// list could not put a full one in its place.
-    HashSet<PeerId>,
+    /// Found chats without a full record, and whether they are lost. If one of
+    /// them were kept above, the list could not put a full one in its place.
+    HashMap<PeerId, bool>,
 );
 
 fn changed_peer(update: &e::Update, owner: i64) -> Option<PeerId> {
@@ -130,12 +130,12 @@ impl Loaded {
                     self.0.insert(peer, Arc::new(next));
                 }
                 (None, Some(next)) if next.lost(peer) => {
-                    if self.1.remove(&peer) {
+                    if self.1.insert(peer, true) == Some(false) {
                         changes.push((peer, Arc::new(next)));
                     }
                 }
                 (None, _) => {
-                    self.1.insert(peer);
+                    self.1.entry(peer).or_default();
                 }
             }
         }
@@ -193,6 +193,18 @@ impl Loaded {
         self.0.remove(&peer);
     }
 
+    /// Whether nothing of a found chat can be read any more. A full record of
+    /// the answer knows better than an older loss, a reduced one does not.
+    pub(crate) fn closed(&self, peer: PeerId, chats: &[e::Chat]) -> bool {
+        let active = |chat| matches!(snapshot(chat), Some(GroupInfo::Active(_)));
+        let mut own = chats.iter().filter(|chat| dialog_of(chat) == Some(peer));
+        let lost = match self.get(peer) {
+            Some(group) => group.lost(peer),
+            None => self.1.get(&peer) == Some(&true),
+        };
+        lost && !own.any(active)
+    }
+
     pub(crate) fn unavailable(&self, peer: PeerId) -> bool {
         matches!(
             self.0.get(&peer).map(Arc::as_ref),
@@ -220,7 +232,7 @@ impl Loaded {
             .0
             .iter()
             .filter_map(|(u, _)| changed_peer(u, owner))
-            .filter(|peer| self.0.contains_key(peer) || self.1.contains(peer))
+            .filter(|peer| self.0.contains_key(peer) || self.1.contains_key(peer))
             .map(|peer| (peer, None))
             .collect();
         if pending.is_empty() {
@@ -249,8 +261,11 @@ impl Loaded {
             let mut next = record.unwrap_or(GroupInfo::Partial);
             let Some(previous) = self.0.get_mut(&peer) else {
                 if next.lost(peer) {
-                    self.1.remove(&peer);
-                    changes.push((peer, Arc::new(next)));
+                    if self.1.insert(peer, true) == Some(false) {
+                        changes.push((peer, Arc::new(next)));
+                    }
+                } else if !matches!(next, GroupInfo::Partial) {
+                    self.1.insert(peer, false);
                 }
                 continue;
             };

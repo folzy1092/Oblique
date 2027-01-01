@@ -50,11 +50,11 @@ impl Connected<'_> {
             self.group_update(event, self.mutes.stamp(SystemTime::now(), Instant::now()))
                 .await?;
         }
-        // A reduced record in the answer does not say that the chat is closed.
+        // Telegram can still find what is in a chat the account has lost.
         let all = page.rows.len();
-        let groups = &self.groups;
+        let (groups, chats) = (&self.groups, &page.chats);
         page.rows
-            .retain(|row| !groups.unavailable(row.message.peer));
+            .retain(|row| !groups.closed(row.message.peer, chats));
         self.account
             .emit(Event::GlobalSearch {
                 request,
