@@ -175,10 +175,13 @@ impl Timeline {
         let Some((seen, newest)) = std::mem::take(&mut self.covered).end else {
             return;
         };
-        // Something above the newest row can have come too.
-        let missing = self.holes.after.contains(&seen);
-        let last = if missing { newest } else { seen };
-        let new = self.rows.partition_point(|row| row.id.0 <= last.0);
+        let paged = self.renewal.as_ref().is_some_and(|r| r.from.is_some());
+        let came = paged || self.rows.back().is_some_and(|row| row.id.0 > newest.0);
+        if !came && self.holes.after.contains(&seen) {
+            // What stands below the open hole has been on the screen before.
+            return;
+        }
+        let new = self.rows.partition_point(|row| row.id.0 <= seen.0);
         if let Some(id) = self.rows.get(new).map(|row| row.id) {
             self.begin_at_new(id);
             self.covered.left = true;

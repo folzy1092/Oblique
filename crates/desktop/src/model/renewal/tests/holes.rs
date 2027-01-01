@@ -578,3 +578,45 @@ fn a_row_which_becomes_the_first_of_its_person_leaves_the_old_end() {
         }
     }
 }
+
+/// The hole is on the screen, and so is the live message below it.
+#[test]
+fn a_photograph_which_closes_over_an_open_hole_begins_with_it() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Came {
+        LiveMessages,
+        FirstPage,
+        FirstPageOfTheNextBreak,
+    }
+    use Came::*;
+    for came in [LiveMessages, FirstPage, FirstPageOfTheNextBreak] {
+        let mut s = stand(300);
+        s.t().passive = false;
+        s.cut();
+        s.back(120);
+        live(&mut s, 421);
+        s.rest();
+        down(&mut s, 3);
+        assert!(s.t().at_bottom && s.t().anchor.unwrap().0.0 <= 300);
+        if came == FirstPageOfTheNextBreak {
+            s.requests();
+            s.cut();
+        }
+        s.t().cover(None);
+        match came {
+            LiveMessages => (422..=445).for_each(|id| live(&mut s, id)),
+            FirstPage => assert_eq!(s.serve(), 1),
+            FirstPageOfTheNextBreak => {
+                return_with(&mut s, 120);
+                assert_eq!(s.serve(), 1);
+            }
+        }
+        s.t().uncover();
+        s.rest();
+        assert_eq!(s.t().anchor.unwrap().0.0, 300, "{came:?}");
+        assert_eq!(s.receipts(), 0);
+        s.serve_all();
+        assert_eq!(s.top().0, 301, "{came:?}");
+        assert!(!s.t().at_bottom && whole(&mut s));
+    }
+}
