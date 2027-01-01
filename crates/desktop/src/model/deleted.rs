@@ -85,6 +85,7 @@ impl Model {
     /// The messages have gone, because the server said so or because their time
     /// has come. The second also happens without a connection.
     pub(super) fn remove_messages(&mut self, peer: Option<PeerId>, ids: Vec<MessageId>) {
+        self.folders.recount();
         self.global_search.deleted(peer, &ids);
         crate::chats::pinned_bar::deleted(self, peer, &ids);
         self.folders.plan.deleted(peer, &ids);

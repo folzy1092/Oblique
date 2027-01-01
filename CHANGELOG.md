@@ -100,6 +100,10 @@
   в загруженных. Результат открывает чат на найденном сообщении. Запрос уходит
   в Telegram только по Enter или кнопке «Найти». Потеря связи не стирает
   ни запрос, ни найденное в чатах списка.
+* На вкладках папок видно число непрочитанных чатов. Если у всех этих
+  чатов отключены уведомления, вместо цветного фона у числа контур. Можно считать только чаты с уведомлениями.
+* Вкладку «Все чаты» можно скрыть.
+* Ctrl+Shift+↓ и Ctrl+Shift+↑ открывают следующую и предыдущую папку.
 * Над полем ввода видно, на какое сообщение вы отвечаете. Раньше там был
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
@@ -150,6 +154,7 @@ Drafts keep their replies, times and other choices over a lock.
 the loaded ones, and opens the chat at the message. The words go to Telegram only
 on Enter or with the button. A lost connection erases neither them nor the results
 in the listed chats.
+The folder tabs show how many of their chats are unread.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account

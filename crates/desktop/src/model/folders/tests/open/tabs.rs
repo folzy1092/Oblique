@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the chat list and the tabs above it do on the screen.
-use super::reading::all_chats;
+use super::reading::{all_chats, text};
 use super::*;
 use eframe::egui::{
     Context, Event as Input, FullOutput, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2,
@@ -50,7 +50,10 @@ impl Screen {
 
     /// The label of what has the focus after the key has been pressed.
     fn press(&mut self, m: &mut Model, key: Key) -> (String, FullOutput) {
-        let modifiers = Modifiers::NONE;
+        self.chord(m, key, Modifiers::NONE)
+    }
+
+    fn chord(&mut self, m: &mut Model, key: Key, modifiers: Modifiers) -> (String, FullOutput) {
         let press = |pressed| Input::Key {
             key,
             physical_key: None,
@@ -378,5 +381,329 @@ fn a_pinned_chat_takes_its_place_among_the_pins() {
         };
         m.ingest(SCOPE, page);
         assert_eq!(numbers(&mut m)[..4], order);
+    }
+}
+
+/// What the tabs say to a screen reader.
+fn tabs(screen: &mut Screen, m: &mut Model) -> Vec<String> {
+    let out = screen.settle(m);
+    let tree = out.platform_output.accesskit_update.unwrap();
+    let labels = tree.nodes.iter().filter_map(|(_, node)| node.label());
+    let labels: Vec<_> = labels.collect();
+    let tab = |title| {
+        let whole = |label: &&&str| {
+            let rest = label.strip_prefix(title);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(", "))
+        };
+        labels.iter().find(whole).map(|label| (*label).to_owned())
+    };
+    ["Все чаты", "Все", "Люди"]
+        .into_iter()
+        .filter_map(tab)
+        .collect()
+}
+
+fn unread(m: &mut Model, id: i64, count: u32) {
+    let peer = PeerId(id);
+    let i = m.indices[&peer];
+    m.dialogs[i].unread = count;
+    // Any event may have changed it.
+    m.ingest(SCOPE, Event::FolderMetadata(vec![]));
+}
+
+#[test]
+fn a_tab_has_the_number_of_its_unread_chats() {
+    let mut m = people(5);
+    let people = Rules {
+        exclude_archived: true,
+        ..PEOPLE
+    };
+    let named = [PeerId(1), PeerId(2), PeerId(3)];
+    let folders = [("Все", &[][..], PEOPLE), ("Люди", &named[..], people)];
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(lab_folders(&folders)));
+    m.primary = None;
+    let mut screen = Screen::new();
+    assert_eq!(tabs(&mut screen, &mut m), ["Все чаты", "Все", "Люди"]);
+
+    // Chats count, not messages, and a mark counts as well.
+    unread(&mut m, 4, 70);
+    let marked = Some(true);
+    let peer = PeerId(5);
+    m.ingest(SCOPE, Event::DialogUnreadMark { peer, marked });
+    let two = ["Все чаты", "Все", "Люди"].map(|tab| format!("{tab}, 2 непрочитанных чата"));
+    assert_eq!(tabs(&mut screen, &mut m), two);
+
+    // The archive is a place of its own, but a folder can name a chat there.
+    for id in [3, 4] {
+        m.ingest(
+            SCOPE,
+            Event::Archived {
+                peer: PeerId(id),
+                archived: true,
+            },
+        );
+    }
+    unread(&mut m, 3, 1);
+    let now = [
+        "Все чаты, 1 непрочитанный чат",
+        "Все, 3 непрочитанных чата",
+        "Люди, 2 непрочитанных чата",
+    ];
+    assert_eq!(tabs(&mut screen, &mut m), now);
+
+    // Nobody can read a chat which the account has lost, and the list has a
+    // supergroup instead of the group which it was before.
+    let i = m.indices[&PeerId(3)];
+    let one = ["Все чаты", "Все", "Люди"].map(|tab| format!("{tab}, 1 непрочитанный чат"));
+    for gone in [GroupInfo::Unavailable, GroupInfo::Migrated] {
+        m.dialogs[i].group = Some(std::sync::Arc::new(gone));
+        for count in [1, 0] {
+            unread(&mut m, 4, count);
+        }
+        assert_eq!(tabs(&mut screen, &mut m), one);
+    }
+}
+
+/// The fill and the line of the number on the first tab.
+fn pill(out: &FullOutput) -> Option<[eframe::egui::Color32; 2]> {
+    let pill = |shape: &eframe::egui::epaint::ClippedShape| match &shape.shape {
+        Shape::Rect(rect) if rect.rect.height() == 18. => Some([rect.fill, rect.stroke.color]),
+        _ => None,
+    };
+    out.shapes.iter().find_map(pill)
+}
+
+#[test]
+fn a_number_has_no_fill_until_one_of_its_chats_gets_the_sound_back() {
+    const NONE: eframe::egui::Color32 = eframe::egui::Color32::TRANSPARENT;
+    let mut m = people(3);
+    for id in [1, 2] {
+        let end = UnixTime::new(1_000 + 100 * id).unwrap();
+        let i = m.indices[&PeerId(id)];
+        m.dialogs[i].mute = DialogMute::Explicit(MuteSetting::Until(end));
+        m.dialogs[i].unread = 1;
+    }
+    all_chats(&mut m);
+    m.primary = None;
+    let mut screen = Screen::new();
+    let p = screen.s.theme.palette(false);
+    let out = screen.settle(&mut m);
+    // The open tab has a fill of its own.
+    assert_eq!(pill(&out), Some([NONE, p.text]));
+    m.folder_action(Action::Choose(SCOPE, TabId::Folder(2)));
+    let out = screen.settle(&mut m);
+    assert_eq!(pill(&out), Some([NONE, p.muted]));
+    m.folder_action(Action::Choose(SCOPE, TabId::All));
+    screen.s.theme.loud_folders = true;
+    assert_eq!(tabs(&mut screen, &mut m)[0], "Все чаты");
+    // No event tells this, only the time.
+    m.clock.set(1_100, Instant::now());
+    assert_eq!(
+        tabs(&mut screen, &mut m)[0],
+        "Все чаты, 1 непрочитанный чат"
+    );
+    screen.s.theme.loud_folders = false;
+    let out = screen.settle(&mut m);
+    assert_eq!(pill(&out), Some([p.primary, NONE]));
+    assert_eq!(
+        tabs(&mut screen, &mut m)[0],
+        "Все чаты, 2 непрочитанных чата"
+    );
+}
+
+#[test]
+fn without_the_tab_of_all_chats_the_first_folder_is_open() {
+    let mut m = people(5);
+    m.primary = None;
+    let mut screen = Screen::new();
+    screen.s.theme.hide_all_chats = true;
+    // There are no folders yet.
+    screen.settle(&mut m);
+    assert_eq!(shown(&m).len(), 5);
+    let named = [PeerId(1), PeerId(2)];
+    let both = || {
+        let folders = [("Люди", &named[..], Rules::default()), ("Все", &[], PEOPLE)];
+        lab_folders(&folders)
+    };
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(both()));
+    let open = |m: &Model| m.folders.book.selected(SCOPE);
+    assert_eq!(tabs(&mut screen, &mut m), ["Все", "Люди"]);
+    assert_eq!(open(&m), Some(TabId::Folder(2)));
+    assert_eq!(shown(&m).len(), 2);
+
+    // The choice of the person holds, and so does the archive.
+    m.folder_action(Action::Choose(SCOPE, TabId::Folder(3)));
+    screen.settle(&mut m);
+    assert_eq!(open(&m), Some(TabId::Folder(3)));
+    m.select_folder(true);
+    screen.settle(&mut m);
+    assert!(m.archived && open(&m) == Some(TabId::All));
+    m.select_folder(false);
+    screen.settle(&mut m);
+    assert_eq!(open(&m), Some(TabId::Folder(2)));
+
+    // The open folder is deleted on another device, and then the last one.
+    m.ingest(SCOPE, Event::FoldersInvalidated);
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(lab_folders(&[])));
+    assert!(tabs(&mut screen, &mut m).is_empty());
+    assert_eq!(shown(&m).len(), 5);
+
+    screen.s.theme.hide_all_chats = false;
+    m.ingest(SCOPE, Event::FoldersInvalidated);
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(both()));
+    assert_eq!(tabs(&mut screen, &mut m), ["Все чаты", "Все", "Люди"]);
+    assert_eq!(open(&m), Some(TabId::All));
+}
+
+#[test]
+fn the_keyboard_goes_from_one_folder_to_the_next() {
+    const DOWN: Key = Key::ArrowDown;
+    const UP: Key = Key::ArrowUp;
+    let chord = Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT;
+    let mut m = people(5);
+    let (first, second) = ([PeerId(1)], [PeerId(2), PeerId(3)]);
+    let (first, second) = (&first[..], &second[..]);
+    let folders = [
+        ("Работа", first, Rules::default()),
+        ("Друзья", second, Rules::default()),
+    ];
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(lab_folders(&folders)));
+    let mut screen = Screen::new();
+    screen.settle(&mut m);
+    let go = |screen: &mut Screen, m: &mut Model, key| {
+        screen.chord(m, key, chord);
+        (m.folders.book.selected(SCOPE).unwrap(), m.primary)
+    };
+    let (work, friends) = (TabId::Folder(2), TabId::Folder(3));
+    let chat = m.primary;
+    assert!(chat.is_some());
+    // It stops at both ends, and the open chat stays.
+    assert_eq!(go(&mut screen, &mut m, UP), (TabId::All, chat));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (work, chat));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (friends, chat));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (friends, chat));
+    assert_eq!(go(&mut screen, &mut m, UP), (work, chat));
+    // A hidden tab is no aim.
+    screen.s.theme.hide_all_chats = true;
+    assert_eq!(go(&mut screen, &mut m, UP), (work, chat));
+    screen.s.theme.hide_all_chats = false;
+    assert_eq!(go(&mut screen, &mut m, UP), (TabId::All, chat));
+    // In a text these keys select lines.
+    let field = crate::chat_keys::composer_id(SCOPE, chat.unwrap());
+    screen.ctx.memory_mut(|mem| mem.request_focus(field));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (TabId::All, chat));
+    screen.ctx.memory_mut(|mem| mem.surrender_focus(field));
+    // But the filter of the list has none as long as it is empty.
+    let field = crate::chat_keys::list_id(SCOPE);
+    screen.ctx.memory_mut(|mem| mem.request_focus(field));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (work, chat));
+    m.filter = "чат".into();
+    assert_eq!(go(&mut screen, &mut m, DOWN), (work, chat));
+    m.filter.clear();
+    assert!(screen.ctx.memory(|mem| mem.has_focus(field)));
+    screen.ctx.memory_mut(|mem| mem.surrender_focus(field));
+    // The search stands in place of the tabs.
+    m.global_search.open();
+    screen.settle(&mut m);
+    for text in [true, false] {
+        if !text {
+            let field = crate::chats::global_search::query_id();
+            screen.ctx.memory_mut(|mem| mem.surrender_focus(field));
+        }
+        assert_eq!(go(&mut screen, &mut m, DOWN), (work, chat));
+    }
+    m.global_search.close();
+    screen.settle(&mut m);
+    // From the archive it goes on to the first folder.
+    m.select_folder(true);
+    assert_eq!(go(&mut screen, &mut m, DOWN), (work, None));
+    assert!(!m.archived);
+
+    // With Premium the tab of all chats can stand anywhere, hidden or not.
+    for place in 0..3 {
+        m.ingest(SCOPE, Event::FoldersInvalidated);
+        let ticket = asked(&mut m, Instant::now()).unwrap();
+        answer(&mut m, ticket, Ok(lab_all_at(lab_folders(&folders), place)));
+        screen.s.theme.hide_all_chats = true;
+        m.folder_action(Action::Choose(SCOPE, work));
+        screen.settle(&mut m);
+        let steps = [DOWN, DOWN, UP, UP].map(|key| go(&mut screen, &mut m, key).0);
+        assert_eq!(steps, [friends, friends, work, work], "{place}");
+    }
+}
+
+/// Nothing of this comes as an event.
+#[test]
+fn a_number_goes_when_the_chat_is_read_here_or_its_message_expires() {
+    const END: i32 = 1_900_000_010;
+    for way in 0..3 {
+        let mut m = people(3);
+        all_chats(&mut m);
+        m.primary = None;
+        let peer = PeerId(1);
+        if way == 2 {
+            let Event::Message(mut message) = text(peer, 500, 950_000) else {
+                unreachable!()
+            };
+            message.extra.expires = Some(END);
+            m.ingest(SCOPE, Event::Message(message));
+            m.clock.set(END - 10, Instant::now());
+        } else {
+            // It stands for a message which has gone meanwhile.
+            let i = m.indices[&peer];
+            m.dialogs[i].read_inbox_max_id = m.dialogs[i].top_message;
+            unread(&mut m, 1, 1);
+        }
+        let mut screen = Screen::new();
+        assert_eq!(
+            tabs(&mut screen, &mut m),
+            ["Все чаты, 1 непрочитанный чат"],
+            "{way}"
+        );
+        match way {
+            0 => m.mark_read(peer, m.dialog(peer).unwrap().top_message),
+            1 => m.open(peer),
+            _ => {
+                m.clock.set(END, Instant::now());
+                m.expire();
+            }
+        }
+        assert_eq!(tabs(&mut screen, &mut m), ["Все чаты"], "{way}");
+    }
+}
+
+#[test]
+fn numbers_do_not_push_a_tab_out_of_view() {
+    let titles: Vec<_> = (2..22).map(|i| format!("Папка {i:02}")).collect();
+    let set: Vec<_> = titles
+        .iter()
+        .map(|t| (t.as_str(), &[][..], PEOPLE))
+        .collect();
+    for id in [2, 11, 21] {
+        let mut m = people(30);
+        open(&mut m, lab_folders(&set), id);
+        m.primary = None;
+        let mut screen = Screen::new();
+        let held = if id == 2 {
+            // Here the focus is somewhere behind the open tab.
+            screen.settle(&mut m);
+            let seven = |_| screen.press(&mut m, Key::Tab).0 == titles[5];
+            assert!((0..60).any(seven));
+            &titles[5]
+        } else {
+            &titles[id as usize - 2]
+        };
+        for read in [0, 1, 12, 30, 1, 0] {
+            for peer in 1..=30 {
+                unread(&mut m, peer, u32::from(peer <= read));
+            }
+            let out = screen.settle(&mut m);
+            assert!(sees(&out, held), "{held} with {read}");
+        }
     }
 }

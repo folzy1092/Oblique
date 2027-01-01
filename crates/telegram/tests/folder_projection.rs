@@ -668,6 +668,9 @@ fn lab_ordered_fixture_is_scoped_and_keeps_pin_order() {
     let tabs = lab_moved_to_front(lab_folders(&all), 3);
     let tabs: Vec<_> = tabs.tabs().iter().map(Tab::id).collect();
     assert_eq!(tabs, [TabId::All, TabId::Folder(3), TabId::Folder(2)]);
+    let tabs = lab_all_at(lab_folders(&all), 1);
+    let tabs: Vec<_> = tabs.tabs().iter().map(Tab::id).collect();
+    assert_eq!(tabs, [TabId::Folder(2), TabId::All, TabId::Folder(3)]);
 }
 
 #[test]
@@ -809,4 +812,54 @@ fn what_only_telegram_can_tell_again_is_lost_for_the_loaded_chat() {
     cache.forget(PeerId(channel));
     assert!(cache.snapshot() == [row(7)]);
     assert!(cache.page(vec![row(channel)]) == [row(channel)]);
+}
+
+#[test]
+fn a_tab_counts_only_the_chats_it_has_for_certain() {
+    let rules = |id| t::DialogFilter {
+        exclude_muted: false,
+        exclude_archived: false,
+        ..filter(id)
+    };
+    let named = t::DialogFilter {
+        include_peers: vec![peer(3), peer(9)],
+        contacts: false,
+        groups: false,
+        ..rules(8)
+    };
+    let filters = vec![
+        e::DialogFilter::Default,
+        e::DialogFilter::Filter(rules(7)),
+        e::DialogFilter::Filter(named),
+    ];
+    let home = scope(1, 1);
+    let mut book = FolderBook::default();
+    book.activate(home);
+    let ticket = book.begin(home).unwrap();
+    assert!(book.complete(ticket, Ok(project(filters))));
+    let muted = DialogFacts {
+        muted: Some(true),
+        ..facts(2, Kind::Contact)
+    };
+    let archived = DialogFacts {
+        archived: Some(true),
+        muted: None,
+        ..facts(3, Kind::Contact)
+    };
+    // Nobody knows yet whether it is a contact.
+    let unknown = facts(4, Kind::Unknown);
+    let chats = [facts(1, Kind::Contact), muted, archived, unknown];
+    let count = |chats, muted| Count { chats, muted };
+    assert_eq!(
+        book.count(home, &chats, 4),
+        [count(3, 1), count(3, 1), count(1, 0)]
+    );
+    // The chat which the last folder names is not among the first ones.
+    assert_eq!(
+        book.count(home, &chats, 1),
+        [count(3, 1), count(1, 0), count(0, 0)]
+    );
+    assert_eq!(book.count(home, &[], 0), [Count::default(); 3]);
+    // The account was changed.
+    assert!(book.count(scope(2, 1), &chats, 4).is_empty());
 }

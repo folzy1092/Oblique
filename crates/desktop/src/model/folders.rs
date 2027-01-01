@@ -920,6 +920,27 @@ impl Model {
         }
     }
 
+    /// Opens the tab beside the open one. As in MawGram it stops at both ends.
+    pub(crate) fn near_folder(&mut self, next: bool) {
+        let open = self.folders.book.selected(self.scope);
+        let hidden = self.folders.hide_all.then_some(TabId::All);
+        let mut ids: Vec<_> = self
+            .folders
+            .book
+            .tabs(self.scope)
+            .iter()
+            .map(|t| t.id())
+            .collect();
+        if !next {
+            ids.reverse();
+        }
+        // With Premium the tab of all chats can stand between the folders.
+        let mut after = ids.into_iter().skip_while(|&id| Some(id) != open).skip(1);
+        if let Some(id) = after.find(|&id| Some(id) != hidden) {
+            self.folder_action(Action::Choose(self.scope, id));
+        }
+    }
+
     /// The pages which can still bring chats of the open folder.
     pub(crate) fn folder_page(&self) -> DialogPage {
         match self.next_folder_page() {
@@ -1031,6 +1052,21 @@ impl Model {
     /// folder rebuilds once before navigation/rendering; explicit user actions
     /// still call refilter synchronously.
     pub(crate) fn prepare_folder_frame(&mut self) {
+        if self.folders.hide_all
+            && !self.archived
+            && self.folders.book.selected(self.scope) == Some(TabId::All)
+        {
+            let tabs = self.folders.book.tabs(self.scope).iter();
+            let folder = tabs.map(|tab| tab.id()).find(|&id| id != TabId::All);
+            if let Some(folder) = folder {
+                self.folder_action(Action::Choose(self.scope, folder));
+            }
+        }
+        let now = self.folder_time();
+        if self.folders.counts_change(now) {
+            self.folders
+                .count(self.scope, &self.dialogs, self.notify_defaults, now);
+        }
         if self.folders.custom(self.scope) {
             self.folders.release(&[self.primary, self.secondary]);
             if self.folders.dirty || self.folders.time_changes(self.folder_time()) {
