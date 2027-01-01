@@ -221,8 +221,10 @@ pub(crate) struct Selection {
 /// from this handoff: its row list is only the input to the existing question.
 pub(crate) struct PickerInput<'a> {
     target: Target,
+    frame: u64,
+    pass: u64,
     rows: Vec<Seen>,
-    _current: &'a Current<'a>,
+    current: &'a Current<'a>,
 }
 impl PickerInput<'_> {
     pub(crate) fn scope(&self) -> Scope {
@@ -397,8 +399,10 @@ impl Selection {
         self.fence = Some(ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT));
         Some(PickerInput {
             target: s.target,
+            frame: ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT),
+            pass: ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT),
             rows: s.rows.into_values().map(|m| m.seen).collect(),
-            _current: current,
+            current,
         })
     }
 }
@@ -444,6 +448,8 @@ fn edit(session: &mut Session, current: &Current<'_>, id: MessageId) -> Result<(
     }
     Ok(())
 }
+
+pub(crate) mod adapter;
 
 #[cfg(test)]
 mod tests;
