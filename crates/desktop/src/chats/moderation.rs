@@ -184,6 +184,7 @@ impl<V: Roster> Panel<V> {
         let notice = Self::revoke(panel, current);
         (panel.is_some(), notice)
     }
+    /// The caller also keeps request serials unique across panel lifetimes.
     /// The caller invokes this again immediately before dispatching a queued
     /// action, using the current drawn target rather than its old snapshot.
     pub(crate) fn admit_action(
@@ -197,16 +198,27 @@ impl<V: Roster> Panel<V> {
             && panel.as_ref().is_some_and(|p| match (action, &p.state) {
                 (
                     Action::Open {
-                        request, target, ..
+                        request,
+                        target,
+                        ticket,
                     },
-                    State::Loading { request: own, .. },
+                    State::Loading {
+                        request: own,
+                        _consent: consent,
+                    },
                 )
                 | (
                     Action::Remove {
-                        request, target, ..
+                        request,
+                        target,
+                        ticket,
+                        ..
                     },
-                    State::Removing { request: own, .. },
-                ) => *target == p.target && request == own,
+                    State::Removing {
+                        request: own,
+                        _consent: consent,
+                    },
+                ) => *target == p.target && request == own && consent.owns_pending(ticket),
                 _ => false,
             });
         (admitted, notice)
@@ -852,6 +864,10 @@ mod tests {
                     "mode {mode}"
                 );
                 assert!(panel.is_none());
+                #[cfg(feature = "lab")]
+                if let Action::Remove { ticket, .. } = &act {
+                    assert!(ticket.canceled());
+                }
                 assert_eq!(
                     Panel::sync_input(ui.ctx(), &mut panel, Some(t)),
                     (false, None)
@@ -870,6 +886,7 @@ mod tests {
         let (p, action) = Panel::<View>::begin(t, 12);
         let mut panel = Some(p);
         let (_, wrong) = Panel::<View>::begin(t, 13);
+        let (_other, same_id) = Panel::<View>::begin(t, 12);
         let mut output = ctx.run_ui(
             egui::RawInput {
                 focused: true,
@@ -878,6 +895,10 @@ mod tests {
             |ui| {
                 assert_eq!(
                     Panel::admit_action(ui.ctx(), &mut panel, Some(t), &wrong),
+                    (false, None)
+                );
+                assert_eq!(
+                    Panel::admit_action(ui.ctx(), &mut panel, Some(t), &same_id),
                     (false, None)
                 );
                 assert_eq!(
@@ -897,5 +918,42 @@ mod tests {
             },
         );
         output.textures_delta.clear();
+    }
+    #[test]
+    fn recreated_panel_cannot_admit_an_old_remove_with_equal_id() {
+        let t = target();
+        let ctx = egui::Context::default();
+        let make = || {
+            let mut p = ready();
+            p.ask(Some(t), 1);
+            let State::Asking { armed, .. } = &mut p.state else {
+                panic!()
+            };
+            *armed = true;
+            let act = p.confirm(Some(t), 2).unwrap();
+            (p, act)
+        };
+        let (old_panel, old_action) = make();
+        let (p, action) = make();
+        let mut panel = Some(p);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(
+                    Panel::admit_action(ui.ctx(), &mut panel, Some(t), &old_action),
+                    (false, None)
+                );
+                assert_eq!(
+                    Panel::admit_action(ui.ctx(), &mut panel, Some(t), &action),
+                    (true, None)
+                );
+            },
+        );
+        output.textures_delta.clear();
+        // Keep the foreign consent alive during the test, not just cancelled.
+        drop(old_panel);
     }
 }

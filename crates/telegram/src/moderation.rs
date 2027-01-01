@@ -30,6 +30,10 @@ impl ModerationConsent {
     pub fn ticket(&self) -> ModerationTicket {
         self.0.clone()
     }
+    /// Match the exact still-pending UI lease, not merely a request number.
+    pub fn owns_pending(&self, ticket: &ModerationTicket) -> bool {
+        Arc::ptr_eq(&self.0.0, &ticket.0) && ticket.pending()
+    }
     pub fn cancel(&self) {
         self.0.0.store(2, Ordering::SeqCst);
     }
@@ -40,6 +44,10 @@ impl Drop for ModerationConsent {
     }
 }
 impl ModerationTicket {
+    #[cfg(feature = "lab")]
+    pub fn canceled(&self) -> bool {
+        !self.active()
+    }
     fn active(&self) -> bool {
         self.0.load(Ordering::SeqCst) != 2
     }
@@ -141,6 +149,36 @@ pub struct ModerationView {
     members: Vec<Member>,
 }
 impl ModerationView {
+    /// Synthetic-only fixture for native paint/AX privacy tests. Never a real roster.
+    #[cfg(feature = "lab")]
+    pub fn lab_fixture(scope: Scope, peer: PeerId) -> Self {
+        Self {
+            scope,
+            owner: 5,
+            peer,
+            title: "Тестовая группа".into(),
+            can_manage: true,
+            version: 1,
+            members: vec![
+                Member {
+                    id: 5,
+                    name: "Owner".into(),
+                    username: None,
+                    role: MemberRole::Owner,
+                    eligible: false,
+                    joined: None,
+                },
+                Member {
+                    id: 6,
+                    name: "Метка-секрет".into(),
+                    username: Some("fixture_member".into()),
+                    role: MemberRole::Member,
+                    eligible: true,
+                    joined: Some(1),
+                },
+            ],
+        }
+    }
     pub fn scope(&self) -> Scope {
         self.scope
     }
