@@ -18,8 +18,10 @@ pub(crate) fn result_id(key: (PeerId, MessageId)) -> Id {
 
 /// The person closes the search and goes on writing where the cursor was.
 pub(crate) fn dismiss(m: &mut Model) {
-    if let Some(back) = m.global_search.back {
-        m.take_focus = m.secondary.filter(|&peer| peer == back).or(m.primary);
+    // A result can have taken the place of that chat.
+    let open = |peer: &PeerId| m.primary == Some(*peer) || m.secondary == Some(*peer);
+    if let Some(back) = m.global_search.back.filter(open) {
+        m.take_focus = Some(back);
     }
     m.global_search.close();
 }

@@ -607,6 +607,20 @@ fn whoever_was_writing_goes_on_in_the_message_after_the_search() {
             lab.draw(vec![]);
             assert_eq!(focused(&lab, message), wrote);
         }
+        // A result has taken the place of the chat. Nobody was writing there.
+        let (_dir, mut lab) = fixture();
+        let message = crate::chat_keys::composer_id(lab.app.model.scope, CHAT);
+        lab.ctx.memory_mut(|memory| memory.request_focus(message));
+        lab.draw(vec![]);
+        ask(&mut lab, "чай");
+        answer(&mut lab, vec![found(2, 7, "второй чай")], End::Complete);
+        plain(&mut lab, Key::ArrowDown);
+        plain(&mut lab, Key::Enter);
+        assert_eq!(lab.app.model.primary, Some(PeerId(2)));
+        close(&mut lab);
+        lab.draw(vec![]);
+        assert!(!lab.app.model.global_search.is_open());
+        assert_eq!(lab.ctx.memory(|memory| memory.focused()), None);
     }
 }
 
@@ -719,6 +733,21 @@ fn whatever_happens_in_the_other_chat_makes_it_the_active_one_again() {
     let chosen = lab.app.model.global_search.chosen;
     assert_eq!(chosen, Some((PeerId(2), MessageId(7))));
     assert_eq!(searched_chat(&mut lab), Some(CHAT));
+}
+
+#[test]
+fn the_key_for_a_second_chat_leads_to_the_search_which_stands_there() {
+    let (_dir, mut lab) = results();
+    click_at(&mut lab, egui::pos2(900., 400.));
+    for picks in [true, false] {
+        press(&mut lab, Key::F6, Modifiers::COMMAND | Modifiers::SHIFT);
+        lab.draw(vec![]);
+        assert!(typing(&lab) && lab.app.model.split_pick == picks);
+    }
+    plain(&mut lab, Key::Escape);
+    press(&mut lab, Key::F6, Modifiers::COMMAND | Modifiers::SHIFT);
+    let row = crate::chat_keys::row_id(lab.app.model.scope, CHAT);
+    assert!(focused(&lab, row));
 }
 
 /// The keys of a chat mean the one which was looked at last.

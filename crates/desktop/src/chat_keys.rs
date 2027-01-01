@@ -398,7 +398,12 @@ impl Navigation {
             }
         } else if split && self.pane_action == Some(Action::PickSecond) {
             m.split_pick = !m.split_pick;
-            ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, primary)));
+            if m.global_search.is_open() {
+                // The list and its rows are not there.
+                focus_search(ctx, m);
+            } else {
+                ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, primary)));
+            }
             ctx.request_repaint();
         } else if self.pane_action == Some(Action::Composer) && m.drafts_ready {
             let first_enabled = !m.group_unavailable(primary);
