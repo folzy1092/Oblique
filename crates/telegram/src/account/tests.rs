@@ -1018,6 +1018,7 @@ mod channel_create;
 mod channel_recovery;
 mod channel_updates;
 mod chat_removal;
+mod cloud_drafts;
 mod common_updates;
 mod confirmation;
 mod contacts;

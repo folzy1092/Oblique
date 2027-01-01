@@ -185,6 +185,9 @@ impl Model {
     }
 
     pub fn update_composer(&mut self, ctx: &Context, peer: PeerId, text: String) {
+        // A real editor gesture invalidates a prior comparison even if IME,
+        // truncation or undo restores exactly the same bytes.
+        self.cloud_draft_bump();
         // Whoever writes here must not be taken to a found message.
         self.global_search.leave(peer);
         // Keep only an uncommitted composition in the submitted field. Let

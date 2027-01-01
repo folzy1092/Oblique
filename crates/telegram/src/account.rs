@@ -30,6 +30,7 @@ use crate::{
 mod call_decline;
 mod channel_updates;
 mod chat_removal;
+pub(crate) mod cloud_drafts;
 mod common_updates;
 mod forward;
 mod global_search;
@@ -117,6 +118,8 @@ impl ReadBarrier {
             Command::InspectReaction { peer, .. } | Command::React { peer, .. } => {
                 Some((*peer, false))
             }
+            Command::InspectCloudDraft { request, .. }
+            | Command::SaveCloudDraft { request, .. } => Some((request.current.key.peer, false)),
             Command::OpenModeration { target, .. } => Some((target.peer, false)),
             Command::RemoveBasicMember { intent } => Some((intent.target().peer, false)),
             Command::ForumTopics { key, .. } => Some((key.peer, true)),
@@ -165,6 +168,7 @@ struct Connected<'a> {
     typing: crate::typing::Ingress,
     presence: crate::profile::Loaded,
     self_profile_editor: self_profile_edit::Editor,
+    cloud_draft_sequence: cloud_drafts::Sequence,
     reactions: crate::reaction_counts::Watches,
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
     pins: [Option<pins::ActivePins>; 2],
@@ -715,6 +719,7 @@ impl<'a> Connected<'a> {
             typing: Default::default(),
             presence: crate::profile::Loaded::new(&account.shown),
             self_profile_editor: Default::default(),
+            cloud_draft_sequence: Default::default(),
             reactions: Default::default(),
             poll_watch: None,
             pins: Default::default(),
@@ -841,6 +846,7 @@ impl<'a> Connected<'a> {
             self.typing = Default::default();
             self.presence = crate::profile::Loaded::new(&self.account.shown);
             self.self_profile_editor.clear();
+            self.cloud_draft_sequence.retire(None);
             self.reactions = Default::default();
             self.restrictions = Default::default();
             self.calls = Default::default();
@@ -944,6 +950,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Download(..)
                     | crate::FailureScope::Poll(..)
+                    | crate::FailureScope::CloudDraftRead(..)
+                    | crate::FailureScope::CloudDraftWrite(..)
                     | crate::FailureScope::ModerationView(..)
                     | crate::FailureScope::ModerationRemove(..)
                     | crate::FailureScope::ForumTopics(..)
@@ -1060,6 +1068,9 @@ impl<'a> Connected<'a> {
         chats::check_socket_update(&update, &mut self.restrictions)?;
         channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
         let batch = self.recovery.process(&mut self.boxes, *update)?;
+        if self.search_sync_uncertain() {
+            self.cloud_draft_recovery().await?;
+        }
         self.pins_sync_barrier().await?;
         if let Some(batch) = batch {
             self.batch(batch, observed, stamp, None, Default::default())
@@ -1148,6 +1159,10 @@ impl<'a> Connected<'a> {
             Command::VotePoll { view, .. } => {
                 Some((f::messages::SendVote::CONSTRUCTOR_ID, view.peer()))
             }
+            Command::SaveCloudDraft { request, .. } => Some((
+                f::messages::SaveDraft::CONSTRUCTOR_ID,
+                request.current.key.peer,
+            )),
             Command::Forward { destination, .. } => {
                 Some((f::messages::ForwardMessages::CONSTRUCTOR_ID, *destination))
             }
@@ -1664,6 +1679,20 @@ impl<'a> Connected<'a> {
                 return self
                     .publish_poll(request, view.scope(), ticket, result, false)
                     .await;
+            }
+            Command::InspectCloudDraft {
+                request,
+                ref ticket,
+            } if self.auth == Auth::Authorized => {
+                return Box::pin(self.inspect_cloud_draft(request, ticket)).await;
+            }
+            Command::SaveCloudDraft {
+                request,
+                ref ticket,
+                ref mut upload,
+            } if self.auth == Auth::Authorized => {
+                let upload = upload.take().ok_or(Failure::Input)?;
+                return Box::pin(self.save_cloud_draft(request, ticket, upload)).await;
             }
             Command::Dialogs { archived } | Command::FolderPage { archived } => {
                 let index = usize::from(archived);
@@ -2799,6 +2828,14 @@ impl<'a> Connected<'a> {
         recovered: Option<i64>,
         incoming: common_updates::NewIncoming,
     ) -> Result<(), Failure> {
+        for (update, _) in &mut batch.0 {
+            if let e::Update::DraftMessage(update) = update
+                && let e::DraftMessage::Message(draft) = &mut update.draft
+            {
+                use zeroize::Zeroize;
+                draft.message.zeroize();
+            }
+        }
         self.deletions.drop_late_edits(&mut batch.0);
         let (updates, users, chats) = &batch;
         if updates.len() > 10_000 || users.len() > 10_000 {
@@ -2851,10 +2888,21 @@ impl<'a> Connected<'a> {
             self.calls.revoke_offer();
         }
         if call_changed || caller_restricted {
-            let slot = self
+            let competing_scope = self
+                .account
+                .generation
+                .map(|generation| crate::Scope {
+                    account: self.account.id,
+                    generation,
+                })
+                .filter(|scope| {
+                    self.draft_call_competes(*scope, owner)
+                        && self.cloud_draft_sequence.watched_for(*scope, owner)
+                });
+            let mut slots = self
                 .account
                 .events
-                .reserve()
+                .reserve_many(if competing_scope.is_some() { 2 } else { 1 })
                 .await
                 .map_err(|_| Failure::Stopped)?;
             tokio::task::yield_now().await;
@@ -2871,7 +2919,22 @@ impl<'a> Connected<'a> {
             {
                 self.calls.revoke_offer();
             }
-            slot.send(Event::IncomingCall(self.calls.hint()));
+            // Invalidate only the exact watched editor before releasing an
+            // actionable competing call; neither draft text nor a new read is
+            // projected. Both ordered events use the reserved FIFO slots.
+            if let Some(scope) = competing_scope
+                && self.draft_call_competes(scope, owner)
+                && let Some(key) = self.cloud_draft_sequence.retire_for_competing(scope, owner)
+            {
+                slots
+                    .next()
+                    .ok_or(Failure::Stopped)?
+                    .send(Event::CloudDraftHint(key));
+            }
+            slots
+                .next()
+                .ok_or(Failure::Stopped)?
+                .send(Event::IncomingCall(self.calls.hint()));
             self.account.notify();
         }
         for peer in self.groups.forum_changes(&batch, owner) {
@@ -3026,6 +3089,10 @@ impl<'a> Connected<'a> {
                         .and_then(Id::bot_api_dialog_id)
                         .ok_or(Failure::Protocol)?;
                     self.deleted(Some(PeerId(peer)), u.messages).await?;
+                    continue;
+                }
+                DraftMessage(u) => {
+                    self.cloud_draft_hint(owner, &u).await?;
                     continue;
                 }
                 MessagePoll(u) => {
@@ -3232,6 +3299,7 @@ impl<'a> Connected<'a> {
     async fn reset_history(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
         self.pins_reset(peer).await?;
         self.reads.reset(peer)?;
+        self.cloud_draft_sequence.retire(peer);
         self.targets.reset_history(peer);
         self.folder_metadata.history_reset(peer);
         if peer.is_none() {
@@ -3245,6 +3313,9 @@ impl<'a> Connected<'a> {
     }
 
     async fn recover(&mut self) -> Result<(), Failure> {
+        if self.search_sync_uncertain() {
+            self.cloud_draft_recovery().await?;
+        }
         self.recovery.defer_early(&mut self.boxes, Instant::now());
         self.pins_sync_barrier().await?;
         let mut recovered = None;

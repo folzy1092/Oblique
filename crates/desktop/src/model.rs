@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 
 pub(crate) mod answered;
 mod chat_menu;
+pub(crate) mod cloud_draft;
 pub(crate) mod contacts;
 mod content;
 mod deleted;
@@ -521,6 +522,7 @@ pub struct Model {
     pub resume: crate::view::Resume,
     pub drafts_ready: bool,
     pub draft_changed: bool,
+    cloud_draft_revision: cloud_draft::Revision,
     pub replies: HashMap<PeerId, MessageId>,
     pub pending: Vec<Pending>,
     pub sync_delayed: bool,
@@ -638,6 +640,7 @@ impl Model {
             resume: Default::default(),
             drafts_ready: false,
             draft_changed: false,
+            cloud_draft_revision: Default::default(),
             replies: HashMap::new(),
             pending: vec![],
             sync_delayed: false,
@@ -766,6 +769,7 @@ impl Model {
         }
     }
     pub fn select_folder(&mut self, archived: bool) {
+        self.cloud_draft_bump();
         self.folders.book.choose_standard(self.scope);
         self.resume.cancel();
         // The results stand in place of the list which is wanted now.
@@ -1091,6 +1095,7 @@ impl Model {
         let Some(&index) = self.indices.get(&peer) else {
             return;
         };
+        self.cloud_draft_bump();
         self.shared_history_cancel();
         self.folders.hold(&self.dialogs[index]);
         self.resume.cancel();
@@ -1340,6 +1345,7 @@ impl Model {
         if self.send_options(peer) == options {
             return;
         }
+        self.cloud_draft_bump();
         self.cover_choices(peer);
         if self.guard.pending.as_ref().is_some_and(|p| p.peer == peer) {
             self.guard.pending = None;
@@ -1365,6 +1371,7 @@ impl Model {
     }
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
+        self.cloud_draft_bump();
         if self.text_selection.blocked(peer) {
             self.warn(
                 "Цитата отменена или ещё проверяется. Выберите цитату заново либо отмените её.",
@@ -1413,6 +1420,7 @@ impl Model {
         }
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
+        self.cloud_draft_bump();
         if self.text_selection.blocked(peer) {
             self.warn(
                 "Цитата отменена или ещё проверяется. Выберите цитату заново либо отмените её.",
@@ -1819,6 +1827,7 @@ impl Model {
     /// What a worker tells only when it changes. Another worker begins anew.
     /// A chat which was closed for sharing stays so until it says otherwise.
     pub(crate) fn forget_facts(&mut self) {
+        self.cloud_draft_bump();
         self.sounds.clear();
         self.faces.clear();
     }
@@ -1833,6 +1842,21 @@ impl Model {
     pub fn ingest(&mut self, scope: Scope, event: Event) {
         if self.scope != scope {
             return;
+        }
+        let draft_boundary = match &event {
+            Event::Auth(_)
+            | Event::Repairing
+            | Event::HistoryReset { .. }
+            | Event::SyncDelayed(true) => true,
+            Event::Owner(owner) => self.owner_peer() != Some(*owner),
+            Event::NotifyDefaults(defaults) => self.owner_peer() != defaults.owner,
+            Event::IncomingCall(Some(hint)) => self
+                .owner_peer()
+                .is_some_and(|owner| cloud_draft::actionable_call(hint, scope, owner.0)),
+            _ => false,
+        };
+        if draft_boundary {
+            self.cloud_draft_bump();
         }
         self.text_selection.before_event(&event);
         self.folders.recount();
@@ -2333,7 +2357,12 @@ impl Model {
             // The profile form is a separate host-owned, non-persistent modal.
             Event::SelfProfileIdentityUnavailable
             | Event::SelfProfileRead { .. }
-            | Event::SelfProfileSaved { .. } => (),
+            | Event::SelfProfileSaved { .. }
+            // App owns the exact comparison receipt, never Model history or
+            // an automatic draft-sync snapshot.
+            | Event::CloudDraftRead { .. }
+            | Event::CloudDraftWritten { .. }
+            | Event::CloudDraftHint(_) => (),
             Event::Owner(peer) => {
                 self.folders.mention_badges_owner(Some(peer));
                 if self.notify_defaults.owner.is_some_and(|old| old != peer) {

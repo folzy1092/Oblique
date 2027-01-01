@@ -88,8 +88,10 @@ pub mod people_search;
 mod poll_state;
 mod polls;
 pub use polls::PollView;
+pub mod cloud_drafts;
 pub mod profile;
 pub mod quote_reply_state;
+pub use account::cloud_drafts::Request as CloudDraftRequest;
 mod reaction_counts;
 mod reaction_presence;
 pub mod self_profile_edit;
@@ -488,6 +490,19 @@ pub enum Command {
         view: PollView,
         indices: Vec<usize>,
         ticket: std::sync::Weak<()>,
+    },
+    /// Explicit ordinary private draft comparison or readback. No local
+    /// composer text crosses the worker boundary during this inspection.
+    InspectCloudDraft {
+        request: CloudDraftRequest,
+        ticket: std::sync::Weak<()>,
+    },
+    /// A single confirmed cloud replacement, sealed against the exact
+    /// inspected owner/peer/revision and remote witness.
+    SaveCloudDraft {
+        request: CloudDraftRequest,
+        ticket: std::sync::Weak<()>,
+        upload: Option<cloud_drafts::Upload>,
     },
     /// Explicit shared history for the current ordinary direct dialog.
     SharedHistory {
@@ -1018,6 +1033,16 @@ pub enum Event {
         request: u64,
         result: Result<PollView, Failure>,
     },
+    CloudDraftRead {
+        request: CloudDraftRequest,
+        result: Result<cloud_drafts::Remote, Failure>,
+    },
+    CloudDraftWritten {
+        request: CloudDraftRequest,
+        result: Result<cloud_drafts::Outcome, Failure>,
+    },
+    /// The socket update is metadata-only invalidation, never draft content.
+    CloudDraftHint(cloud_drafts::Key),
     ReactionOpened {
         request: u64,
         peer: PeerId,
@@ -1593,6 +1618,7 @@ impl Telegram {
         if matches!(&command, Command::SendQuote { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+            || matches!(&command, Command::InspectCloudDraft { request, .. } | Command::SaveCloudDraft { request, .. } if request.current.key.scope != scope)
             || matches!(&command, Command::InspectReaction { scope: sent, .. } | Command::React { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
@@ -1748,6 +1774,8 @@ pub enum FailureScope {
     Shot(u64),
     Download(u64),
     Poll(u64),
+    CloudDraftRead(CloudDraftRequest),
+    CloudDraftWrite(CloudDraftRequest),
     ReactionOpen(u64, PeerId, MessageId),
     Reaction(u64, PeerId, MessageId),
     ModerationView(u64),
@@ -1818,6 +1846,14 @@ impl FailureScope {
                 result: Err(error),
             },
             Self::Poll(request) => Event::PollViewed {
+                request,
+                result: Err(error),
+            },
+            Self::CloudDraftRead(request) => Event::CloudDraftRead {
+                request,
+                result: Err(error),
+            },
+            Self::CloudDraftWrite(request) => Event::CloudDraftWritten {
                 request,
                 result: Err(error),
             },
@@ -1999,6 +2035,12 @@ impl Event {
             | Self::PollViewed {
                 result: Err(error), ..
             }
+            | Self::CloudDraftRead {
+                result: Err(error), ..
+            }
+            | Self::CloudDraftWritten {
+                result: Err(error), ..
+            }
             | Self::ForumTopics {
                 result: Err(error), ..
             }
@@ -2119,6 +2161,8 @@ impl Command {
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }
+            Self::InspectCloudDraft { request, .. } => FailureScope::CloudDraftRead(request),
+            Self::SaveCloudDraft { request, .. } => FailureScope::CloudDraftWrite(request),
             Self::ForumTopics { key, .. } => FailureScope::ForumTopics(key),
             Self::ForumHistory { key, .. } => FailureScope::ForumHistory(key),
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
@@ -2316,6 +2360,23 @@ impl Command {
                 indices,
                 ..
             } => *request > 0 && view.valid_selection(indices),
+            Self::InspectCloudDraft { request, .. } => {
+                request.serial > 0
+                    && request.current.key.valid()
+                    && request.current.revision > 0
+                    && request.current.ordinary
+            }
+            Self::SaveCloudDraft {
+                request, upload, ..
+            } => {
+                request.serial > 0
+                    && request.current.key.valid()
+                    && request.current.revision > 0
+                    && request.current.ordinary
+                    && upload
+                        .as_ref()
+                        .is_some_and(|upload| upload.current() == request.current)
+            }
             Self::SendQuote {
                 scope,
                 request,

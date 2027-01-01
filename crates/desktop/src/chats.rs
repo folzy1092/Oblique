@@ -2283,6 +2283,7 @@ struct ChatAppearance<'a> {
     dock_details: bool,
     palette: Palette,
     wallpaper: &'a mut oblique_wallpaper::Wallpaper,
+    cloud: Option<crate::app::cloud_draft::Surface<'a>>,
 }
 
 fn pane(
@@ -2505,6 +2506,15 @@ fn pane(
                 });
             }
             ui.add_enabled_ui(m.drafts_ready, |ui| {
+                if let Some(surface) = &mut style.cloud {
+                    surface.host.draw(
+                        ui,
+                        m,
+                        crate::app::cloud_draft::Pane { peer, secondary },
+                        m.cloud_draft_proof(peer),
+                        surface.gate,
+                    );
+                }
                 crate::paste_guard::warning(ui, m, peer, p);
                 let removing = m.removing(peer);
                 let moved = m.moved(peer);
@@ -2739,12 +2749,25 @@ pub(crate) fn active_window(input: &egui::InputState) -> bool {
     input.focused && input.viewport().visible() != Some(false)
 }
 
+#[cfg(test)]
 pub fn render(
     ui: &mut Ui,
     m: &mut Model,
     s: &mut Settings,
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
+) -> Option<Route> {
+    // Ordinary stand/appearance preview has no real durable editor host.
+    render_with_cloud(ui, m, s, p, wallpaper, None)
+}
+
+pub(crate) fn render_with_cloud<'a>(
+    ui: &mut Ui,
+    m: &mut Model,
+    s: &mut Settings,
+    p: Palette,
+    wallpaper: &'a mut oblique_wallpaper::Wallpaper,
+    cloud: Option<crate::app::cloud_draft::Surface<'a>>,
 ) -> Option<Route> {
     // App resets drawn panes before this pass; the actual current pane is
     // measured below. App logic separately requires the prior drawn pane.
@@ -2958,6 +2981,7 @@ pub fn render(
     let mut style = ChatAppearance {
         palette: p,
         wallpaper,
+        cloud,
         dock_details: ui.available_width() >= 710. && !(split && m.secondary.is_some()),
     };
     let panel = s.profile && style.dock_details;

@@ -22,6 +22,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod account_keys;
+pub(crate) mod cloud_draft;
 mod desktop;
 pub(crate) mod idle_lock;
 mod login;
@@ -147,6 +148,7 @@ pub struct App {
     photo_viewer: crate::photo_viewer_integration::Session,
     photo_viewer_revoke: bool,
     self_profile: self_profile_edit::SelfProfile,
+    cloud_draft: cloud_draft::Host,
     local: Option<Local>,
     model: Model,
     /// Advice about an unknown result waits here until its account is open again.
@@ -234,6 +236,7 @@ impl App {
             photo_viewer: Default::default(),
             photo_viewer_revoke: false,
             self_profile: Default::default(),
+            cloud_draft: Default::default(),
             model,
             advice: Default::default(),
             choices: Default::default(),
@@ -397,6 +400,7 @@ impl App {
             return;
         }
         if page != self.page {
+            self.cloud_draft.revoke();
             self.self_profile.revoke();
         }
         self.entry.zeroize();
@@ -510,6 +514,7 @@ impl App {
         }
     }
     fn reset_slot(&mut self, slot: u64) {
+        self.cloud_draft.reset_identity();
         self.self_profile.forget_identity();
         self.diagnostics = Default::default();
         self.keep_advice();
@@ -596,6 +601,7 @@ impl App {
         self.go(Page::Chats);
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
+        self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
         chats::moderation::cancel(&mut self.model);
         self.model.text_selection.revoke();
@@ -614,6 +620,7 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
         crate::chats::moderation::cancel(&mut self.model);
@@ -828,6 +835,7 @@ impl App {
         submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
         self.sync_self_profile(ctx);
@@ -1016,6 +1024,7 @@ impl App {
             self.revoke_call_decline(ctx);
         }
         self.model.shared_history_end_frame();
+        self.cloud_draft_frame(ctx, covered || modal_covered);
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             match command {
@@ -1151,6 +1160,7 @@ impl App {
     fn revoke_call_decline(&mut self, ctx: &egui::Context) {
         let allowed = self.shared_history_route_allowed()
             && !self.self_profile.blocking()
+            && !self.cloud_draft.foreground()
             && chats::calls::modal_free(&self.model)
             && !self.unseen(ctx)
             && !self.settings.theme.streamer.on()
@@ -1169,6 +1179,7 @@ impl App {
         } = command
             && (!self.shared_history_route_allowed()
                 || self.self_profile.blocking()
+                || self.cloud_draft.foreground()
                 || !chats::calls::modal_free(&self.model)
                 || self.settings.theme.streamer.on()
                 || !chats::calls::admits(&self.model, request, intent))
@@ -1767,6 +1778,7 @@ impl App {
     }
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
+        self.cloud_draft.revoke();
         self.model.shared_history_cancel();
         crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
@@ -1790,6 +1802,7 @@ impl App {
             event => event,
         };
         crate::chats::inline_copy_before_event(ctx, &event);
+        self.cloud_draft.before_event(self.model.scope, &event);
         self.login_form.observe(&event);
         match event {
             tg::Event::Auth(auth) => self.change_auth(ctx, auth),
@@ -1803,6 +1816,17 @@ impl App {
                 self.self_profile_owner(peer);
                 self.desk.deliver(&mut self.model, tg::Event::Owner(peer));
             }
+            tg::Event::CloudDraftRead { request, result } => self.cloud_draft.receive(
+                request.serial,
+                request.current,
+                cloud_draft::Receipt::Read(result),
+            ),
+            tg::Event::CloudDraftWritten { request, result } => self.cloud_draft.receive(
+                request.serial,
+                request.current,
+                cloud_draft::Receipt::Write(result),
+            ),
+            tg::Event::CloudDraftHint(key) => self.cloud_draft.hint(key),
             tg::Event::SelfProfileIdentityUnavailable => self.self_profile_identity_failed(),
             tg::Event::SelfProfileRead { request, result } => self.self_profile_receipt(
                 ctx,
@@ -1825,6 +1849,7 @@ impl App {
     /// stays beside an empty page.
     fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
         if auth != Auth::Authorized || self.model.auth != Auth::Authorized {
+            self.cloud_draft.reset_identity();
             self.self_profile.forget_identity();
         }
         if auth != Auth::Authorized {
@@ -1845,6 +1870,7 @@ impl App {
     /// The worker repairs the connection by itself. Whoever writes, reads or
     /// listens to music goes on.
     fn keep_chats(&mut self) {
+        self.cloud_draft.revoke();
         self.self_profile.forget_identity();
         let signing_out = self.desk.signs_out();
         self.overview.refresh();
@@ -1856,6 +1882,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.cloud_draft_before_poll(ctx);
         self.sync_self_profile(ctx);
         self.sync_reaction_picker(ctx);
         self.revoke_moderation(ctx);
@@ -2009,13 +2036,17 @@ impl App {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
+        let mut cloud_draft_drained = false;
         for event_number in 0..64 {
             let Some(client) = &mut self.client else {
                 break;
             };
             let event = match client.poll_scoped(self.model.scope) {
                 Ok(Some(e)) => e,
-                Ok(None) => break,
+                Ok(None) => {
+                    cloud_draft_drained = true;
+                    break;
+                }
                 Err(e) => {
                     self.worker_lost(ctx, e);
                     break;
@@ -2031,6 +2062,7 @@ impl App {
                 ctx.request_repaint();
             }
         }
+        self.cloud_draft_after_poll(ctx, cloud_draft_drained);
         // Auth transitions can redirect to Login or Chats without going
         // through the normal navigation buttons.
         if self.page != Page::Settings {
@@ -3017,6 +3049,7 @@ impl eframe::App for App {
         crate::chats::global_search::tidy(&ctx, &self.model);
         crate::streamer::Streamer::cover(&ctx);
         self.model.moderation_wanted = None;
+        self.cloud_draft_protect_frame(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
         let revoked = std::mem::take(&mut self.photo_viewer_revoke);
@@ -3324,12 +3357,17 @@ impl eframe::App for App {
             // Re-evaluate the exact route before any action label reaches the
             // skinned renderer or accessibility surface (photo/modal included).
             self.revoke_call_decline(&ctx);
-            let action = chats::render(
+            let gate = self.cloud_draft_gate(&ctx);
+            let action = chats::render_with_cloud(
                 ui,
                 &mut self.model,
                 &mut self.settings,
                 p,
                 &mut self.wallpaper,
+                Some(cloud_draft::Surface {
+                    host: &mut self.cloud_draft,
+                    gate,
+                }),
             );
             self.line_pressed(&ctx);
             crate::actions::confirm(&ctx, &mut self.model, p);
@@ -3448,6 +3486,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
         chats::reaction_picker::close_model(&mut self.model);
