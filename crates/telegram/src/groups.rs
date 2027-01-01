@@ -68,7 +68,7 @@ pub struct Limits {
     pub until_date: i32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupAction {
     ChangeInfo,
     PostMessages,

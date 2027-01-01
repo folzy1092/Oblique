@@ -10,6 +10,7 @@ use grammers_session::types::{PeerInfo, PeerKind, PeerRef};
 
 use super::*;
 use crate::mute_change::read;
+use crate::session::checked_id;
 use crate::{ChatRemoval, GroupInfo, GroupKind, GroupRole};
 
 /// A long history is deleted in parts, all of them one confirmed action. The
@@ -26,10 +27,15 @@ pub(super) async fn confirmed(ticket: &Weak<()>) -> Result<(), Failure> {
 }
 
 /// The one object about this very chat in an answer, if there is exactly one.
-pub(super) fn only(chats: &[e::Chat], id: Id) -> Option<GroupInfo> {
-    let mut found = chats.iter().filter(|chat| PeerInfo::from(*chat).id() == id);
+pub(super) fn only_chat(chats: &[e::Chat], id: Id) -> Option<&e::Chat> {
+    let same = |chat: &&e::Chat| checked_id(&PeerInfo::from(*chat)) == Some(id);
+    let mut found = chats.iter().filter(same);
     let chat = found.next()?;
-    found.next().is_none().then(|| GroupInfo::project(chat))
+    found.next().is_none().then_some(chat)
+}
+
+pub(super) fn only(chats: &[e::Chat], id: Id) -> Option<GroupInfo> {
+    only_chat(chats, id).map(GroupInfo::project)
 }
 
 /// The number of an ordinary group. None for a channel.

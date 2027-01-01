@@ -39,17 +39,7 @@ fn matches_row(raw: &t::Message, expected: &Message, owner: i64) -> bool {
         && entities::marks(&raw.message, raw.entities.as_ref()) == expected.extra.marks
 }
 
-pub(super) struct CheckedRows {
-    /// A snapshot renders only the selected plain body. A server-side
-    /// forward could also carry a quote the user did not review.
-    pub(super) has_reply: bool,
-}
-
-pub(super) async fn check(
-    wire: &Wire,
-    rows: &[Message],
-    ticket: &Weak<()>,
-) -> Result<CheckedRows, Failure> {
+pub(super) async fn check(wire: &Wire, rows: &[Message], ticket: &Weak<()>) -> Result<(), Failure> {
     let active = || {
         if ticket.strong_count() == 0 {
             Err(Failure::Stale)
@@ -83,12 +73,7 @@ pub(super) async fn check(
         {
             return Err(Failure::Changed);
         }
-        Ok(CheckedRows {
-            has_reply: batch
-                .messages
-                .iter()
-                .any(|m| matches!(m, e::Message::Message(raw) if raw.reply_to.is_some())),
-        })
+        Ok(())
     })
     .await
 }

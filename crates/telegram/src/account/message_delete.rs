@@ -60,10 +60,10 @@ impl Deletions {
 }
 
 /// The messages as they are now, with the people and chats around them.
-struct Look {
-    messages: Vec<e::Message>,
+pub(super) struct Look {
+    pub(super) messages: Vec<e::Message>,
     users: Vec<e::User>,
-    chats: Vec<e::Chat>,
+    pub(super) chats: Vec<e::Chat>,
 }
 
 /// Nothing depends on these answers yet, so a slow or odd one refuses only this
@@ -80,7 +80,7 @@ async fn read<R: RemoteCall + Identifiable>(
     }
 }
 
-fn is_channel(target: PeerRef) -> bool {
+pub(super) fn is_channel(target: PeerRef) -> bool {
     target.id.kind() == PeerKind::Channel
 }
 
@@ -271,38 +271,15 @@ impl Connected<'_> {
         Ok(limits)
     }
 
-    /// Every message has to come back once and from this chat, or none counts.
     async fn look(&self, peer: PeerId, target: PeerRef, ids: &[i32]) -> Result<Look, Failure> {
-        let id = ids.iter().map(|&id| t::InputMessageId { id }.into());
-        let id = id.collect();
+        let id = Look::numbers(ids);
         let answer = if is_channel(target) {
             let channel = target.into();
             read(&self.wire, &f::channels::GetMessages { channel, id }).await?
         } else {
             read(&self.wire, &f::messages::GetMessages { id }).await?
         };
-        let look = match answer {
-            e::messages::Messages::Messages(m) => Look::new(m.messages, m.users, m.chats),
-            e::messages::Messages::Slice(m) => Look::new(m.messages, m.users, m.chats),
-            e::messages::Messages::ChannelMessages(m) if is_channel(target) => {
-                Look::new(m.messages, m.users, m.chats)
-            }
-            _ => return Err(Failure::Changed),
-        };
-        let mut open: HashSet<_> = ids.iter().copied().collect();
-        for row in &look.messages {
-            let (owner, id) = chats::row_key(row);
-            // Only an empty row may leave its chat out.
-            let here = owner.is_none_or(|owner| chats::peer_id(owner) == Ok(peer));
-            if !here || !open.remove(&id) {
-                return Err(Failure::Changed);
-            }
-        }
-        if open.is_empty() {
-            Ok(look)
-        } else {
-            Err(Failure::Changed)
-        }
+        Look::exact(answer, peer, target, ids)
     }
 
     /// The question names the words which the window shows, and the update about
@@ -346,14 +323,24 @@ impl Connected<'_> {
             let users = read(&self.wire, &f::users::GetUsers { id }).await?;
             return Place::private(peer.0, &users).ok_or(Failure::Unsupported);
         }
-        let info = match only(&look.chats, target.id) {
-            Some(info) if info != GroupInfo::Partial => info,
+        let info = self.described(target, &look.chats).await?;
+        Place::group(&info, is_channel(target))
+    }
+
+    /// One group or channel as its own answer describes it, or else as the
+    /// server does now.
+    pub(super) async fn described(
+        &self,
+        target: PeerRef,
+        chats: &[e::Chat],
+    ) -> Result<GroupInfo, Failure> {
+        match only(chats, target.id) {
+            Some(info) if info != GroupInfo::Partial => Ok(info),
             _ => {
                 let info = self.group_now(target).await?;
-                info.ok_or(Failure::Unsupported)?
+                info.ok_or(Failure::Unsupported)
             }
-        };
-        Place::group(&info, is_channel(target))
+        }
     }
 
     /// These messages do not exist any more, whoever has deleted them.
@@ -379,6 +366,42 @@ impl Look {
             messages,
             users,
             chats,
+        }
+    }
+
+    pub(super) fn numbers(ids: &[i32]) -> Vec<e::InputMessage> {
+        let id = ids.iter().map(|&id| t::InputMessageId { id }.into());
+        id.collect()
+    }
+
+    /// Every message has to come back once and from this chat, or none counts.
+    pub(super) fn exact(
+        answer: e::messages::Messages,
+        peer: PeerId,
+        target: PeerRef,
+        ids: &[i32],
+    ) -> Result<Self, Failure> {
+        let look = match answer {
+            e::messages::Messages::Messages(m) => Self::new(m.messages, m.users, m.chats),
+            e::messages::Messages::Slice(m) => Self::new(m.messages, m.users, m.chats),
+            e::messages::Messages::ChannelMessages(m) if is_channel(target) => {
+                Self::new(m.messages, m.users, m.chats)
+            }
+            _ => return Err(Failure::Changed),
+        };
+        let mut open: HashSet<_> = ids.iter().copied().collect();
+        for row in &look.messages {
+            let (owner, id) = chats::row_key(row);
+            // Only an empty row may leave its chat out.
+            let here = owner.is_none_or(|owner| chats::peer_id(owner) == Ok(peer));
+            if !here || !open.remove(&id) {
+                return Err(Failure::Changed);
+            }
+        }
+        if open.is_empty() {
+            Ok(look)
+        } else {
+            Err(Failure::Changed)
         }
     }
 

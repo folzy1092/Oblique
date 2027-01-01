@@ -9,10 +9,11 @@ use crate::{PeerId, Vault};
 #[cfg(test)]
 mod tests;
 
-// Match desktop dialog and timeline limits and the durable outbox capacity.
+// Match desktop dialog and timeline limits and the durable outbox capacity. A
+// forward there names two chats.
 const DIALOGS: usize = 100_000;
 const OPEN: usize = 12;
-const PENDING: usize = 128;
+const PENDING: usize = 256;
 
 #[derive(Default)]
 pub(super) struct Retention {

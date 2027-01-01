@@ -76,9 +76,9 @@ impl Model {
             | Command::CheckEdit { peer, .. }
             | Command::CheckDeletion { peer, .. } => !affected(*peer),
             Command::Download { document, .. } => !affected(document.message().0),
-            Command::Forward { source, .. } => !affected(source.peer),
             Command::CheckShot { rows, .. } => !rows.iter().any(|row| affected(row.peer)),
             // A confirmed deletion keeps its numbers, and it needs an answer.
+            // The worker reads the messages of a confirmed forward again.
             _ => true,
         });
 
@@ -120,7 +120,8 @@ impl Model {
             };
         }
         self.capture_view();
-        crate::chats::forward::revoke(self);
+        let source = self.forward.as_ref().map(|f| f.source());
+        let closed = source.is_some_and(affected) && crate::chats::forward::close(self);
         crate::chats::shot::revoke(self);
         let mut requested = false;
         for p in [self.primary, self.secondary].into_iter().flatten() {
@@ -129,11 +130,16 @@ impl Model {
                 requested = true;
             }
         }
-        self.fail_notice(if requested {
+        let mut notice = String::from(if requested {
             "Часть обновлений пропущена. Загружаем историю заново."
         } else {
             "Часть обновлений пропущена. История обновится при открытии чата."
         });
+        if closed {
+            notice += " ";
+            notice += crate::chats::forward::CLOSED;
+        }
+        self.fail_notice(notice);
     }
 
     // A snapshot is not a new incoming message. Update the preview and the

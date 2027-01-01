@@ -14,6 +14,7 @@ use crate::actions::{self, Targets};
 use crate::auth::{self, PhoneChallenge, Proof, Step};
 use crate::chats::{self, Cursor};
 use crate::folder_projection::{self, FolderSet};
+use crate::forward::source::Known;
 use crate::link::{self, Link, Repairs};
 use crate::outbox::Outbox;
 use crate::picture::lane::Lane;
@@ -27,6 +28,7 @@ use crate::{
 mod channel_updates;
 mod chat_removal;
 mod common_updates;
+mod forward;
 mod global_search;
 mod login;
 mod message_delete;
@@ -248,7 +250,7 @@ impl Account {
         } else {
             session
         };
-        session.protect_pending(outbox.pending().iter().map(|item| item.peer))?;
+        session.protect_pending(outbox.peers())?;
         let wire = start_transport(session, self.credentials.id, self.network);
         let mut connection = Connected::new(self, wire, outbox);
         if owner.is_some() && !reauthorize {
@@ -1046,7 +1048,10 @@ impl<'a> Connected<'a> {
         let send = f::messages::SendMessage::CONSTRUCTOR_ID;
         let outbound = match &command {
             Command::Send { peer, .. } => Some((send, *peer)),
-            Command::Retry(id) => self.outbox.lookup(*id).map(|item| (send, item.peer)),
+            Command::Retry(id) | Command::RetryForward(id) => {
+                let item = self.outbox.lookup(*id);
+                item.map(|item| (item.method(), item.peer))
+            }
             Command::VotePoll { view, .. } => {
                 Some((f::messages::SendVote::CONSTRUCTOR_ID, view.peer()))
             }
@@ -1553,25 +1558,22 @@ impl<'a> Connected<'a> {
             }
             Command::Forward {
                 request,
-                ref source,
+                source,
+                ref rows,
                 destination,
-                silent,
+                options,
                 ref ticket,
             } => {
-                crate::forward::send(
-                    &self.wire,
+                let known = |row: &crate::Seen| (row.id, Known::Mark(row.mark));
+                let order = crate::forward::Order {
                     source,
+                    rows: rows.iter().map(known).collect(),
                     destination,
-                    silent,
-                    ticket,
-                    self.outbox.fresh_id()?,
-                )
-                .await?;
-                Event::Forwarded {
-                    request,
-                    result: Ok(()),
-                }
+                    hide: options.hide,
+                };
+                return self.forward(request, order, options.silent, ticket).await;
             }
+            Command::RetryForward(line) => return self.retry_forward(line).await,
             Command::CopyMessageLink {
                 request,
                 peer,
@@ -1758,14 +1760,14 @@ impl<'a> Connected<'a> {
     }
 
     fn protect_pending(&self) -> Result<(), Failure> {
-        self.wire
-            .session
-            .protect_pending(self.outbox.pending().iter().map(|item| item.peer))?;
+        self.wire.session.protect_pending(self.outbox.peers())?;
         Ok(())
     }
 
     async fn send(&mut self, random_id: i64) -> Result<(), Failure> {
-        let item = self.outbox.lookup(random_id).ok_or(Failure::State)?;
+        let item = self.outbox.lookup(random_id);
+        let item = item.filter(|item| item.forward.is_none());
+        let item = item.ok_or(Failure::State)?;
         let (peer, scheduled) = (item.peer, item.options.schedule_date.is_some());
         let (id, sent) = chats::send(&self.wire, item, &mut self.targets.names).await?;
         self.ack(random_id, id).await?;
@@ -2068,6 +2070,8 @@ impl<'a> Connected<'a> {
         let mut channel_reads = self
             .inboxes
             .take_ready(&self.boxes, &mut batch, recovered)?;
+        let receipts = crate::forward::receipts(batch.0.iter().map(|(update, _)| update));
+        self.received(receipts).await?;
         for (update, state) in batch.0 {
             use e::Update::*;
             if let Some(channel) =
