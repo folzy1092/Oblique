@@ -183,6 +183,55 @@ async fn a_new_connection_of_the_account_uses_the_same_key() {
     assert_eq!(town.did(4), all);
 }
 
+/// Telegram signs a key in before its answer is here. A key which nobody
+/// remembers could never be signed out.
+#[tokio::test(start_paused = true)]
+async fn no_authorization_is_lost_when_the_worker_ends() {
+    for at in (0..400).step_by(20) {
+        let vault = Arc::new(TestVault::default());
+        let town = Town::new(|_, _, _| None);
+        *town.slow.lock().unwrap() = Some((Import, 150));
+        let ui = async move |w: &mut Window| {
+            w.want(&[far(1, 4)]);
+            sleep(Duration::from_millis(at)).await;
+        };
+        visit_with(&vault, &town, |_| None, ui).await;
+        let ui = async |w: &mut Window| {
+            w.want(&[far(1, 4)]);
+            assert!(w.picture().await.1.is_ok());
+        };
+        visit_with(&vault, &town, |_| None, ui).await;
+        assert_eq!(town.signed.lock().unwrap().len(), 1, "after {at} ms");
+    }
+}
+
+/// The next connection of the account knows nothing of the answer.
+#[tokio::test(start_paused = true)]
+async fn no_authorization_is_lost_when_home_breaks() {
+    let town = Town::new(|_, _, _| None);
+    *town.slow.lock().unwrap() = Some((Import, 400));
+    let broken = Cell::new(false);
+    let home = move |call: &[u8]| {
+        let breaks = method(call) == HISTORY && !broken.replace(true);
+        breaks.then(|| fails(Failure::Offline)).flatten()
+    };
+    let seen = town.clone();
+    let ui = async move |w: &mut Window| {
+        w.want(&[far(1, 4)]);
+        while seen.count(4, Import) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        w.submit(history());
+        while !matches!(w.events.recv().await, Some(Event::Repairing)) {}
+        assert!(w.picture().await.1.is_ok());
+    };
+    visit_with(&Default::default(), &town, home, ui).await;
+    let all = [
+        Open, Ping, Export, Import, Closed, Open, Ping, File, Closed,
+    ];
+    assert_eq!(town.did(4), all);
+}
+
 /// A pause ends with the connection of the account, a refusal does not.
 #[tokio::test(start_paused = true)]
 async fn a_new_connection_of_the_account_forgets_the_trouble_with_the_network() {

@@ -408,6 +408,9 @@ impl Guests {
             id: exported.id,
             bytes: exported.bytes,
         };
+        // Telegram can have done it before the answer is here. If the program
+        // ends in between, the next one must know the key.
+        self.keep(courier);
         let answer = courier.ask_there(line, ANSWER, &import).await;
         import.bytes.zeroize();
         if let Some(key) = line.key() {
