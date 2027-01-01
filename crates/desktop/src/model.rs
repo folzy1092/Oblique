@@ -358,6 +358,10 @@ pub(crate) fn unread_label(dialog: &Dialog, disable_rounding: bool) -> Option<St
 impl DialogFilter {
     fn includes(self, dialog: &Dialog) -> bool {
         use oblique_telegram::{GroupInfo, GroupKind};
+        // The list has the supergroup. A found message opens the old group.
+        if matches!(dialog.group.as_deref(), Some(GroupInfo::Migrated)) {
+            return false;
+        }
         match self {
             Self::All => true,
             Self::Unread => has_unread(dialog),

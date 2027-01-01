@@ -646,6 +646,36 @@ fn a_chat_which_no_page_has_brought_is_read_and_opened_at_the_message() {
     assert_eq!(m.global_search.awaits(), None);
 }
 
+fn listed(m: &Model, peer: PeerId) -> bool {
+    m.filtered_position(m.indices[&peer]).is_some()
+}
+
+/// Two rows with the same title would stand there otherwise.
+#[test]
+fn a_group_which_has_become_a_supergroup_leaves_the_list() {
+    let peer = PeerId(GROUP);
+    for (before, seen) in [(GroupInfo::Partial, true), (GroupInfo::Migrated, false)] {
+        let mut m = model();
+        let row = oblique_telegram::Dialog {
+            peer,
+            group: Some(before.into()),
+            ..fixture::contact_dialog(peer)
+        };
+        let page = Event::Dialogs {
+            archived: false,
+            dialogs: vec![row],
+            more: false,
+        };
+        m.ingest(SCOPE, page);
+        assert_eq!(listed(&m, peer), seen);
+        m.open(peer);
+        let news = vec![(peer, GroupInfo::Migrated.into())];
+        m.ingest(SCOPE, Event::Groups(news));
+        // What was written there can still be read.
+        assert!(!listed(&m, peer) && m.primary == Some(peer));
+    }
+}
+
 #[test]
 fn a_message_from_before_the_supergroup_opens_in_the_old_group() {
     let peer = PeerId(GROUP);
@@ -660,7 +690,8 @@ fn a_message_from_before_the_supergroup_opens_in_the_old_group() {
     let result = Ok((vec![moved()], vec![]));
     m.ingest(SCOPE, Event::FolderChats { ticket, result });
     assert_eq!((m.primary, sought(&m)), (Some(peer), Some(35)));
-    // Without such a wish the old group stays out of the list.
+    assert!(!listed(&m, peer));
+    // Without such a wish the old group is not even kept.
     let mut m = results();
     m.open_found((peer, MessageId(35)));
     let ticket = chat_asked(&mut m, peer);

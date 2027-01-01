@@ -403,7 +403,8 @@ Oblique хранит загруженные фотографии только в
 в результатах закрыты, одноразовых сообщений там нет. Если показано не всё,
 что нашёл Telegram, об этом сказано над списком. Публичные каналы, в которых
 вас нет, Oblique так не ищет. Сообщения, написанные до превращения группы
-в супергруппу, открываются в прежней группе, писать там уже нельзя.
+в супергруппу, открываются в прежней группе. В списке чатов её нет, и писать
+там уже нельзя.
 
 Запрос и результаты хранятся только в памяти. Oblique стирает их при
 блокировке, в режиме стримера, при сворачивании окна или уходе в трей, при
@@ -1003,8 +1004,8 @@ read. A button at the end or Down on the last result loads more, up to 1000
 messages for one query. Spoilers stay closed, and messages which can be seen
 once are left out. A line above the results says when Telegram has found more
 than they show. Public channels without you are not searched. Messages from
-before a group became a supergroup open in the old group, where nobody can
-write any more.
+before a group became a supergroup open in the old group. It is not in the
+list, and nobody can write there any more.
 The words and the results are kept in memory only. A lock, streamer mode, a
 minimised window, the tray, another page, another account and disconnecting
 erase them. On a Mac Oblique does not learn that its window was minimised, so
