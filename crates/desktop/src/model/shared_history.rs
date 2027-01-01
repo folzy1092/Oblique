@@ -825,10 +825,11 @@ mod tests {
                 ..Default::default()
             };
             let p = settings.theme.palette(false);
-            let _output = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 p.apply(ui);
                 crate::chats::render(ui, &mut m, &mut settings, p, &mut Default::default());
             });
+            output.textures_delta.clear();
             let highlight = egui::Id::unique(("found-row", m.scope, PEER));
             assert_eq!(
                 ctx.data(|d| d.get_temp::<(i32, f64)>(highlight)).is_some(),
