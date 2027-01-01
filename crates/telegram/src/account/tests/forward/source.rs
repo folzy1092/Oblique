@@ -360,6 +360,43 @@ fn a_mark_follows_what_the_row_shows_and_nothing_else() {
     now = words.clone();
     now.reply_markup = Some(buttons.into());
     assert!(seen(&now) != seen(&words) && more(&now));
+    // Where a button leads counts, and the number of comments on it does not.
+    let button = |label: &str, kind: e::InlineButtonType| {
+        let button = t::KeyboardInlineButton {
+            style: None,
+            text: label.into(),
+            r#type: kind,
+        };
+        let buttons = vec![button.into()];
+        let markup = t::ReplyInlineMarkup {
+            force_reply: false,
+            rows: vec![t::KeyboardInlineButtonRow { buttons }.into()],
+        };
+        let mut raw = words.clone();
+        raw.reply_markup = Some(markup.into());
+        (raw.edit_date, raw.edit_hide) = (Some(500), true);
+        seen(&raw)
+    };
+    let url = |url: &str| t::InlineButtonTypeUrl { url: url.into() }.into();
+    let page = |url: &str| t::InlineButtonTypeWebView { url: url.into() }.into();
+    let copy = |text: &str| {
+        let copy_text = text.into();
+        t::InlineButtonTypeCopy { copy_text }.into()
+    };
+    let login = |url: &str| {
+        t::InlineButtonTypeUrlAuth {
+            fwd_text: None,
+            url: url.into(),
+            button_id: 1,
+        }
+        .into()
+    };
+    let kinds: [&dyn Fn(&str) -> e::InlineButtonType; 4] = [&url, &page, &copy, &login];
+    for kind in kinds {
+        let old = button("Comments (1)", kind("https://example.org/a"));
+        assert_eq!(button("Comments (2)", kind("https://example.org/a")), old);
+        assert_ne!(button("Comments (1)", kind("https://elsewhere.org/")), old);
+    }
 
     let same: [(&str, Change); 5] = [
         ("views", |m| (m.views, m.forwards) = (Some(5), Some(6))),

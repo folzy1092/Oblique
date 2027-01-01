@@ -842,6 +842,46 @@ fn a_double_click_which_closes_the_window_reaches_no_line_behind_it() {
 }
 
 /// Whoever clicks and goes on has not clicked where the pointer is by now.
+/// In a narrow window the chat takes the place of the list, and its lines were
+/// seen before.
+#[test]
+fn a_double_click_which_opens_a_chat_reaches_no_line_in_it() {
+    for size in [(360., 480.), (420., 480.), (600., 560.), (780., 900.)] {
+        let mut chat = Chat::new(size.into(), 30);
+        for peer in 1..=30 {
+            let line = oblique_telegram::Event::ForwardPending {
+                request: None,
+                peer: PeerId(peer),
+                random_id: 100 + peer,
+                left: 1,
+                options: Default::default(),
+            };
+            chat.model.ingest(chat.model.scope, line);
+        }
+        let buttons = ["Повторить", "Отменить повтор"].map(|label| chat.place(label));
+        for peer in 1..=30 {
+            chat.model.open(PeerId(peer));
+            for _ in 0..4 {
+                chat.draw(vec![]).drop_without_applying_deltas();
+            }
+        }
+        for button in buttons {
+            chat.model.primary = None;
+            for _ in 0..5 {
+                chat.draw(vec![]).drop_without_applying_deltas();
+            }
+            chat.double_click(button);
+            assert!(chat.model.primary.is_some(), "{size:?}");
+            let line = |c: &Command| matches!(c, Command::RetryForward(_) | Command::Abort(_));
+            assert!(!chat.model.commands.iter().any(line), "{size:?}");
+        }
+        // Half a second later the same button does what it says.
+        chat.click("Отменить повтор");
+        let abort = |c: &Command| matches!(c, Command::Abort(_));
+        assert!(chat.model.commands.iter().any(abort), "{size:?}");
+    }
+}
+
 #[test]
 fn a_click_and_the_way_to_something_else_in_one_frame_do_nothing() {
     let on = |chat: &mut Chat, from: &str, to: Pos2| {

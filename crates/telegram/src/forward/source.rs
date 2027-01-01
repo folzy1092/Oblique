@@ -194,8 +194,9 @@ fn stored(line: i64, m: &t::Message, extra: &Extra) -> u64 {
 }
 
 /// One number for what a row shows of its message, and for the pictures, files
-/// and pages which go with it. A changed message has another number, even if
-/// nobody sees that it was edited. Views, reactions, votes, a page which has
+/// and pages which go with it, and for where its buttons lead. A message where
+/// one of these has changed has another number, even if nobody sees that it was
+/// edited. Views, reactions, votes, the words on buttons, a page which has
 /// finished loading and the page of a link in the text do not count.
 fn digest(mut hasher: impl Hasher, m: &t::Message, extra: &Extra) -> u64 {
     // Telegram finds the page of a link by itself, and without an edit.
@@ -212,8 +213,32 @@ fn digest(mut hasher: impl Hasher, m: &t::Message, extra: &Extra) -> u64 {
     let look = m.entities.as_ref().filter(|list| !list.is_empty());
     let look = look.map(|list| list.to_bytes());
     let shown = (&m.message, look, kind, extra.more, extra.album);
-    (shown, media, edited(m)).hash(&mut hasher);
+    (shown, media, edited(m), aims(m)).hash(&mut hasher);
     hasher.finish()
+}
+
+/// What the buttons below a message open or copy. Their words do not count,
+/// because bots keep numbers of comments or votes there.
+fn aims(m: &t::Message) -> Vec<&str> {
+    let Some(e::ReplyMarkup::ReplyInlineMarkup(markup)) = &m.reply_markup else {
+        return vec![];
+    };
+    let mut aims = vec![];
+    for row in &markup.rows {
+        let e::KeyboardInlineButtonRow::Row(row) = row;
+        for button in &row.buttons {
+            use e::InlineButtonType as B;
+            let e::KeyboardInlineButton::Button(button) = button;
+            match &button.r#type {
+                B::Url(to) => aims.push(to.url.as_str()),
+                B::UrlAuth(to) => aims.push(&to.url),
+                B::WebView(to) => aims.push(&to.url),
+                B::Copy(to) => aims.push(&to.copy_text),
+                _ => (),
+            }
+        }
+    }
+    aims
 }
 
 /// A page keeps its number while it loads.

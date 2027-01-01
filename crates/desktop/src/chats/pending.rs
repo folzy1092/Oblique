@@ -37,8 +37,8 @@ fn forwarded(forward: &StoredForward, silent: bool, time: &str, status: &str) ->
     format!("Пересылка · {count} · {time}{status}")
 }
 
-/// Whether the lines of this chat have stood still for long enough, with nothing
-/// in front of them.
+/// Whether the lines of this chat have been on the screen for long enough, with
+/// nothing in front of them and without a change.
 fn settled(ui: &Ui, m: &Model, peer: PeerId) -> bool {
     let own = m.pending.iter().filter(|item| item.peer == peer);
     let ids: Vec<_> = own.map(|item| item.id).collect();
@@ -46,13 +46,16 @@ fn settled(ui: &Ui, m: &Model, peer: PeerId) -> bool {
         return false;
     }
     let now = ui.input(|i| i.time);
+    let pass = ui.ctx().cumulative_pass_nr();
     let covered = ui.memory(|memory| memory.top_modal_layer().is_some());
     let key = Id::unique(("pending-lines", m.scope, peer));
     let since = ui.data_mut(|data| {
-        let (shown, since) = data.get_temp_mut_or(key, (vec![], now));
-        if covered || *shown != ids {
+        let (shown, since, last) = data.get_temp_mut_or(key, (vec![], now, pass));
+        // In a narrow window the list of chats can have stood here instead.
+        if covered || *last + 1 < pass || *shown != ids {
             (*shown, *since) = (ids, now);
         }
+        *last = pass;
         *since
     });
     let left = SETTLE - (now - since);

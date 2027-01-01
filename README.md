@@ -279,8 +279,9 @@ Telegram не сообщает, исчезла ли копия на другой
 Если Telegram не ответил, пересылка ждёт строкой над полем ввода в чате
 получателя, даже после перезапуска. Сама она не повторяется. Проверьте этот чат
 и нажмите «Повторить» или уберите строку. Неудачный повтор ничего не говорит
-о первой попытке, и строка напоминает об этом. Сообщение, которое с тех пор
-изменилось, не уйдёт. Закрытие окна не отзывает то, что уже отправлено.
+о первой попытке, и строка напоминает об этом. Если с тех пор изменились
+текст, вложение или адреса кнопок сообщения, оно не уйдёт. Закрытие окна не
+отзывает то, что уже отправлено.
 
 Переслать несколько отдельных сообщений сразу или добавить комментарий пока
 нельзя. На настоящих чатах пересылка ещё не проверена.
@@ -981,7 +982,8 @@ which no link in the text leads and the pictures of a poll go along, and the dia
 says so. Without an answer the forward waits as a line above the message field of
 the other chat, even after a restart, and only you can repeat it. Look into that
 chat first. A repetition which fails says nothing about the first attempt, and the
-line reminds of that. A message which has changed since then does not go. Several
+line reminds of that. A message whose text, attachment or addresses of buttons
+have changed since then does not go. Several
 separate messages at once and a comment are not possible yet, and none of this has
 been tried with real chats.
 
