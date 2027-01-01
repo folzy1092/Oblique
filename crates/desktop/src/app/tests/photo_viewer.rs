@@ -8,6 +8,8 @@ use oblique_telegram::{
     Event as WireEvent, Extra, Message, MessageId, PeerId, Picture, PictureFile,
 };
 
+mod large;
+
 const PEER: PeerId = PeerId(1);
 const PHOTO: MessageId = MessageId(2);
 const CAPTION: &str = "Synthetic photo caption";
