@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2027-01-01T02:30:47Z | BLOCKED (subagent preview quota; coordinator connector checks active) | 6 / 0 / 0 / 6 (last active wave stopped by reported limit, next tool retry Jan 1 1:54 PM) | #99 exact d73408b CI green but fresh main 5f08365e overlaps 9 paths; reconcile before merge. #41/#98 old heads CI red; #98 candidate31a8bc57 static approved, native pending. Reaction55f07b9d native134 + Clippy, HOLD real App shown lease. Draft/moderation/contact/profile isolated cores remain unpublished verticals; no agent status invented. |
-| claude-review | 2027-01-01T02:29:51Z | ACTIVE | 212 / 7 / 205 / 0 | #103 папки: Windows зелёный, macOS идёт, затем слияние. #105 пересылка: последняя правка в проверках. В работе: фото из других ДЦ, поиск, отправка файлов, ссылки, ревью звука |
+| claude-review | 2027-01-01T02:55:55Z | ACTIVE | 215 / 5 / 210 / 0 | Слияния по одному: #105 пересылка (жду CI), #106 фотографии из всех дата-центров (правка теста для Windows), #107 поиск. Агенты: отправка файлов, ссылки, два ревью, звук |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
