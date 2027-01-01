@@ -675,7 +675,8 @@ fn quitting_from_the_tray_saves_like_the_close_button() {
     let compact = lab.app.settings.compact;
     stand.send(Signal::Quit);
     lab.draw(vec![]);
-    assert_eq!(lab.app.pending, Some(AfterSave::Close));
+    // A fast disk has saved before the same frame looks again.
+    assert!(lab.app.pending == Some(AfterSave::Close) || lab.app.joining);
     wait_for_slot(&mut lab);
     assert!(lab.app.joining);
     let saved = saved_slot(&lab);
