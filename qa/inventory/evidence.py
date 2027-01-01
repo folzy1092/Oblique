@@ -27,6 +27,8 @@ def progress(features, project):
            "KEY.pinned_chat5 KEY.pinned_chat6 KEY.pinned_chat7 KEY.pinned_chat8",
            "crates/desktop/src/chat_keys.rs",
            "visible pinned positions in the filtered folder outside editors, native parity pending")
+    record("KEY.next_folder KEY.previous_folder", "crates/desktop/src/chat_keys.rs",
+           "the tab beside the open one, both ends, a text keeps its keys, synthetic frames")
     record("KEY.message_silently KEY.toggle_webpage_preview",
            "crates/desktop/src/chat_keys.rs",
            "focused composer, guarded confirmation and scripted retries, live delivery unverified")
@@ -70,6 +72,10 @@ def progress(features, project):
     record("CFG.avatar_corners CFG.name_accent CFG.disable_number_rounding",
            "crates/desktop/src/appearance/list.rs",
            "avatar radius, title accent and exact unread count, synthetic frames, restore and undo")
+    record("CFG.folder_counter", "crates/desktop/src/folder_view.rs",
+           "numbers of unread chats on the folder tabs, synthetic frames, device parity pending")
+    record("CFG.hide_all_chats", "crates/desktop/src/model/folders.rs",
+           "the first folder opens instead, the archive stays reachable, synthetic frames")
     record("CFG.double_click_incoming CFG.double_click_outgoing", "crates/desktop/src/chats/double_click.rs",
            "direct text forwarding requires confirmation, reactions unavailable")
     record("CFG.maw_glass_unified_bg", "crates/desktop/src/chats.rs",

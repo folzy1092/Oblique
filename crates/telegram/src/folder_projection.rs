@@ -98,6 +98,12 @@ pub struct DialogFacts {
     pub activity_date: Option<i32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    pub chats: u32,
+    pub muted: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Membership {
     Included,
@@ -660,6 +666,30 @@ impl FolderBook {
         self.snapshot.as_ref().map_or(&[], FolderSet::tabs)
     }
 
+    /// How many of these chats each tab has, in the order of `tabs`, and how
+    /// many of them are muted. Only what is known for certain counts. A folder
+    /// shows no chats beyond its limit, so only the first `near` count there.
+    pub fn count(&self, scope: Scope, chats: &[DialogFacts], near: usize) -> Vec<Count> {
+        let has = |tab: &Tab, chat: DialogFacts| match tab {
+            Tab::All => chat.archived == Some(false),
+            Tab::Folder(folder) => folder.membership(chat) == Membership::Included,
+        };
+        let count = |tab: &Tab| {
+            let mut count = Count::default();
+            let limit = if matches!(tab, Tab::All) {
+                chats.len()
+            } else {
+                near
+            };
+            for chat in chats.iter().take(limit).filter(|chat| has(tab, **chat)) {
+                count.chats += 1;
+                count.muted += u32::from(chat.muted == Some(true));
+            }
+            count
+        };
+        self.tabs(scope).iter().map(count).collect()
+    }
+
     /// Leaving a custom folder for the ordinary/archive navigation is an
     /// explicit user choice even while a refresh has no visible snapshot.
     pub fn choose_standard(&mut self, scope: Scope) {
@@ -1042,6 +1072,15 @@ pub fn lab_folders(folders: &[(&str, &[PeerId], Rules)]) -> FolderSet {
 pub fn lab_moved_to_front(mut folders: FolderSet, id: i32) -> FolderSet {
     let front = |tab: &Tab| [TabId::Folder(id), TabId::All].contains(&tab.id());
     folders.tabs.sort_by_key(|tab| !front(tab));
+    folders
+}
+
+/// The same folders with the tab of all chats behind so many of them, as an
+/// account with Premium can have it.
+#[cfg(feature = "lab")]
+pub fn lab_all_at(mut folders: FolderSet, place: usize) -> FolderSet {
+    let all = folders.tabs.remove(0);
+    folders.tabs.insert(place, all);
     folders
 }
 

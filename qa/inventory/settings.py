@@ -387,7 +387,7 @@ def policy(key, mapped, visibility):
             "maw_opt_pause_bg", "maw_opt_lite_glass", "md3_expressive",
             "maw_studio_bg_style", "maw_studio_bg_fps", "maw_studio_bg_res", "time_with_seconds",
             "chars_counter", "edited_icon", "remove_message_tail",
-            "avatar_corners", "name_accent", "disable_number_rounding",
+            "avatar_corners", "name_accent", "disable_number_rounding", "folder_counter", "hide_all_chats",
             "maw_anim_enabled", "maw_anim_intensity",
             "maw_anim_speed", "maw_anim_fps", "maw_glass_border", "maw_glass_unified_bg",
         }:
