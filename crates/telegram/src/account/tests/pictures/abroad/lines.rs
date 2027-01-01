@@ -275,20 +275,52 @@ async fn keys_are_kept_in_the_session_alone() {
     }
 }
 
-/// The import is repeated after the next start.
+/// A full disk pauses only a new foreign sign-in. Home and an already
+/// authorized data centre still work; saving again permits one new import.
 #[tokio::test(start_paused = true)]
 async fn a_full_disk_is_no_trouble_of_the_account() {
     let vault = Arc::new(TestVault::default());
     let town = Town::new(|_, _, _| None);
-    let full = vault.clone();
+    let (full, seen) = (vault.clone(), town.clone());
     let ui = async move |w: &mut Window| {
+        w.want(&[far(1, 1)]);
+        assert!(w.picture().await.1.is_ok());
         full.reject.store(true, Ordering::Relaxed);
-        w.want(&[far(1, 4)]);
-        assert!(w.picture().await.1.is_ok());
         w.want(&[far(2, 4)]);
-        assert!(w.picture().await.1.is_ok());
+        let failed = w.picture().await.1.err();
+        assert_eq!(seen.count(4, Import), 0, "cannot import an unrecorded key");
+        assert!(near(failed, Some(PictureFailure::Elsewhere(120))));
+        let saved = AccountSession::open(full.as_ref(), AccountId(2), 1).unwrap();
+        assert!(saved.has_key(1));
+        assert!(!saved.has_key(4));
+        for (id, dc) in [(3, 2), (4, 1)] {
+            w.want(&[far(id, dc)]);
+            assert!(w.picture().await.1.is_ok());
+        }
         assert!(answered(w).await < Duration::from_millis(100));
+        assert_eq!(seen.count(1, Import), 1);
+
         full.reject.store(false, Ordering::Relaxed);
+        w.want(&[far(5, 4)]);
+        assert!(near(
+            w.picture().await.1.err(),
+            Some(PictureFailure::Elsewhere(120))
+        ));
+        w.want(&[]);
+        w.rest(121).await;
+        w.want(&[far(6, 4)]);
+        assert!(w.picture().await.1.is_ok());
+        assert_eq!(seen.count(4, Import), 1);
+        assert!(
+            AccountSession::open(full.as_ref(), AccountId(2), 1)
+                .unwrap()
+                .has_key(4)
+        );
+    };
+    visit_with(&vault, &town, |_| None, ui).await;
+    let ui = async |w: &mut Window| {
+        w.want(&[far(7, 4)]);
+        assert!(w.picture().await.1.is_ok());
     };
     visit_with(&vault, &town, |_| None, ui).await;
     assert_eq!(town.count(4, Import), 1);

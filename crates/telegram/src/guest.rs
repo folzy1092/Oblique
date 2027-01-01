@@ -388,6 +388,14 @@ impl Guests {
         if self.exhausted(dc) {
             return Err(Refusal::Shut);
         }
+        // Import can succeed remotely before the worker gets its answer. A
+        // new foreign authorization must have a recoverable local key first.
+        // Leave already authorized centres and the home connection alone.
+        if !courier.session.has_key(dc) || courier.session.checkpoint(self.vault.as_ref()).is_err()
+        {
+            self.refuse(dc, GARBLED);
+            return Err(Refusal::Shut);
+        }
         let begun = Instant::now();
         let export = f::auth::ExportAuthorization { dc_id: dc };
         let e::auth::ExportedAuthorization::Authorization(exported) =
@@ -417,9 +425,6 @@ impl Guests {
             id: exported.id,
             bytes: exported.bytes,
         };
-        // Telegram can have done it before the answer is here. If the program
-        // ends in between, the next one must know the key.
-        self.keep(courier);
         let answer = courier.ask_there(line, ANSWER, &import).await;
         import.bytes.zeroize();
         if let Some(key) = line.key() {
@@ -538,8 +543,8 @@ impl Guests {
         }
     }
 
-    /// Every new connection of the account reads the session from the disk. A
-    /// full one is no trouble of the account, and the import can be repeated.
+    /// Best effort after an outcome; the mandatory checkpoint before import
+    /// already stored the key. Photo errors must not sign the account out.
     fn keep(&self, courier: &Courier) {
         let _ = courier.session.checkpoint(self.vault.as_ref());
     }
