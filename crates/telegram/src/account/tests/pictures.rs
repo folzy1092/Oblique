@@ -16,7 +16,7 @@ type Answer = (u64, Result<Vec<u8>, RpcFailure>);
 type Events = mpsc::Receiver<Event>;
 
 mod faces;
-mod slow;
+pub(super) mod slow;
 
 struct Window {
     commands: mpsc::Sender<Dispatch>,

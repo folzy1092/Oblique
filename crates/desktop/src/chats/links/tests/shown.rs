@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a person sees is what a click opens.
 use super::*;
-use crate::actions::{Change, Operation};
 use eframe::egui::{FontData, FontDefinitions, FontFamily, FullOutput};
 
 const HEBREW: &str = "שלוםעולםטובמאודוברכהרבהכאן";
@@ -225,23 +224,28 @@ fn a_menu_opens_only_the_link_for_which_it_was_opened() {
 
 #[test]
 fn a_question_before_a_deletion_does_not_uncover_a_spoiler() {
-    let mut s = Stand::new(vec![]);
-    let mut row = secret(1, "сорок два");
-    row.outgoing = true;
-    s.m.change = Change::new(s.m.scope, &row, Operation::Delete);
-    assert!(s.m.change.is_some());
+    let mut s = Stand::new(vec![secret(2, "сорок два")]);
+    chats::deletion::ask(&mut s.m, PEER, MessageId(2));
+    assert!(s.m.deletion.is_some());
+    let mut last: Vec<String> = vec![];
     let p = s.s.theme.palette(false);
     for _ in 0..3 {
-        let mut out = s.ctx.run_ui(RawInput::default(), |ui| {
-            crate::actions::confirm(ui.ctx(), &mut s.m, p);
+        let input = RawInput {
+            focused: true,
+            ..Default::default()
+        };
+        let mut out = s.ctx.run_ui(input, |ui| {
+            chats::deletion::show(ui.ctx(), &mut s.m, p);
         });
         out.textures_delta.clear();
         let texts = out.shapes.iter().filter_map(|x| match &x.shape {
             Shape::Text(t) => Some(t.galley.text()),
             _ => None,
         });
-        assert!(texts.into_iter().all(|text| !text.contains("сорок")));
+        last = texts.map(str::to_owned).collect();
+        assert!(last.iter().all(|text| !text.contains("сорок")));
     }
+    assert!(last.iter().any(|text| text.starts_with("Ответ: ")));
 }
 
 #[test]

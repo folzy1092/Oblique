@@ -144,7 +144,7 @@ impl Changes {
     }
 }
 
-fn now() -> i32 {
+pub(crate) fn now() -> i32 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()

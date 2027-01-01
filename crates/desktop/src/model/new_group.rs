@@ -573,7 +573,7 @@ impl Model {
     pub fn recall_advice(&mut self, advice: String) {
         self.error = Self::doubtful(&advice);
         self.notice = Some(advice);
-        crate::chats::removal::recalled(self);
+        crate::chats::question::recalled(self);
     }
 
     fn give_up_group(&mut self) {
