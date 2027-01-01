@@ -77,6 +77,16 @@ impl Picker {
         self.panel.as_ref().map(|panel| panel.target)
     }
 
+    pub(crate) fn foreground(&self) -> Option<oblique_telegram::ReactionView> {
+        let p = self.panel.as_ref()?;
+        Some(oblique_telegram::ReactionView::new(
+            p.target.scope,
+            p.target.peer,
+            p.target.id,
+            &p.ticket,
+        ))
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.panel.is_some()
     }

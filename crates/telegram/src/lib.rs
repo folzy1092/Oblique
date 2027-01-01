@@ -66,6 +66,8 @@ pub use polls::PollView;
 pub mod profile;
 pub mod quote_reply_state;
 mod reaction_counts;
+mod reaction_presence;
+pub use reaction_presence::ReactionView;
 mod reaction_send;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use reaction_send::{
@@ -1205,6 +1207,7 @@ pub struct Telegram {
     history_seen: u64,
     login: account::LoginControl,
     shown: Arc<watch::Sender<profile::Shown>>,
+    reaction_view: reaction_presence::Foreground,
     wanted: Arc<watch::Sender<Vec<WantedPicture>>>,
     link: Arc<watch::Sender<Link>>,
     closed: sharing::Earlier,
@@ -1269,6 +1272,7 @@ impl Telegram {
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
         let shown = actor.shown.clone();
+        let reaction_view = actor.reaction_view.clone();
         let wanted = actor.wanted.clone();
         let link = actor.link.clone();
         let closed = actor.sharing.earlier.clone();
@@ -1302,6 +1306,7 @@ impl Telegram {
             history_seen: 0,
             login,
             shown,
+            reaction_view,
             wanted,
             link,
             closed,
@@ -1325,6 +1330,14 @@ impl Telegram {
         }
     }
 
+    /// Only this foreground picker may inspect/change its exact ordinary row.
+    /// It never makes the chat visible for unrelated worker requests.
+    pub fn show_reaction(&self, scope: Scope, view: Option<ReactionView>) {
+        if scope == self.scope {
+            self.reaction_view.set(scope, view);
+        }
+    }
+
     /// The private chats which an earlier worker of this account has named in
     /// `Event::Sharing` as closed. This one says it when they are open.
     pub fn closed(&self, scope: Scope, chats: impl IntoIterator<Item = PeerId>) {
@@ -1342,6 +1355,12 @@ impl Telegram {
             self.wanted
                 .send_if_modified(|wanted| std::mem::replace(wanted, pictures) != *wanted);
         }
+    }
+
+    /// Synthetic Lab observation of the foreground projection only.
+    #[cfg(feature = "lab")]
+    pub fn shown_reaction(&self) -> Option<(Scope, PeerId, MessageId)> {
+        self.reaction_view.target()
     }
 
     #[cfg(feature = "lab")]

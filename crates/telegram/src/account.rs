@@ -43,6 +43,7 @@ pub(crate) struct Account {
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
     pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
+    pub(crate) reaction_view: crate::reaction_presence::Foreground,
     pub(crate) wanted: Arc<watch::Sender<Vec<crate::WantedPicture>>>,
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
@@ -173,6 +174,7 @@ impl Account {
             common_retry: Default::default(),
             login: LoginControl::new(),
             shown: Default::default(),
+            reaction_view: Default::default(),
             wanted: Default::default(),
             link: Default::default(),
             clock: Default::default(),
@@ -923,7 +925,8 @@ impl<'a> Connected<'a> {
             }
             Input::Update(_) => Ok(()),
             Input::Shown => {
-                self.reactions.revoke();
+                // A modal hides history but not its own explicitly opened row.
+                self.reactions.revoke_unless(&self.account.reaction_view);
                 match self.presence.unseen() {
                     Some(event) => self.account.emit(event).await,
                     None => Ok(()),
@@ -1045,7 +1048,7 @@ impl<'a> Connected<'a> {
             && ticket.strong_count() > 0
             && !self.search_sync_uncertain()
             && self.wire.waiting() == 0
-            && self.account.shown.borrow().contains(&Some(peer))
+            && self.account.reaction_view.admits(scope, peer, id, ticket)
             && self.account.sharing.search_allowed(peer)
             && self.typing.allows(peer.0)
             && !self

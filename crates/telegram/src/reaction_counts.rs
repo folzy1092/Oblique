@@ -258,6 +258,16 @@ impl Watches {
         })
     }
 
+    pub(crate) fn revoke_unless(&mut self, view: &crate::reaction_presence::Foreground) {
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|g| !view.admits(g.scope, g.peer, g.id, &g.ticket))
+        {
+            self.revoke();
+        }
+    }
+
     pub(crate) fn revoke(&mut self) {
         self.1 = None;
     }

@@ -2136,11 +2136,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         ui.ctx().request_repaint();
     }
     let older = older::wanted(ui, t, &scroll, wheel);
-    if older {
-        m.request_history(peer);
-    }
     if let Some(target) = reaction_target {
         reaction_picker::begin(m, target, ui.ctx());
+        if m.reaction_picker.is_open() {
+            // The explicit action consumed this row; do not renew history or
+            // queue a read/typing action from what is now behind the picker.
+            return;
+        }
+    }
+    if older {
+        m.request_history(peer);
     }
     if quote_staged {
         m.replies.remove(&peer);
@@ -2271,6 +2276,10 @@ fn pane(
     s: &mut Settings,
     wide: bool,
 ) -> Option<Route> {
+    if m.reaction_picker.blocking() {
+        // The first pane opened a modal in this same frame.
+        return None;
+    }
     let p = style.palette;
     let mut route = None;
     m.drawn[usize::from(secondary)] = Some(peer);

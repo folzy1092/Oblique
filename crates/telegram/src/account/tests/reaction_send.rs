@@ -111,6 +111,15 @@ async fn ready(c: &mut Connected<'_>, events: &mut mpsc::Receiver<Event>) {
     assert!(events.try_recv().is_err());
 }
 
+fn foreground(c: &Connected<'_>) -> Arc<()> {
+    let lease = Arc::new(());
+    c.account.reaction_view.set(
+        scope(),
+        Some(crate::ReactionView::new(scope(), DIRECT, ID, &lease)),
+    );
+    lease
+}
+
 fn inspect(lease: &Arc<()>, request: u64) -> Command {
     Command::InspectReaction {
         request,
@@ -162,8 +171,15 @@ async fn reaction_actual_worker_put_and_lease_is_single_use() {
     )
     .await;
     ready(&mut c, &mut events).await;
-    let lease = Arc::new(());
+    let lease = foreground(&c);
+    // The following frame draws only the picker: both history panes go dark.
+    c.account.shown.send_replace([None, None]);
+    c.process(Input::Shown).await.unwrap();
+    assert!(c.unread_record().is_none());
     c.command(inspect(&lease, 2)).await.unwrap();
+    // A queued Shown event can also arrive *after* the inspection grants.
+    c.process(Input::Shown).await.unwrap();
+    assert!(c.unread_record().is_none());
     assert!(
         matches!(events.try_recv(), Ok(Event::ReactionOpened{request:2,result:Ok(snapshot),..}) if snapshot.editable && snapshot.own().is_empty())
     );
@@ -233,7 +249,7 @@ async fn reaction_unknown_result_cannot_retry_and_new_inspection_is_explicit() {
     )
     .await;
     ready(&mut c, &mut events).await;
-    let lease = Arc::new(());
+    let lease = foreground(&c);
     c.command(inspect(&lease, 2)).await.unwrap();
     assert!(matches!(
         events.try_recv(),
@@ -256,7 +272,7 @@ async fn reaction_unknown_result_cannot_retry_and_new_inspection_is_explicit() {
         })
     ));
     assert_eq!(c.auth, Auth::Authorized);
-    let next = Arc::new(());
+    let next = foreground(&c);
     c.command(inspect(&next, 5)).await.unwrap();
     assert!(matches!(
         events.try_recv(),
@@ -288,7 +304,7 @@ async fn reaction_revoked_sharing_never_dispatches_even_with_current_lease() {
     )
     .await;
     ready(&mut c, &mut events).await;
-    let lease = Arc::new(());
+    let lease = foreground(&c);
     c.command(inspect(&lease, 2)).await.unwrap();
     assert!(matches!(
         events.try_recv(),
@@ -336,7 +352,7 @@ async fn reaction_final_fresh_rights_denial_never_writes_or_reuses_grant() {
     )
     .await;
     ready(&mut c, &mut events).await;
-    let lease = Arc::new(());
+    let lease = foreground(&c);
     c.command(inspect(&lease, 2)).await.unwrap();
     assert!(matches!(
         events.try_recv(),
@@ -372,7 +388,7 @@ async fn reaction_recovery_blocks_before_first_rpc() {
     .await;
     ready(&mut c, &mut events).await;
     c.recovery.missing_seq = true;
-    let lease = Arc::new(());
+    let lease = foreground(&c);
     c.command(inspect(&lease, 2)).await.unwrap();
     assert!(matches!(
         events.try_recv(),
@@ -420,7 +436,7 @@ async fn reaction_inspection_backpressure_revalidates_lease_before_publish() {
     ready(&mut c, &mut events).await;
     a.events.try_send(Event::Auth(Auth::Authorized)).unwrap();
     a.events.try_send(Event::Auth(Auth::Authorized)).unwrap();
-    let lease = Arc::new(());
+    let lease = foreground(&c);
     let command = inspect(&lease, 2);
     let release = async {
         while !finished.get() {
@@ -472,7 +488,7 @@ async fn reaction_explicit_read_rejects_fresh_blocked_ttl_paid_and_duplicate_pee
         )
         .await;
         ready(&mut c, &mut events).await;
-        let lease = Arc::new(());
+        let lease = foreground(&c);
         c.command(inspect(&lease, 2)).await.unwrap();
         assert!(matches!(
             events.try_recv(),
@@ -485,6 +501,55 @@ async fn reaction_explicit_read_rejects_fresh_blocked_ttl_paid_and_duplicate_pee
         assert!(matches!(
             events.try_recv(),
             Ok(Event::Reacted {
+                result: Err(Failure::Stale),
+                ..
+            })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn reaction_shown_history_alone_or_wrong_foreground_lease_has_no_rpc() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![(f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows()))]),
+    )
+    .await;
+    ready(&mut c, &mut events).await;
+    let original = Arc::new(());
+    let other = Arc::new(());
+    // Visible underlying history is never a substitute for an exact grant.
+    for view in [
+        None,
+        Some(crate::ReactionView::new(scope(), DIRECT, ID, &other)),
+        Some(crate::ReactionView::new(
+            scope(),
+            DIRECT,
+            MessageId(ID.0 + 1),
+            &original,
+        )),
+        Some(crate::ReactionView::new(
+            scope(),
+            PeerId(DIRECT.0 + 1),
+            ID,
+            &original,
+        )),
+        Some(crate::ReactionView::new(
+            crate::Scope {
+                generation: 2,
+                ..scope()
+            },
+            DIRECT,
+            ID,
+            &original,
+        )),
+    ] {
+        c.account.reaction_view.set(scope(), view);
+        c.command(inspect(&original, 2)).await.unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::ReactionOpened {
                 result: Err(Failure::Stale),
                 ..
             })

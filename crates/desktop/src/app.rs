@@ -860,6 +860,11 @@ impl App {
         &mut self,
         ctx: &egui::Context,
     ) -> ([Option<tg::PeerId>; 2], Vec<tg::WantedPicture>) {
+        // The opening frame may still contain measurements from its chat.
+        // Never publish them underneath the picker or its closing fence.
+        if self.model.reaction_picker.blocking() {
+            return Default::default();
+        }
         let mut pictures = if self.unseen(ctx) {
             Vec::new()
         } else {
@@ -886,6 +891,7 @@ impl App {
             ctx.request_repaint();
         }
         if let Some(client) = &self.client {
+            client.show_reaction(self.model.scope, self.model.reaction_picker.foreground());
             client.show(self.model.scope, drawn);
             client.want(self.model.scope, pictures);
         }
@@ -2678,11 +2684,12 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.surface))
                 .show(ui, |_| {});
-            if let Some(command) = crate::chats::reaction_picker::show_model(&mut self.model, &ctx)
-            {
+            let command = crate::chats::reaction_picker::show_model(&mut self.model, &ctx);
+            // An explicit refresh rotates the lease. Publish it before enqueueing.
+            self.tell_drawn(&ctx);
+            if let Some(command) = command {
                 self.submit(command);
             }
-            self.tell_drawn(&ctx);
             return;
         }
         // Not under an open photograph, so that the list behind it stays ready.
@@ -2993,9 +3000,13 @@ impl eframe::App for App {
         crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
-        self.ask_about_chats(&ctx);
+        if !self.model.reaction_picker.blocking() {
+            self.ask_about_chats(&ctx);
+        }
         self.sync_inline_copy(&ctx);
-        let pin_visible = self.photo_can_show(&ctx) && !self.photo_viewer.is_open();
+        let pin_visible = self.photo_can_show(&ctx)
+            && !self.photo_viewer.is_open()
+            && !self.model.reaction_picker.blocking();
         crate::chats::pinned_bar::auto_load_drawn(
             &ctx,
             &mut self.model,
@@ -3069,6 +3080,7 @@ mod tests {
     mod notify_defaults;
     mod photo_viewer;
     mod pinned_bar;
+    mod reaction_foreground;
     mod start;
     mod streamer;
     mod unlock;
