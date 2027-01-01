@@ -497,3 +497,50 @@ fn a_number_is_grey_until_one_of_its_chats_gets_the_sound_back() {
         "Все чаты, 2 непрочитанных чата"
     );
 }
+
+#[test]
+fn without_the_tab_of_all_chats_the_first_folder_is_open() {
+    let mut m = people(5);
+    m.primary = None;
+    let mut screen = Screen::new();
+    screen.s.theme.hide_all_chats = true;
+    // There are no folders yet.
+    screen.settle(&mut m);
+    assert_eq!(shown(&m).len(), 5);
+    let named = [PeerId(1), PeerId(2)];
+    let both = || {
+        let folders = [("Люди", &named[..], Rules::default()), ("Все", &[], PEOPLE)];
+        lab_folders(&folders)
+    };
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(both()));
+    let open = |m: &Model| m.folders.book.selected(SCOPE);
+    assert_eq!(tabs(&mut screen, &mut m), ["Все", "Люди"]);
+    assert_eq!(open(&m), Some(TabId::Folder(2)));
+    assert_eq!(shown(&m).len(), 2);
+
+    // The choice of the person holds, and so does the archive.
+    m.folder_action(Action::Choose(SCOPE, TabId::Folder(3)));
+    screen.settle(&mut m);
+    assert_eq!(open(&m), Some(TabId::Folder(3)));
+    m.select_folder(true);
+    screen.settle(&mut m);
+    assert!(m.archived && open(&m) == Some(TabId::All));
+    m.select_folder(false);
+    screen.settle(&mut m);
+    assert_eq!(open(&m), Some(TabId::Folder(2)));
+
+    // The open folder is deleted on another device, and then the last one.
+    m.ingest(SCOPE, Event::FoldersInvalidated);
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(lab_folders(&[])));
+    assert!(tabs(&mut screen, &mut m).is_empty());
+    assert_eq!(shown(&m).len(), 5);
+
+    screen.s.theme.hide_all_chats = false;
+    m.ingest(SCOPE, Event::FoldersInvalidated);
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(both()));
+    assert_eq!(tabs(&mut screen, &mut m), ["Все чаты", "Все", "Люди"]);
+    assert_eq!(open(&m), Some(TabId::All));
+}

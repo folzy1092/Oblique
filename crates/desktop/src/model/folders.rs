@@ -1000,6 +1000,16 @@ impl Model {
     /// folder rebuilds once before navigation/rendering; explicit user actions
     /// still call refilter synchronously.
     pub(crate) fn prepare_folder_frame(&mut self) {
+        if self.folders.hide_all
+            && !self.archived
+            && self.folders.book.selected(self.scope) == Some(TabId::All)
+        {
+            let tabs = self.folders.book.tabs(self.scope).iter();
+            let folder = tabs.map(|tab| tab.id()).find(|&id| id != TabId::All);
+            if let Some(folder) = folder {
+                self.folder_action(Action::Choose(self.scope, folder));
+            }
+        }
         let now = self.folder_time();
         if self.folders.counts_change(now) {
             let unread = self.dialogs.iter().filter(|dialog| {

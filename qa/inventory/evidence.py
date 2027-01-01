@@ -72,6 +72,8 @@ def progress(features, project):
            "avatar radius, title accent and exact unread count, synthetic frames, restore and undo")
     record("CFG.folder_counter", "crates/desktop/src/folder_view.rs",
            "numbers of unread chats on the folder tabs, synthetic frames, device parity pending")
+    record("CFG.hide_all_chats", "crates/desktop/src/model/folders.rs",
+           "the first folder opens instead, the archive stays reachable, synthetic frames")
     record("CFG.double_click_incoming CFG.double_click_outgoing", "crates/desktop/src/chats/double_click.rs",
            "direct text forwarding requires confirmation, reactions unavailable")
     record("CFG.maw_glass_unified_bg", "crates/desktop/src/chats.rs",

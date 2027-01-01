@@ -2600,6 +2600,7 @@ pub fn render(
     let w = ui.available_width();
     let compact = w < 790.;
     m.apply_dialog_order();
+    m.folders.hide_all = s.theme.hide_all_chats;
     m.prepare_folder_frame();
     if compact && m.primary.is_some() {
         global_search::cancel(m);

@@ -413,8 +413,9 @@ Telegram Oblique сам читает папки ещё не больше дву�
 Число на вкладке показывает, сколько в ней непрочитанных чатов, а не сообщений.
 Архив в число на вкладке «Все чаты» не входит. Число серое, если уведомления
 отключены у всех этих чатов. Считаются только чаты, которые Oblique уже
-загрузил. В настройках списка чатов можно считать только чаты с уведомлениями,
-эта настройка переносится из MawGram.
+загрузил. В настройках списка чатов можно считать только чаты с уведомлениями
+и скрыть вкладку «Все чаты», тогда вместо неё откроется первая папка. Обе
+настройки переносятся из MawGram.
 
 Создавать и менять папки и переходить между ними сочетаниями клавиш пока нельзя.
 
@@ -646,7 +647,7 @@ Oblique этот файл не откроют. **Экспортировать н
 Оба варианта показывают состав файла перед сохранением. Файл не зашифрован.
 В него не входят аккаунты, переписка, адрес прокси и сохранённая коллекция.
 
-Для 222 настроек есть правила переноса. С интерфейсом связаны 62 параметра, включая
+Для 222 настроек есть правила переноса. С интерфейсом связаны 63 параметра, включая
 режим, акцент имени, точный счётчик непрочитанных, форму и скругление аватара,
 некоторые размеры, прозрачность и параметры
 анимированных обоев. В разделе «Ввод и правки» можно убрать уголок сообщения.
@@ -847,8 +848,9 @@ unread chats until it is closed. After a refusal Oblique reads the folders at
 most two more times, then a button beside the tabs does. The number on a tab
 counts its unread chats, not messages, among those Oblique has loaded. The tab
 with all chats leaves the archive out. The number is grey if all these chats
-are muted, and a setting of the chat list leaves muted chats out. Folders
-cannot be created or edited here yet, and there are no shortcuts between them.
+are muted. Settings of the chat list leave muted chats out or hide the tab with
+all chats, then the first folder opens instead. Folders cannot be created or
+edited here yet, and there are no shortcuts between them.
 
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as
@@ -1127,7 +1129,7 @@ set or the current appearance, including manual edits. The new v3 display file
 is unencrypted. It excludes the account roster, network address, local history
 and separate presets. Older builds cannot read v3. Use separate test OS users
 across versions. Older readers may reject an overlay journal from this build.
-62 of the 222 typed preferences have runtime bindings. If you imported
+63 of the 222 typed preferences have runtime bindings. If you imported
 settings with an older build, check these manually. That build may have only
 recorded them:
 

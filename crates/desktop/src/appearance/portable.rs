@@ -37,6 +37,7 @@ impl Settings {
             ("maw_anim_hover", t.motion),
             ("maw_avatar_rotate", t.spin),
             ("maw_hide_chatlist_avatars", t.hide_avatars),
+            ("hide_all_chats", t.hide_all_chats),
             ("name_accent", t.name_accent),
             ("disable_number_rounding", t.disable_number_rounding),
             ("time_with_seconds", t.seconds),
@@ -144,7 +145,7 @@ mod tests {
     fn every_native_style_and_radius_survives_without_an_import_history() {
         let mut source = Settings::default();
         let original = source.appearance_profile(None).unwrap();
-        assert_eq!(original.preferences().explicit_keys().count(), 62);
+        assert_eq!(original.preferences().explicit_keys().count(), 63);
         for (mode, night, radius) in [
             (Mode::Classic, None, 3),
             (Mode::Base, Some(true), 7),

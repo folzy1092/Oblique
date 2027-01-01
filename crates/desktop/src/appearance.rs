@@ -359,6 +359,7 @@ impl Settings {
         if has("folder_counter") {
             t.loud_folders = next.loud_folders;
         }
+        t.hide_all_chats = flag("hide_all_chats", t.hide_all_chats);
         t.spin = flag("maw_avatar_rotate", t.spin);
         t.hide_avatars = flag("maw_hide_chatlist_avatars", t.hide_avatars);
         t.seconds = flag("time_with_seconds", t.seconds);

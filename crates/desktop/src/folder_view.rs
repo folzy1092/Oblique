@@ -77,6 +77,8 @@ pub(crate) struct FolderState {
     /// The last selection had to do without the time.
     timeless: bool,
     counts: Counts,
+    /// The tab with all chats is not shown, so another one has to be open.
+    pub(crate) hide_all: bool,
     pub(crate) dirty: bool,
     pub(crate) plan: Plan,
     pub(crate) order: Order,
@@ -470,6 +472,9 @@ fn strip(
                 ui.horizontal(|ui| {
                     for (i, tab) in folders.book.tabs(scope).iter().enumerate() {
                         let id = tab.id();
+                        if id == TabId::All && theme.hide_all_chats {
+                            continue;
+                        }
                         let title = match tab {
                             Tab::All => "Все чаты",
                             Tab::Folder(f) => f.title(),
