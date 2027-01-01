@@ -89,9 +89,14 @@ impl ReadBarrier {
     }
 
     fn stale(&self, d: &Dispatch) -> bool {
-        matches!(&d.command, Command::Read { peer, .. }
-            if d.history_seen < self.channels.get(peer).copied().unwrap_or(self.all)
-                || d.history_seen > self.issued)
+        let peer = match &d.command {
+            Command::Read { peer, .. } => *peer,
+            Command::SharedHistory { request, .. } => PeerId(request.key().peer),
+            Command::SharedHistoryOpen { jump, .. } => PeerId(jump.key().peer),
+            _ => return false,
+        };
+        d.history_seen < self.channels.get(&peer).copied().unwrap_or(self.all)
+            || d.history_seen > self.issued
     }
 }
 
@@ -908,6 +913,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..)
+                    | crate::FailureScope::SharedHistory(..)
+                    | crate::FailureScope::SharedHistoryOpen(..)
                     | crate::FailureScope::GlobalSearch(..)
                     | crate::FailureScope::Pins(..)
                     | crate::FailureScope::Answered(..)
@@ -1103,6 +1110,25 @@ impl<'a> Connected<'a> {
             self.account.emit(Event::FolderMetadata(facts)).await?;
         }
         Ok(())
+    }
+
+    fn shared_history_current(
+        &self,
+        key: crate::shared_history::Key,
+        owner: i64,
+        ticket: &std::sync::Weak<()>,
+    ) -> Result<bool, Failure> {
+        let peer = PeerId(key.peer);
+        Ok(key.slot == self.account.id.0
+            && peer.0 > 0
+            && owner > 0
+            && ticket.strong_count() != 0
+            && self.auth == Auth::Authorized
+            && self.wire.session.owner()? == Some(owner)
+            && self.wire.waiting() == 0
+            && !self.search_sync_uncertain()
+            && self.typing.allows(peer.0)
+            && self.account.sharing.search_allowed(peer))
     }
 
     async fn execute(&mut self, mut command: Command) -> Result<(), Failure> {
@@ -1596,6 +1622,86 @@ impl<'a> Connected<'a> {
                     request,
                     result: Ok(()),
                 }
+            }
+            Command::SharedHistory {
+                id,
+                ref request,
+                ref ticket,
+            } => {
+                if self.search_sync_uncertain() {
+                    return Err(Failure::Busy);
+                }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+                use crate::shared_history_wire::ReadError;
+                let mut result = match Box::pin(crate::shared_history_wire::fetch(
+                    &self.wire,
+                    self.account.id,
+                    request,
+                    ticket,
+                ))
+                .await
+                {
+                    Ok(page) => Ok(page),
+                    Err(ReadError::Scoped(error)) => Err(error),
+                    Err(ReadError::Account(error)) => return Err(error),
+                };
+                self.sharing().await?;
+                let permit = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if ticket.strong_count() == 0 {
+                    return Ok(());
+                }
+                if result.is_ok() && !self.shared_history_current(request.key(), owner, ticket)? {
+                    result = Err(Failure::Stale);
+                }
+                permit.send(Event::SharedHistory { id, result });
+                self.account.notify();
+                return Ok(());
+            }
+            Command::SharedHistoryOpen {
+                id,
+                ref jump,
+                ref ticket,
+            } => {
+                if self.search_sync_uncertain() {
+                    return Err(Failure::Busy);
+                }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+                use crate::shared_history_wire::ReadError;
+                let mut result = match Box::pin(crate::shared_history_wire::open(
+                    &self.wire,
+                    self.account.id,
+                    jump,
+                    ticket,
+                ))
+                .await
+                {
+                    Ok(context) => Ok(context),
+                    Err(ReadError::Scoped(error)) => Err(error),
+                    Err(ReadError::Account(error)) => return Err(error),
+                };
+                self.sharing().await?;
+                let permit = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if ticket.strong_count() == 0 {
+                    return Ok(());
+                }
+                if result.is_ok() && !self.shared_history_current(jump.key(), owner, ticket)? {
+                    result = Err(Failure::Stale);
+                }
+                permit.send(Event::SharedHistoryContext { id, result });
+                self.account.notify();
+                return Ok(());
             }
             Command::Download {
                 ref document,

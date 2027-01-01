@@ -75,6 +75,9 @@ pub use server_clock::ServerClock;
 mod seen;
 mod server_clock;
 mod session;
+pub mod shared_history;
+#[path = "shared_history/wire.rs"]
+mod shared_history_wire;
 mod sharing;
 mod shot;
 mod signed;
@@ -422,6 +425,17 @@ pub enum Command {
         request: u64,
         view: PollView,
         indices: Vec<usize>,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Explicit shared history for the current ordinary direct dialog.
+    SharedHistory {
+        id: u64,
+        request: shared_history::Request,
+        ticket: std::sync::Weak<()>,
+    },
+    SharedHistoryOpen {
+        id: u64,
+        jump: shared_history::Jump,
         ticket: std::sync::Weak<()>,
     },
     /// The native view holds the only strong ticket until cancellation or completion.
@@ -845,6 +859,14 @@ pub enum Event {
         request: u64,
         peer: PeerId,
         result: Result<Vec<(MessageId, Option<Answered>)>, Failure>,
+    },
+    SharedHistory {
+        id: u64,
+        result: Result<shared_history::RawPage, Failure>,
+    },
+    SharedHistoryContext {
+        id: u64,
+        result: Result<shared_history::Context, Failure>,
     },
     Message(Message),
     /// The same difference also establishes a new incoming delivery. Keep
@@ -1380,6 +1402,16 @@ impl Telegram {
             return Err(Failure::Stale);
         }
         command.validate()?;
+        let shared_key = match &command {
+            Command::SharedHistory { request, .. } => Some(request.key()),
+            Command::SharedHistoryOpen { jump, .. } => Some(jump.key()),
+            _ => None,
+        };
+        if shared_key
+            .is_some_and(|key| key.slot != scope.account.0 || key.generation != scope.generation)
+        {
+            return Err(Failure::Stale);
+        }
         if matches!(&command, Command::Folders { ticket } | Command::FolderChats { ticket, .. }
             if ticket.scope() != scope)
         {
@@ -1527,6 +1559,8 @@ pub enum FailureScope {
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
+    SharedHistory(u64),
+    SharedHistoryOpen(u64),
     GlobalSearch(Scope, u64, u64),
     Pins(Scope, u8, u64, PeerId),
     Answered(PeerId, u64),
@@ -1590,6 +1624,14 @@ impl FailureScope {
             Self::Answered(peer, request) => Event::Answered {
                 request,
                 peer,
+                result: Err(error),
+            },
+            Self::SharedHistory(id) => Event::SharedHistory {
+                id,
+                result: Err(error),
+            },
+            Self::SharedHistoryOpen(id) => Event::SharedHistoryContext {
+                id,
                 result: Err(error),
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
@@ -1707,6 +1749,12 @@ impl Event {
             | Self::ShotChecked {
                 result: Err(error), ..
             }
+            | Self::SharedHistory {
+                result: Err(error), ..
+            }
+            | Self::SharedHistoryContext {
+                result: Err(error), ..
+            }
             | Self::Folders {
                 result: Err(error), ..
             }
@@ -1810,6 +1858,8 @@ impl Command {
                 request,
                 ..
             } => FailureScope::GlobalSearch(scope, search, request),
+            Self::SharedHistory { id, .. } => FailureScope::SharedHistory(id),
+            Self::SharedHistoryOpen { id, .. } => FailureScope::SharedHistoryOpen(id),
             Self::ReadPins {
                 scope,
                 pane,
@@ -1913,6 +1963,8 @@ impl Command {
                 ..
             } => *pane < 2 && *request > 0 && pinned_state::actor::key(*scope, *peer).is_some(),
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::SharedHistory { id, request, .. } => *id > 0 && request.offset() >= 0,
+            Self::SharedHistoryOpen { id, jump, .. } => *id > 0 && jump.id() > 0,
             Self::Answered { request, peer, ids } => {
                 *request > 0
                     && peer.0 != 0
