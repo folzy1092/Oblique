@@ -570,7 +570,6 @@ fn an_event_during_a_request_does_not_end_the_search() {
     let request = search(&mut m, "чай");
     m.ingest(SCOPE, Event::Message(message(2, 8, "привет")));
     m.ingest(SCOPE, Event::Sharing(vec![(PeerId(1), true)]));
-    m.ingest(SCOPE, Event::HistoryReset { peer: None });
     answer(
         &mut m,
         request,
@@ -582,6 +581,51 @@ fn an_event_during_a_request_does_not_end_the_search() {
     assert_eq!(keys(&m), [(1, 3)]);
     m.ingest(SCOPE, Event::Deleted { peer: None, ids });
     assert_eq!(keys(&m), []);
+}
+
+#[test]
+fn reset_before_first_page_discards_late_rows_without_disconnecting() {
+    let mut m = model();
+    let req = search(&mut m, "чай");
+    m.ingest(SCOPE, Event::HistoryReset { peer: None });
+    answer(
+        &mut m,
+        req,
+        vec![found(1, 40)],
+        GlobalSearchEnd::More(next(1, 40)),
+    );
+    assert!(matches!(m.global_search.stage, Stage::Outdated));
+    assert!(keys(&m).is_empty() && m.global_search.ends.is_empty());
+    assert_eq!(m.auth, Auth::Authorized);
+    m.search_on();
+    assert!(
+        !m.commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::GlobalSearch { .. }))
+    );
+}
+
+#[test]
+fn captured_click_after_terminal_page_deletion_cannot_open_a_removed_hit() {
+    let mut m = results();
+    let key = (PeerId(2), MessageId(7));
+    assert!(m.global_search.rows.iter().any(|r| r.key == key));
+    m.ingest(
+        SCOPE,
+        Event::Deleted {
+            peer: Some(key.0),
+            ids: vec![key.1],
+        },
+    );
+    let active = m.primary;
+    m.commands.clear();
+    m.open_found(key);
+    assert_eq!(m.primary, active);
+    assert_eq!(
+        (m.global_search.chosen, m.global_search.opening),
+        (None, None)
+    );
+    assert!(m.commands.is_empty());
 }
 
 /// The second page alone would look like everything there is.
@@ -748,6 +792,19 @@ fn the_keys_choose_a_row_and_stop_at_both_ends() {
     assert_eq!(search.step(true), None);
 }
 
+/// A visible search hit in a chat that has not been loaded in the list yet.
+fn unopened_result(peer: PeerId) -> Model {
+    let mut m = model();
+    let req = search(&mut m, "чай");
+    answer(
+        &mut m,
+        req,
+        vec![found(peer.0, 35)],
+        GlobalSearchEnd::Complete,
+    );
+    m
+}
+
 /// The request for the chat which stands in no page of the list.
 /// Nobody can read the folders themselves here.
 fn chats_asked(m: &mut Model, now: Instant) -> Option<(Ticket, Vec<PeerId>)> {
@@ -811,7 +868,7 @@ fn a_found_message_opens_its_chat_and_marks_nothing_as_read() {
 #[test]
 fn a_chat_which_no_page_has_brought_is_read_and_opened_at_the_message() {
     let peer = PeerId(900_001);
-    let mut m = results();
+    let mut m = unopened_result(peer);
     m.open_found((peer, MessageId(35)));
     assert_eq!(m.global_search.awaits(), Some(peer));
     let ticket = chat_asked(&mut m, peer);
@@ -860,7 +917,7 @@ fn a_message_from_before_the_supergroup_opens_in_the_old_group() {
         group: Some(GroupInfo::Migrated.into()),
         ..fixture::contact_dialog(peer)
     };
-    let mut m = results();
+    let mut m = unopened_result(peer);
     m.open_found((peer, MessageId(35)));
     let ticket = chat_asked(&mut m, peer);
     let result = Ok((vec![moved()], vec![]));
@@ -868,7 +925,7 @@ fn a_message_from_before_the_supergroup_opens_in_the_old_group() {
     assert_eq!((m.primary, sought(&m)), (Some(peer), Some(35)));
     assert!(!listed(&m, peer));
     // Without such a wish the old group is not even kept.
-    let mut m = results();
+    let mut m = unopened_result(peer);
     m.open_found((peer, MessageId(35)));
     let ticket = chat_asked(&mut m, peer);
     m.open(PeerId(1));
@@ -968,7 +1025,7 @@ fn a_found_chat_which_cannot_be_read_is_told_and_asked_for_only_by_a_person() {
         (Err(Failure::Timeout), "отвечает слишком медленно"),
     ];
     for (result, words) in answers {
-        let mut m = results();
+        let mut m = unopened_result(PeerId(900_001));
         let before = m.primary;
         m.open_found((PeerId(900_001), MessageId(35)));
         let ticket = chat_asked(&mut m, PeerId(900_001));
@@ -990,7 +1047,7 @@ fn a_found_chat_which_cannot_be_read_is_told_and_asked_for_only_by_a_person() {
 #[test]
 fn a_refused_result_does_not_hold_back_the_chats_of_the_list() {
     for error in [Failure::Timeout, Failure::FloodWait(30), Failure::Denied] {
-        let mut m = results();
+        let mut m = unopened_result(PeerId(900_001));
         for _ in 0..3 {
             m.open_found((PeerId(900_001), MessageId(35)));
             let ticket = chat_asked(&mut m, PeerId(900_001));
@@ -1015,7 +1072,7 @@ fn who_goes_on_somewhere_else_is_not_taken_away_from_there() {
         |m| m.update_composer(&Default::default(), PeerId(1), "при".into()),
     ];
     for step in steps {
-        let mut m = results();
+        let mut m = unopened_result(PeerId(900_001));
         m.open_found((PeerId(900_001), MessageId(35)));
         step(&mut m);
         assert_eq!(m.global_search.awaits(), None);

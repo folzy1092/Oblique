@@ -361,9 +361,7 @@ impl Search {
         match event {
             Event::Message(m) | Event::RecoveredMessage(m) => self.put(None, m),
             Event::HistoryReset { peer: Some(peer) } => self.forget(*peer),
-            Event::HistoryReset { peer: None }
-                if !self.rows.is_empty() || !self.ends.is_empty() =>
-            {
+            Event::HistoryReset { peer: None } if self.paging() || !self.rows.is_empty() => {
                 self.invalidate();
             }
             _ => (),
@@ -485,8 +483,8 @@ impl Model {
     /// Show a found message in its chat. Opening it marks nothing as read.
     pub(crate) fn open_found(&mut self, key: Key) {
         let search = &self.global_search;
-        if search.denied(key) || (matches!(search.stage, Stage::Outdated) && search.rows.is_empty())
-        {
+        // A click or delayed selection can outlive the row which produced it.
+        if !search.rows.iter().any(|row| row.key == key) {
             return;
         }
         let (peer, id) = key;
