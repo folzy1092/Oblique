@@ -200,6 +200,9 @@ async fn a_key_which_telegram_does_not_know_is_forgotten() {
         guests.attach(Some(wire.courier()));
         let stop = Cell::new(false);
         let mut keys = Vec::new();
+        // Windows throws an answer away if the connection ends before all of
+        // the request has been read.
+        let mut streams = Vec::new();
         let answer = async {
             loop {
                 let (mut stream, _) = place.accept().await.unwrap();
@@ -209,6 +212,7 @@ async fn a_key_which_telegram_does_not_know_is_forgotten() {
                 keys.push(start[8..] != [0; 8]);
                 let status = (-status).to_le_bytes();
                 stream.write_all(&status).await.unwrap();
+                streams.push(stream);
             }
         };
         tokio::select! {
