@@ -20,9 +20,9 @@ pub use only_copy::{OnlyCopy, Start, copy_name, only_copy};
 #[cfg(feature = "lab")]
 pub use permissions::check_private as lab_require_private;
 pub use permissions::{require_local_drive, require_private};
-pub use publication::publish_stage;
+pub use publication::{file_index, move_new, publish_new, publish_stage};
 pub use registration::register_notifications;
-pub use space::available_space;
+pub use space::{available_space, has_streams};
 
 use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
@@ -111,7 +111,8 @@ pub fn discard_private_stage(file: std::fs::File, expected: [u8; 32]) -> std::io
     discard_handle(file)
 }
 
-fn discard_handle(file: std::fs::File) -> std::io::Result<()> {
+/// Delete exactly the file which the caller has open with DELETE access.
+pub fn discard_handle(file: std::fs::File) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
