@@ -17,6 +17,8 @@ use crate::{
     queue::{Item, LIMIT, Repeat},
 };
 
+pub(super) mod compact_seek;
+
 pub(super) type Picker = Pin<Box<dyn Future<Output = Option<Vec<rfd::FileHandle>>> + Send>>;
 
 struct Repaint(egui::Context);
@@ -260,22 +262,25 @@ impl Player {
         let Some(current) = state.queue.selected() else {
             return false;
         };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.;
-            self.transport(ui, &state, true);
-            let text = if matches!(state.status, Status::Failed(_)) {
-                "Ошибка воспроизведения"
-            } else {
-                title(&state, current)
-            };
-            ui.add_sized(
-                [ui.available_width(), 30.],
-                Button::new(text).truncate().frame(false),
-            )
-            .on_hover_text("Открыть плеер")
-            .clicked()
-        })
-        .inner
+        let open = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.;
+                self.transport(ui, &state, true);
+                let text = if matches!(state.status, Status::Failed(_)) {
+                    "Ошибка воспроизведения"
+                } else {
+                    title(&state, current)
+                };
+                ui.add_sized(
+                    [ui.available_width(), 30.],
+                    Button::new(text).truncate().frame(false),
+                )
+                .on_hover_text("Открыть плеер")
+                .clicked()
+            })
+            .inner;
+        self.compact_seek(ui, &state, open);
+        open
     }
 
     /// Expanded view. No audio is selected, opened or played automatically

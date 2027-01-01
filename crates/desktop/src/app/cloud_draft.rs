@@ -56,6 +56,7 @@ impl App {
                 && !self.photo_viewer_revoke
                 && !self.chat_modal_blocking()
                 && !self.self_profile.blocking()
+                && !self.model.bot_callback.busy()
                 && !self.model.cloud_draft_competing_call()
                 && !self.model.links.modal_open()
                 && !self.model.contacts.people.modal_open()

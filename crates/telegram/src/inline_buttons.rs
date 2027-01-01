@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Read-only, bounded presentation of a currently received inline keyboard.
-//! No RPC address or auth payload. Ordinary text callback bytes are retained
+//! Bounded presentation of a currently received inline keyboard.
+//! No RPC address or auth payload in the display projection. Ordinary text callback bytes are retained
 //! only in bounded zeroizing row memory for an explicit local copy action.
-use crate::content::Restriction;
+use crate::{
+    MessageId, PeerId,
+    bot_callback::{self, Intent, Key, Seal},
+    content::Restriction,
+};
 use grammers_client::tl::{enums as e, types as t};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -32,6 +36,7 @@ impl Keyboard {
                             redacted: true,
                         },
                         copy: CallbackCopy::None,
+                        action: None,
                     },
                     Button {
                         label: "Далее".into(),
@@ -39,11 +44,40 @@ impl Keyboard {
                         copy: CallbackCopy::Text(CallbackText(Zeroizing::new(
                             b"confirm:123".to_vec(),
                         ))),
+                        action: None,
                     },
                 ]
                 .into_boxed_slice(),
             ]
             .into_boxed_slice(),
+            partial: false,
+        }
+    }
+
+    /// Synthetic ordinary callback with a real typed opaque seal; no RPC.
+    #[cfg(feature = "lab")]
+    pub fn lab_callback(peer: PeerId, message: MessageId) -> Self {
+        let buttons = [
+            ("Далее", b"confirm:123".as_slice()),
+            ("Назад", b"page:back".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (title, data))| {
+            let raw = t::KeyboardInlineButton {
+                style: None,
+                text: title.into(),
+                r#type: e::InlineButtonType::Callback(t::InlineButtonTypeCallback {
+                    requires_password: false,
+                    data: data.to_vec(),
+                }),
+            };
+            button_at(&raw, 0, index, Some((peer, message)))
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+        Self {
+            rows: vec![buttons].into_boxed_slice(),
             partial: false,
         }
     }
@@ -87,6 +121,7 @@ pub struct Button {
     label: Box<str>,
     effect: Effect,
     copy: CallbackCopy,
+    action: Option<Seal>,
 }
 
 /// Private transient callback text. No Debug/Serde or raw value in hover.
@@ -136,6 +171,16 @@ impl Button {
             CallbackCopy::Text(_) => CallbackCopyKind::Text,
             CallbackCopy::Unsupported => CallbackCopyKind::Unsupported,
         }
+    }
+
+    /// An exact ordinary action exists independently of local UTF-8 copying.
+    /// Password, URL, payment, game and all other button variants have none.
+    pub fn callback_available(&self) -> bool {
+        self.action.is_some()
+    }
+
+    pub fn callback_intent(&self, key: Key) -> Option<Intent> {
+        Intent::new(key, self.action.as_ref()?)
     }
 
     /// Local clipboard only after an explicit current-row UI authorization.
@@ -369,7 +414,21 @@ fn button(raw: &t::KeyboardInlineButton) -> Button {
         label: label(&raw.text),
         effect,
         copy,
+        action: None,
     }
+}
+
+fn button_at(
+    raw: &t::KeyboardInlineButton,
+    row: usize,
+    column: usize,
+    source: Option<(PeerId, MessageId)>,
+) -> Button {
+    let mut button = button(raw);
+    if let Some((peer, message)) = source {
+        button.action = Seal::new(peer, message, row, column, raw);
+    }
+    button
 }
 
 /// Call while projecting the currently authorized raw message. No markup is
@@ -392,21 +451,26 @@ pub(crate) fn project(m: &t::Message) -> Option<Arc<Keyboard>> {
     let Some(e::ReplyMarkup::ReplyInlineMarkup(markup)) = &m.reply_markup else {
         return None;
     };
+    let source = bot_callback::direct_row(m)
+        .filter(|_| !markup.force_reply)
+        .map(|peer| (peer, MessageId(m.id)));
     let mut partial = markup.rows.len() > ROWS;
     let rows: Vec<_> = markup
         .rows
         .iter()
+        .enumerate()
         .take(ROWS)
-        .filter_map(|row| {
+        .filter_map(|(raw_row, row)| {
             let e::KeyboardInlineButtonRow::Row(row) = row;
             partial |= row.buttons.len() > BUTTONS;
             let buttons: Vec<_> = row
                 .buttons
                 .iter()
+                .enumerate()
                 .take(BUTTONS)
-                .map(|b| {
+                .map(|(raw_column, b)| {
                     let e::KeyboardInlineButton::Button(b) = b;
-                    button(b)
+                    button_at(b, raw_row, raw_column, source)
                 })
                 .collect();
             (!buttons.is_empty()).then(|| buttons.into_boxed_slice())
@@ -634,5 +698,80 @@ mod tests {
         assert_eq!(k.rows()[0].len(), BUTTONS);
         assert_eq!(k.rows()[0][0].label(), "��");
         assert!(label(&"я".repeat(200)).len() <= LABEL);
+    }
+}
+
+#[cfg(test)]
+mod callback_binding_tests {
+    use super::*;
+    use crate::{AccountId, Scope};
+    use grammers_client::tl::{Deserializable, Serializable};
+    fn keyboard(peer: PeerId, message: MessageId) -> Arc<Keyboard> {
+        let mut bare = vec![0; 8];
+        bare.extend_from_slice(&message.0.to_le_bytes());
+        let raw_peer: e::Peer = t::PeerUser { user_id: peer.0 }.into();
+        bare.extend_from_slice(&raw_peer.to_bytes());
+        bare.extend_from_slice(&123i32.to_le_bytes());
+        bare.extend_from_slice(&"fixture".to_owned().to_bytes());
+        let mut m = t::Message::from_bytes(&bare).unwrap();
+        m.reply_markup = Some(
+            t::ReplyInlineMarkup {
+                force_reply: false,
+                rows: vec![
+                    t::KeyboardInlineButtonRow {
+                        buttons: vec![
+                            t::KeyboardInlineButton {
+                                style: None,
+                                text: "Next".into(),
+                                r#type: e::InlineButtonType::Callback(
+                                    t::InlineButtonTypeCallback {
+                                        requires_password: false,
+                                        data: b"identical".to_vec(),
+                                    },
+                                ),
+                            }
+                            .into(),
+                        ],
+                    }
+                    .into(),
+                ],
+            }
+            .into(),
+        );
+        project(&m).unwrap()
+    }
+    #[test]
+    fn actual_projection_cannot_rebind_identical_callback_to_another_peer_or_message() {
+        let key = Key {
+            scope: Scope {
+                account: AccountId(1),
+                generation: 3,
+            },
+            owner: 77,
+            peer: PeerId(6),
+            message: MessageId(7),
+            secondary: false,
+            mark: 91,
+        };
+        let projected = keyboard(key.peer, key.message);
+        let button = &projected.rows()[0][0];
+        let exact = button.callback_intent(key).unwrap();
+        for other in [
+            Key {
+                peer: PeerId(8),
+                ..key
+            },
+            Key {
+                message: MessageId(9),
+                ..key
+            },
+        ] {
+            assert!(button.callback_intent(other).is_none());
+            let other_keyboard = keyboard(other.peer, other.message);
+            let other_button = &other_keyboard.rows()[0][0];
+            assert!(other_button.callback_intent(key).is_none());
+            let other_action = other_button.callback_intent(other).unwrap();
+            assert!(!exact.witness().matches(&other_action));
+        }
     }
 }

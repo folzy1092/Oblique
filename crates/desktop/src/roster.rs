@@ -6,6 +6,8 @@ use eframe::egui::{self, Ui};
 use oblique_store::{Error, LocalStatus};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+pub(crate) mod current;
+
 pub type Snapshot = Vec<(u64, LocalStatus)>;
 
 #[derive(Default)]
@@ -34,6 +36,26 @@ pub enum Choice {
     SaveOrder(Vec<u64>),
     Add,
     Back,
+}
+
+/// Local slot inventory and this frame's sole active connection observation.
+/// The latter must never be inferred from the presence of a session record.
+pub(crate) struct View<'a> {
+    pub slots: &'a [u64],
+    pub active: u64,
+    pub can_add: bool,
+    pub current: current::Current,
+}
+
+fn show_current_status(ui: &mut Ui, current: current::Current, active: u64, multiple: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(format!("Текущий аккаунт №{active}"));
+        ui.label(current.current_label(active));
+    });
+    ui.weak(current.unread_label(active));
+    if multiple {
+        ui.weak(current.other_label(active));
+    }
 }
 
 pub(crate) fn same_roster(before: &[u64], after: &[u64]) -> bool {
@@ -102,15 +124,19 @@ impl Overview {
         }
     }
 
-    pub fn show(
+    pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         p: Palette,
         local: &Local,
-        slots: &[u64],
-        active: u64,
-        can_add: bool,
+        view: View<'_>,
     ) -> Option<Choice> {
+        let View {
+            slots,
+            active,
+            can_add,
+            current,
+        } = view;
         if let Some(order) = &mut self.order {
             ui.label("Изменится только порядок в списке. Данные и выбранное место сохранятся.");
             let mut cancel = false;
@@ -167,6 +193,8 @@ impl Overview {
         {
             return Some(Choice::Back);
         }
+
+        show_current_status(ui, current, active, slots.len() > 1);
 
         let summary = match &self.check {
             Check::Ready(snapshot) => {

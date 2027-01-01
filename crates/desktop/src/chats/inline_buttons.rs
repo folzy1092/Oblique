@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Passive inline button labels with bounded, non-executable tooltip text.
+//! Inline button labels with bounded passive inspection and an explicitly gated ordinary callback.
 //! The caller owns authorization, visible row identity, and row hit folding.
 //! Nothing here sends a command or opens a URL. An explicitly chosen, current
 //! secondary context menu may copy exact ordinary UTF-8 callback text locally.
@@ -10,6 +10,8 @@ use oblique_telegram::{
     inline_buttons::{Button, CallbackCopyKind, Effect, Keyboard},
 };
 use std::sync::{Arc, Weak};
+
+pub(crate) mod callback;
 
 const GAP: f32 = 3.;
 const HEIGHT: f32 = 28.;
@@ -364,6 +366,12 @@ pub(super) struct Strip {
     width: f32,
 }
 
+/// Admission is distinct from painting the current watched button.
+pub(super) struct CallbackGate {
+    pub key: oblique_telegram::bot_callback::Key,
+    pub admit: bool,
+}
+
 /// Geometry and scoped widget identity for one actual current history row.
 pub(super) struct Placement {
     pub origin: Pos2,
@@ -418,6 +426,7 @@ impl Strip {
     /// visible peer/message/scope, verified after raw focus/lock/streamer/
     /// access restrictions. IDs must include account generation, pane and row.
     /// No tooltip or label paint is permitted when the witness is absent.
+    #[cfg(all(test, feature = "lab"))]
     pub(super) fn paint(
         &self,
         ui: &Ui,
@@ -426,9 +435,22 @@ impl Strip {
         p: Palette,
         inspect: bool,
     ) {
-        let Some(keyboard) = keyboard else {
-            return;
-        };
+        let _ = self.paint_with_callback(ui, keyboard, placement, p, inspect, None);
+    }
+
+    pub(super) fn paint_with_callback(
+        &self,
+        ui: &Ui,
+        keyboard: Option<&Arc<Keyboard>>,
+        placement: Placement,
+        p: Palette,
+        inspect: bool,
+        callback_gate: Option<CallbackGate>,
+    ) -> Option<callback::Activation> {
+        let keyboard = keyboard?;
+        let callback_key = callback_gate.as_ref().map(|gate| gate.key);
+        let can_activate = callback_gate.is_some_and(|gate| gate.admit);
+        let mut activation = None;
         let Placement {
             origin,
             visible,
@@ -458,22 +480,32 @@ impl Strip {
                 ui.painter_at(text_area)
                     .galley(pos2(x.max(text_area.left()), y), text, p.text);
             }
-            // No activation path: primary click and keyboard only focus.
-            // Ordinary callbacks opt into a secondary-only explicit copy menu.
+            // Passive secondary copy/hover stays independent of explicit
+            // ordinary verified bot activation. No other action is executable.
             if !inspect {
                 continue;
             }
+            let actionable = callback_key.is_some() && button.callback_available();
             let response = ui.interact(
                 hit,
                 id.with((chip.row, chip.column)),
-                if button.callback_copy_kind() == CallbackCopyKind::None {
+                if button.callback_copy_kind() == CallbackCopyKind::None && !actionable {
                     Sense::focusable_noninteractive()
                 } else {
                     Sense::click()
                 },
             );
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, button.label()));
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    if actionable {
+                        egui::Role::Button
+                    } else {
+                        egui::Role::Label
+                    },
+                    !actionable || can_activate,
+                    button.label(),
+                )
+            });
             #[cfg(test)]
             if button.label() == "Открыть" {
                 ui.ctx().data_mut(|data| {
@@ -481,12 +513,36 @@ impl Strip {
                 });
             }
             copy_context(&response, keyboard, button, hit, identity);
+            if let Some(key) = callback_key
+                && let Some(chosen) = callback::gesture(
+                    &response,
+                    hit,
+                    keyboard,
+                    button,
+                    identity,
+                    key,
+                    can_activate && activation.is_none(),
+                )
+            {
+                activation = Some(chosen);
+            }
             let focused = response.has_focus();
             let hovered = response.hovered()
                 && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| hit.contains(pos)));
             if (hovered || focused) && !egui::Popup::is_any_open(ui.ctx()) {
                 let tip = description(button.effect());
-                let tip = format!("{tip}\nДействие пока недоступно");
+                let tip = if actionable {
+                    format!(
+                        "{tip}\n{}",
+                        if can_activate {
+                            "Запросить ответ бота"
+                        } else {
+                            "Ожидается ответ бота"
+                        }
+                    )
+                } else {
+                    format!("{tip}\nДействие пока недоступно")
+                };
                 // Render only from this frame's witness; no persistent app
                 // tooltip string or target is retained.
                 if focused {
@@ -508,6 +564,7 @@ impl Strip {
                 p.muted,
             );
         }
+        activation
     }
 
     /// The history uses this to consume passive pointer presses without
