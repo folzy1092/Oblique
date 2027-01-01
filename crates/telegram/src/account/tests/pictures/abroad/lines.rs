@@ -183,7 +183,8 @@ async fn the_loaded_parts_outlive_a_wait() {
 /// The window says so, and the picture begins anew after it.
 #[tokio::test(start_paused = true)]
 async fn nothing_waits_for_minutes_or_before_its_first_part() {
-    let longer: [(_, fn(usize) -> bool, _); 2] = [(300, |n| n == 2, 3), (30, |n| n == 0, 1)];
+    type WaitScenario = (u32, fn(usize) -> bool, usize);
+    let longer: [WaitScenario; 2] = [(300, |n| n == 2, 3), (30, |n| n == 0, 1)];
     for dc in [2, 4] {
         for (seconds, waits, parts) in longer {
             let ui = async move |w: &mut Window| {
