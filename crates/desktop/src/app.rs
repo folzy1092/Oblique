@@ -2779,9 +2779,12 @@ impl eframe::App for App {
                         #[cfg(feature = "lab")]
                         if self.page == Page::Chats
                             && self.model.offline_fixture
-                            && self.model.auth == Auth::Authorized
+                            && self.model.shows_chats()
                         {
-                            let button = ui.small_button("Тестовый форум");
+                            let button = ui.add_enabled(
+                                self.model.auth == Auth::Authorized,
+                                egui::Button::new("Тестовый форум").small(),
+                            );
                             if button.clicked() && ui.input(chats::forum_topics::active_frame) {
                                 chats::forum_topics::lab::open(&mut self.model, button.id);
                             }

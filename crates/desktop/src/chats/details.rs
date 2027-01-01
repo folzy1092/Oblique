@@ -161,7 +161,16 @@ fn content(ui: &mut Ui, m: &mut Model, p: Palette, peer: PeerId, modal: bool) ->
     let mut again = false;
     let mut contact = None;
     let mut invite = false;
+    // A just-requested forum page wins over the wheel momentum from the
+    // previous frame. Only this first reveal is immediate; later scrolling
+    // remains ordinary and never snaps back to the history.
+    let reveal_history = m.forum_history.reveal_pending() && (modal || m.details.is_none());
     ScrollArea::vertical()
+        .animated(!reveal_history)
+        .scroll_source(egui::scroll_area::ScrollSource {
+            mouse_wheel: !reveal_history,
+            ..Default::default()
+        })
         .id_salt(("details", m.scope, peer))
         .auto_shrink([false, true])
         .show(ui, |ui| {

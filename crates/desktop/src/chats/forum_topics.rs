@@ -260,41 +260,47 @@ impl TopicPanel {
                 return action;
             }
             let mut selected = None;
-            let max_h = (ui.available_height() * 0.55).clamp(64.0, 320.0);
-            ScrollArea::vertical()
-                .id_salt("topic-rows")
-                .max_height(max_h)
-                .show(ui, |ui| {
-                    for row in self.pager.rows() {
-                        ui.push_id(row.id, |ui| {
-                            // Text is untrusted. Keep a multi-line title from shifting the
-                            // controls around; wrapping remains accessible on narrow windows.
-                            let title = crate::model::short_line(&row.title, 128);
-                            let mut label = if title.is_empty() {
-                                "Без названия".to_owned()
-                            } else {
-                                title
-                            };
-                            if row.pinned {
-                                label.push_str(" · Закреплена");
-                            }
-                            if row.closed {
-                                label.push_str(" · Закрыта");
-                            }
-                            if ui
-                                .add_enabled(
-                                    !matches!(self.pager.status(), TopicStatus::Loading),
-                                    Button::new(label)
-                                        .wrap()
-                                        .selected(self.selected == Some(row.id)),
-                                )
-                                .clicked()
-                            {
-                                selected = Some(row.id);
-                            }
-                        });
-                    }
-                });
+            let mut draw_rows = |ui: &mut Ui| {
+                for row in self.pager.rows() {
+                    ui.push_id(row.id, |ui| {
+                        // Text is untrusted. Keep a multi-line title from shifting the
+                        // controls around; wrapping remains accessible on narrow windows.
+                        let title = crate::model::short_line(&row.title, 128);
+                        let mut label = if title.is_empty() {
+                            "Без названия".to_owned()
+                        } else {
+                            title
+                        };
+                        if row.pinned {
+                            label.push_str(" · Закреплена");
+                        }
+                        if row.closed {
+                            label.push_str(" · Закрыта");
+                        }
+                        if ui
+                            .add_enabled(
+                                !matches!(self.pager.status(), TopicStatus::Loading),
+                                Button::new(label)
+                                    .wrap()
+                                    .selected(self.selected == Some(row.id)),
+                            )
+                            .clicked()
+                        {
+                            selected = Some(row.id);
+                        }
+                    });
+                }
+            };
+            // Short directories belong to the parent details scroll, not a
+            // second tiny viewport which can trap the last row below the fold.
+            if self.pager.rows().len() <= 4 {
+                draw_rows(ui);
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("topic-rows")
+                    .max_height(280.)
+                    .show(ui, draw_rows);
+            }
             if let Some(row) = self
                 .selected
                 .and_then(|id| self.pager.rows().iter().find(|row| row.id == id))

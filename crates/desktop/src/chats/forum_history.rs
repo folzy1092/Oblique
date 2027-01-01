@@ -119,6 +119,10 @@ impl HistoryPanel {
     pub(crate) fn fixture_rows(&self) -> &[oblique_telegram::forum_history::Row] {
         self.pager.rows()
     }
+    /// A newly accepted page has an explicit, one-frame reveal request.
+    pub(crate) fn reveal_pending(&self) -> bool {
+        self.reveal
+    }
     /// Must be called under the directory's authoritative selected row and
     /// current visible target. No request on selection or paint alone.
     pub(crate) fn show(&mut self, ui: &mut Ui, current: Option<Target>) -> Option<HistoryAction> {

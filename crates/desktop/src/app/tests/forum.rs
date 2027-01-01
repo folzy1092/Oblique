@@ -3,6 +3,56 @@
 #![cfg(feature = "lab")]
 use super::*;
 
+fn visible(out: &egui::FullOutput, label: &str) -> bool {
+    out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == label && s.clip_rect.contains(crate::text_layout_bounds(t).center())))
+}
+// Unlike the generic fixture helper, a modal control may have a
+// galley outside its actual clip rectangle. Scroll before clicking it.
+fn reveal(lab: &mut Lab, label: &str, down: bool) {
+    for _ in 0..12 {
+        let out = lab.draw(vec![]);
+        if visible(&out, label) {
+            return;
+        }
+        lab.draw(vec![
+            Event::PointerMoved(Pos2::new(lab.viewport.x / 2., lab.viewport.y / 2.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., if down { -200. } else { 200. }),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    panic!("clipped or absent modal label: {label}");
+}
+fn click_visible(lab: &mut Lab, label: &str, down: bool) {
+    reveal(lab, label, down);
+    let out = lab.draw(vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|s| {
+            let Shape::Text(t) = &s.shape else {
+                return None;
+            };
+            let pos = crate::text_layout_bounds(t).center();
+            (t.galley.text() == label && s.clip_rect.contains(pos)).then_some(pos)
+        })
+        .expect("visible modal control");
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Default::default(),
+    };
+    lab.draw(vec![Event::PointerMoved(pos), button(true)]);
+    lab.draw(vec![button(false)]);
+    lab.draw(vec![]);
+}
+
 #[test]
 fn deferred_account_change_revokes_topic_lease_before_the_save_barrier() {
     let temp = tempfile::tempdir().unwrap();
@@ -24,9 +74,9 @@ fn forum_lab_runs_through_the_real_details_modal_without_a_connection() {
     lab.app.page = Page::Chats;
     lab.viewport = vec2(540., 800.);
     lab.click("Тестовый форум");
-    lab.click("Показать темы форума");
-    lab.click("Следующая страница");
-    lab.click("Архив тем · Закрыта");
+    click_visible(&mut lab, "Показать темы форума", true);
+    click_visible(&mut lab, "Следующая страница", true);
+    click_visible(&mut lab, "Архив тем · Закрыта", true);
     let out = lab.draw(vec![]);
     assert!(
         out.shapes
@@ -50,55 +100,6 @@ fn forum_history_lab_opens_only_the_selected_topic_in_native_modal() {
     lab.click("Тестовый форум");
     let text = "Синтетическое сообщение выбранной темы";
     let archived = "Синтетическое сообщение архивной темы";
-    let visible = |out: &egui::FullOutput, label: &str| {
-        out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
-            if t.galley.text() == label && s.clip_rect.contains(crate::text_layout_bounds(t).center())))
-    };
-    // Unlike the generic fixture helper, a modal control may have a
-    // galley outside its actual clip rectangle. Scroll before clicking it.
-    let reveal = |lab: &mut Lab, label: &str, down: bool| {
-        for _ in 0..12 {
-            let out = lab.draw(vec![]);
-            if visible(&out, label) {
-                return;
-            }
-            lab.draw(vec![
-                Event::PointerMoved(Pos2::new(lab.viewport.x / 2., lab.viewport.y / 2.)),
-                Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(0., if down { -200. } else { 200. }),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown,
-                    modifiers: Default::default(),
-                },
-            ]);
-        }
-        panic!("clipped or absent modal label: {label}");
-    };
-    let click_visible = |lab: &mut Lab, label: &str, down: bool| {
-        reveal(lab, label, down);
-        let out = lab.draw(vec![]);
-        let pos = out
-            .shapes
-            .iter()
-            .find_map(|s| {
-                let Shape::Text(t) = &s.shape else {
-                    return None;
-                };
-                let pos = crate::text_layout_bounds(t).center();
-                (t.galley.text() == label && s.clip_rect.contains(pos)).then_some(pos)
-            })
-            .expect("visible modal control");
-        let button = |pressed| Event::PointerButton {
-            pos,
-            pressed,
-            button: PointerButton::Primary,
-            modifiers: Default::default(),
-        };
-        lab.draw(vec![Event::PointerMoved(pos), button(true)]);
-        lab.draw(vec![button(false)]);
-        lab.draw(vec![]);
-    };
     let expect_revealed = |lab: &mut Lab, label: &str| {
         for _ in 0..8 {
             if visible(&lab.draw(vec![]), label) {
@@ -190,6 +191,14 @@ fn actual_streamer_policy_revokes_forum_history_before_ingress_and_paint() {
     let text = bit("streamer_groups_text");
     let avatar = bit("streamer_groups_avatar");
     let secrets = ["Вопросы", "Синтетическое сообщение выбранной темы"];
+    // Establish the actually interactive modal before injecting the pending
+    // reply. egui's first modal sizing pass is intentionally disabled; an
+    // artificial lease opened before that pass correctly gets revoked.
+    lab.app.model.offline_fixture = true;
+    lab.app.model.auth = Auth::Authorized;
+    lab.click("Тестовый форум");
+    lab.draw(vec![]);
+    lab.draw(vec![]);
     for (bits, hidden) in [
         (0, false),
         (mode | name | text, false),
