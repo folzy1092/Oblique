@@ -889,6 +889,26 @@ impl Model {
         }
     }
 
+    /// Opens the tab beside the open one. As in MawGram it stops at both ends.
+    pub(crate) fn near_folder(&mut self, next: bool) {
+        let open = self.folders.book.selected(self.scope);
+        let hidden = self.folders.hide_all.then_some(TabId::All);
+        let mut ids: Vec<_> = self
+            .folders
+            .book
+            .tabs(self.scope)
+            .iter()
+            .map(|t| t.id())
+            .collect();
+        if !next {
+            ids.reverse();
+        }
+        let after = ids.into_iter().skip_while(|&id| Some(id) != open).nth(1);
+        if let Some(id) = after.filter(|&id| Some(id) != hidden) {
+            self.folder_action(Action::Choose(self.scope, id));
+        }
+    }
+
     /// The pages which can still bring chats of the open folder.
     pub(crate) fn folder_page(&self) -> DialogPage {
         match self.next_folder_page() {

@@ -410,7 +410,8 @@ Oblique хранит загруженные фотографии только в
 Когда папку изменили на другом устройстве, вкладки обновятся сами. Закреплённые
 в папке чаты стоят первыми, поиск и фильтр над списком действуют внутри
 открытой папки. Полоса вкладок прокручивается колесом мыши. С клавиатуры
-вкладку выбирают клавишей Tab и открывают клавишей Enter.
+вкладку выбирают клавишей Tab и открывают клавишей Enter, а Ctrl+Shift+↓ и
+Ctrl+Shift+↑ вне полей ввода открывают соседнюю (на Mac Command вместо Ctrl).
 
 Чаты, которые добавлены в папку по одному, Oblique читает сразу. Остальные
 берутся из загруженного списка, поэтому при открытой папке Oblique догружает его
@@ -432,7 +433,7 @@ Telegram Oblique сам читает папки ещё не больше дву�
 и скрыть вкладку «Все чаты», тогда вместо неё откроется первая папка. Обе
 настройки переносятся из MawGram.
 
-Создавать и менять папки и переходить между ними сочетаниями клавиш пока нельзя.
+Создавать и менять папки пока нельзя.
 
 ## Контакты
 
@@ -865,7 +866,8 @@ counts its unread chats, not messages, among those Oblique has loaded. The tab
 with all chats leaves the archive out. The number is grey if all these chats
 are muted. Settings of the chat list leave muted chats out or hide the tab with
 all chats, then the first folder opens instead. Folders cannot be created or
-edited here yet, and there are no shortcuts between them.
+edited here yet. Ctrl+Shift+Down and Ctrl+Shift+Up (Command on a Mac) open the
+next and the previous one unless a text field has the focus.
 
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as

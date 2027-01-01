@@ -50,7 +50,10 @@ impl Screen {
 
     /// The label of what has the focus after the key has been pressed.
     fn press(&mut self, m: &mut Model, key: Key) -> (String, FullOutput) {
-        let modifiers = Modifiers::NONE;
+        self.chord(m, key, Modifiers::NONE)
+    }
+
+    fn chord(&mut self, m: &mut Model, key: Key, modifiers: Modifiers) -> (String, FullOutput) {
         let press = |pressed| Input::Key {
             key,
             physical_key: None,
@@ -543,4 +546,49 @@ fn without_the_tab_of_all_chats_the_first_folder_is_open() {
     answer(&mut m, ticket, Ok(both()));
     assert_eq!(tabs(&mut screen, &mut m), ["Все чаты", "Все", "Люди"]);
     assert_eq!(open(&m), Some(TabId::All));
+}
+
+#[test]
+fn the_keyboard_goes_from_one_folder_to_the_next() {
+    const DOWN: Key = Key::ArrowDown;
+    const UP: Key = Key::ArrowUp;
+    let chord = Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT;
+    let mut m = people(5);
+    let (first, second) = ([PeerId(1)], [PeerId(2), PeerId(3)]);
+    let (first, second) = (&first[..], &second[..]);
+    let folders = [
+        ("Работа", first, Rules::default()),
+        ("Друзья", second, Rules::default()),
+    ];
+    let ticket = asked(&mut m, Instant::now()).unwrap();
+    answer(&mut m, ticket, Ok(lab_folders(&folders)));
+    let mut screen = Screen::new();
+    screen.settle(&mut m);
+    let go = |screen: &mut Screen, m: &mut Model, key| {
+        screen.chord(m, key, chord);
+        (m.folders.book.selected(SCOPE).unwrap(), m.primary)
+    };
+    let (work, friends) = (TabId::Folder(2), TabId::Folder(3));
+    let chat = m.primary;
+    assert!(chat.is_some());
+    // It stops at both ends, and the open chat stays.
+    assert_eq!(go(&mut screen, &mut m, UP), (TabId::All, chat));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (work, chat));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (friends, chat));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (friends, chat));
+    assert_eq!(go(&mut screen, &mut m, UP), (work, chat));
+    // A hidden tab is no aim.
+    screen.s.theme.hide_all_chats = true;
+    assert_eq!(go(&mut screen, &mut m, UP), (work, chat));
+    screen.s.theme.hide_all_chats = false;
+    assert_eq!(go(&mut screen, &mut m, UP), (TabId::All, chat));
+    // In a text these keys select lines.
+    let field = crate::chat_keys::composer_id(SCOPE, chat.unwrap());
+    screen.ctx.memory_mut(|mem| mem.request_focus(field));
+    assert_eq!(go(&mut screen, &mut m, DOWN), (TabId::All, chat));
+    screen.ctx.memory_mut(|mem| mem.surrender_focus(field));
+    // From the archive it goes on to the first folder.
+    m.select_folder(true);
+    assert_eq!(go(&mut screen, &mut m, DOWN), (work, None));
+    assert!(!m.archived);
 }

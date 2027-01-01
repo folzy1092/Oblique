@@ -27,6 +27,8 @@ def progress(features, project):
            "KEY.pinned_chat5 KEY.pinned_chat6 KEY.pinned_chat7 KEY.pinned_chat8",
            "crates/desktop/src/chat_keys.rs",
            "visible pinned positions in the filtered folder outside editors, native parity pending")
+    record("KEY.next_folder KEY.previous_folder", "crates/desktop/src/chat_keys.rs",
+           "the tab beside the open one, both ends, a text keeps its keys, synthetic frames")
     record("KEY.message_silently KEY.toggle_webpage_preview",
            "crates/desktop/src/chat_keys.rs",
            "focused composer, guarded confirmation and scripted retries, live delivery unverified")
