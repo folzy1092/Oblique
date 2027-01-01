@@ -166,6 +166,10 @@ impl Covers {
 }
 
 impl Links {
+    pub(crate) fn modal_open(&self) -> bool {
+        self.question.is_some()
+    }
+
     /// Whether somebody has asked to see the spoilers of this message. A new
     /// text covers them again.
     pub fn uncovered(&self, row: &Message) -> bool {

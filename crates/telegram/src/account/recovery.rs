@@ -52,6 +52,9 @@ pub(super) fn check_common(
 impl Connected<'_> {
     pub(super) async fn report_delay(&mut self, delayed: bool) -> Result<(), Failure> {
         if self.recovery.warned != delayed {
+            if delayed {
+                self.calls.revoke_offer();
+            }
             self.account.emit(Event::SyncDelayed(delayed)).await?;
             self.recovery.warned = delayed;
         }

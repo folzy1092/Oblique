@@ -195,7 +195,8 @@ impl Model {
         self.reads.clear();
         self.typing.clear();
         self.sync_delayed = false;
-        self.incoming_call = None;
+        crate::chats::calls::hide(self);
+        crate::chats::calls::replace(self, None);
         self.split_pick = false;
         // The last, because some of the above look for their own command here.
         self.commands = Vec::new();

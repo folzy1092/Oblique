@@ -390,6 +390,9 @@ impl App {
             && (self.local.is_some() || self.startup.lab)
     }
     fn go(&mut self, page: Page) {
+        if page != Page::Chats {
+            chats::calls::hide(&mut self.model);
+        }
         if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
             return;
         }
@@ -536,6 +539,7 @@ impl App {
     }
     #[cfg(feature = "lab")]
     fn lab_select(&mut self, slot: u64) {
+        chats::calls::hide(&mut self.model);
         chats::moderation::cancel(&mut self.model);
         self.model.text_selection.revoke();
         crate::chats::reaction_picker::close_model(&mut self.model);
@@ -592,6 +596,7 @@ impl App {
         self.go(Page::Chats);
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
+        chats::calls::hide(&mut self.model);
         chats::moderation::cancel(&mut self.model);
         self.model.text_selection.revoke();
         crate::chats::reaction_picker::close_model(&mut self.model);
@@ -609,6 +614,7 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
         crate::chats::moderation::cancel(&mut self.model);
         // Revoke an unfinished document transfer as soon as the user
@@ -822,6 +828,7 @@ impl App {
         submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
         self.sync_self_profile(ctx);
         self.model.text_selection.revoke();
@@ -965,6 +972,7 @@ impl App {
     /// is `covered` by an open photograph, so nothing says that it is read.
     fn end_frame(&mut self, ctx: &egui::Context, covered: bool, reaction_covered: bool) {
         if covered {
+            chats::calls::hide(&mut self.model);
             chats::moderation::cancel(&mut self.model);
             chats::reaction_picker::close_model(&mut self.model);
         } else {
@@ -1002,6 +1010,11 @@ impl App {
             _ => true,
         });
         self.revoke_shared_history(ctx);
+        if covered || modal_covered {
+            chats::calls::hide(&mut self.model);
+        } else {
+            self.revoke_call_decline(ctx);
+        }
         self.model.shared_history_end_frame();
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
@@ -1135,7 +1148,34 @@ impl App {
         }
         self.publish_modal_foregrounds();
     }
+    fn revoke_call_decline(&mut self, ctx: &egui::Context) {
+        let allowed = self.shared_history_route_allowed()
+            && !self.self_profile.blocking()
+            && chats::calls::modal_free(&self.model)
+            && !self.unseen(ctx)
+            && !self.settings.theme.streamer.on()
+            && chats::calls::input_allowed(ctx);
+        if allowed {
+            self.model.call_surface_active = true;
+        } else {
+            chats::calls::hide(&mut self.model);
+        }
+    }
+
     fn submit(&mut self, command: Command) {
+        if let Command::DeclineIncoming {
+            request,
+            ref intent,
+        } = command
+            && (!self.shared_history_route_allowed()
+                || self.self_profile.blocking()
+                || !chats::calls::modal_free(&self.model)
+                || self.settings.theme.streamer.on()
+                || !chats::calls::admits(&self.model, request, intent))
+        {
+            chats::calls::revoke(&mut self.model);
+            return;
+        }
         if matches!(
             &command,
             Command::OpenModeration { .. } | Command::RemoveBasicMember { .. }
@@ -2839,6 +2879,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.revoke_call_decline(ctx);
         self.diagnostics.begin_frame();
         self.sync_self_profile(ctx);
         if ctx.input(chats::message_link::left) {
@@ -2932,6 +2973,7 @@ impl eframe::App for App {
             self.account_key(ctx)
         };
         self.revoke_shared_history(ctx);
+        self.revoke_call_decline(ctx);
         self.poll(ctx);
         self.sync_self_profile(ctx);
         // Before anything of the new events is drawn.
@@ -3279,6 +3321,9 @@ impl eframe::App for App {
             self.model.line.begin_frame();
         }
         if chats {
+            // Re-evaluate the exact route before any action label reaches the
+            // skinned renderer or accessibility surface (photo/modal included).
+            self.revoke_call_decline(&ctx);
             let action = chats::render(
                 ui,
                 &mut self.model,
@@ -3403,6 +3448,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
         chats::reaction_picker::close_model(&mut self.model);
         chats::moderation::cancel(&mut self.model);
@@ -3430,6 +3476,8 @@ mod tests {
     use oblique_telegram::Network;
 
     mod account_keys;
+    #[cfg(feature = "lab")]
+    mod call_decline;
     mod chat_details;
     mod chat_removal;
     mod contacts;

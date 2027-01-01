@@ -7,6 +7,18 @@ mod account;
 mod actions;
 mod auth;
 mod authors;
+// Incoming decline is the only registered operation. Keep the separately
+// tested future call states/typed projections private until the native gate.
+#[allow(
+    dead_code,
+    reason = "outgoing/accept/media state is still independently test-only"
+)]
+mod call_control;
+// Typed shapes for accept/established are checked synthetically but not
+// permission to call or activate a native media/crypto backend.
+#[allow(dead_code, reason = "only incoming decline is registered")]
+#[path = "call_control/wire.rs"]
+mod call_control_wire;
 mod calls;
 mod channel_create;
 mod chats;
@@ -40,7 +52,7 @@ mod mute;
 mod mute_change;
 mod notify_defaults;
 mod pinned_state;
-pub use calls::IncomingCall;
+pub use calls::{DeclineConsent, DeclineIntent, DeclineOutcome, IncomingCall};
 pub use channel_create::{ChannelCreation, ChannelRefusal, MAX_CHANNEL_ABOUT, channel_about};
 pub use contacts::Contact;
 pub use content::{Extra, Head, Kind, Once, Who};
@@ -295,6 +307,11 @@ pub enum Command {
     /// Cancel this worker's pending login even when the command queue is full.
     /// Discard the temporary connection and wait for Offline before retrying.
     CancelLogin,
+    /// Explicit one-shot decline of the currently displayed ordinary voice request.
+    DeclineIncoming {
+        request: u64,
+        intent: DeclineIntent,
+    },
     /// Request one page in this folder. Each authorization starts new cursors.
     Dialogs {
         archived: bool,
@@ -714,6 +731,10 @@ pub enum Event {
     Qr(QrImage),
     /// Replace the transient notice. None clears it without implying a call outcome.
     IncomingCall(Option<IncomingCall>),
+    CallDeclined {
+        request: u64,
+        result: Result<DeclineOutcome, Failure>,
+    },
     /// The folder and completion flag belong to the request, including empty pages.
     Dialogs {
         archived: bool,
@@ -1720,6 +1741,7 @@ pub enum FailureScope {
     General,
     Action,
     Forward(u64),
+    CallDecline(u64),
     ForumTopics(forum_topics::PageKey),
     ForumHistory(forum_history::PageKey),
     MessageLink(u64),
@@ -1767,6 +1789,10 @@ impl FailureScope {
         match self {
             Self::General => Event::Failed(error),
             Self::Action => Event::ActionFailed(error),
+            Self::CallDecline(request) => Event::CallDeclined {
+                request,
+                result: Err(error),
+            },
             Self::Forward(request) => Event::Forwarded {
                 request,
                 outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
@@ -2044,6 +2070,7 @@ impl Event {
 impl Command {
     pub fn failure_scope(&self) -> FailureScope {
         match *self {
+            Self::DeclineIncoming { request, .. } => FailureScope::CallDecline(request),
             Self::Dialogs { archived } | Self::FolderPage { archived } => {
                 FailureScope::Dialogs(archived)
             }
@@ -2130,6 +2157,7 @@ impl Command {
 
     fn validate(&self) -> Result<(), Failure> {
         let valid = match self {
+            Self::DeclineIncoming { request, .. } => *request > 0,
             Self::RequestCode(phone) => {
                 let number = phone.strip_prefix('+').unwrap_or(phone);
                 (5..=15).contains(&number.len()) && number.as_bytes().iter().all(u8::is_ascii_digit)
