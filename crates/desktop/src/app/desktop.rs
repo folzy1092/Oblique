@@ -604,7 +604,9 @@ impl App {
                 .commands
                 .retain(|command| !matches!(command, Command::Typing(_)));
         }
+        let modal_covered = self.chat_modal_blocking();
         let ready = |command: &mut Command| match command {
+            Command::History { .. } | Command::Answered { .. } if modal_covered => false,
             Command::InviteToGroup { .. } | Command::Send { .. } => true,
             // A receipt says that the person has seen the chat.
             Command::Read { .. } | Command::Typing(_) => false,

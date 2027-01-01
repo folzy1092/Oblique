@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
+mod cloud_replace;
+
 /// The native draft codec removes just these peers and their cursors. This
 /// runs on a writer thread with the slot locked and must not reenter storage.
 pub type PruneDrafts = fn(u64, &[i64], &[u8]) -> Result<Zeroizing<Vec<u8>>, Error>;

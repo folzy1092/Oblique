@@ -30,6 +30,7 @@ pub(crate) use inline_buttons::{
 pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
+pub(crate) mod moderation;
 mod mute_menu;
 pub(crate) mod older;
 mod pending;
@@ -41,6 +42,7 @@ mod presence;
 pub(crate) use presence::plural;
 pub(crate) mod question;
 mod reaction_counts;
+pub(crate) mod reaction_picker;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
@@ -1222,6 +1224,9 @@ fn show_answered(
 }
 
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
+    if moderation::background_blocked(m) || m.reaction_picker.blocking() {
+        return;
+    }
     if m.group_unavailable(peer) {
         ui.centered_and_justified(|ui| {
             ui.colored_label(p.danger, "Доступ к сообщениям ограничен");
@@ -1267,6 +1272,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     } else {
         text_selection::Pane::Secondary
     };
+    let reaction_authority = (!p.streamer.on() && !privacy_lost(ui.ctx()))
+        .then(|| reaction_picker::Authority::current(m, peer))
+        .flatten();
     let quote_authority = text_selection::PaneAuthority::current(
         m,
         quote_pane,
@@ -1293,12 +1301,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     // Merely opening an authorized session, restoring its layout, or
     // focusing the window is not an interaction with either conversation.
+    // Context-menu opening and menu clicks are inspection, not reading.
+    // An ordinary primary history click or wheel gesture still activates it.
+    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut activate_history = t.passive
         && jump.is_none()
+        && !menu
         && ui.rect_contains_pointer(ui.available_rect_before_wrap())
         && ui.input(|i| {
             active_window(i)
-                && (i.pointer.any_pressed()
+                && (i.pointer.button_pressed(egui::PointerButton::Primary)
                     || i.events
                         .iter()
                         .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
@@ -1338,11 +1350,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut last = None;
     let mut reply = None;
     let mut quote_staged = false;
+    let mut reaction_target = None;
     let mut selection_owned = m.text_selection.gesture();
     let mut clicked = None;
     let mut press = None;
-    // Such a click only closes it.
-    let menu = egui::Popup::is_any_open(ui.ctx());
     let mut open_poll = None;
     let mut save = None;
     let mut forward_id = None;
@@ -1901,6 +1912,15 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     activate_history = false;
                     ui.close();
                 }
+                if ready && !hide.text && !hide.name
+                    && let Some(target) = reaction_authority.and_then(|a| a.row(t, message))
+                    && ui.button("Реакция…").clicked()
+                {
+                    reaction_target = Some(target);
+                    selection_owned = true;
+                    activate_history = false;
+                    ui.close();
+                }
                 // A reply can also be chosen while there is no connection. It is
                 // checked before the text goes out.
                 let may_reply = ready || waits == Some(Waits::Connection);
@@ -2126,6 +2146,14 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         ui.ctx().request_repaint();
     }
     let older = older::wanted(ui, t, &scroll, wheel);
+    if let Some(target) = reaction_target {
+        reaction_picker::begin(m, target, ui.ctx());
+        if m.reaction_picker.is_open() {
+            // The explicit action consumed this row; do not renew history or
+            // queue a read/typing action from what is now behind the picker.
+            return;
+        }
+    }
     if older {
         m.request_history(peer);
     }
@@ -2261,6 +2289,10 @@ fn pane(
     s: &mut Settings,
     wide: bool,
 ) -> Option<Route> {
+    if m.reaction_picker.blocking() {
+        // The first pane opened a modal in this same frame.
+        return None;
+    }
     let p = style.palette;
     let mut route = None;
     m.drawn[usize::from(secondary)] = Some(peer);
@@ -2954,6 +2986,7 @@ pub fn render(
     crate::paste_guard::confirm(ui.ctx(), m, split, p);
     forward::show(ui.ctx(), m, split, p);
     poll::show(ui.ctx(), m, split, p.streamer);
+    moderation::present(ui.ctx(), m, p.streamer);
     if shot::show(ui.ctx(), m, split, &mut s.theme.shot, p) {
         route = route.or(Some(Route::Save));
     }
@@ -2966,6 +2999,8 @@ pub fn render(
         || m.shot.is_some()
         || m.save_document.is_some()
         || m.poll.is_some()
+        || moderation::blocking(m)
+        || m.reaction_picker.blocking()
         || m.global_search.is_open()
         || m.guard.pending.is_some()
     {

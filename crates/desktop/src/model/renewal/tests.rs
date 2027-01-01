@@ -706,6 +706,7 @@ fn a_break_while_a_gap_is_read_anew_keeps_no_deleted_message() {
 #[test]
 fn a_poll_which_the_break_closes_says_so() {
     let mut s = stand(60);
+    s.m.ingest(s.m.scope, Reply::Owner(PeerId(5)));
     let row = s.t().rows.back_mut().unwrap();
     row.text_kind = TextKind::Poll;
     let id = row.id;

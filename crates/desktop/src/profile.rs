@@ -516,6 +516,7 @@ impl Local {
 
 #[cfg(test)]
 mod paired_drafts;
+pub(crate) mod self_edit_panel;
 
 #[cfg(test)]
 mod tests {

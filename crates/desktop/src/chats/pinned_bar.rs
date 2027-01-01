@@ -27,6 +27,8 @@ pub(crate) fn current_key(
         || model.forward.is_some()
         || model.shot.is_some()
         || model.poll.is_some()
+        || model.reaction_picker.blocking()
+        || super::moderation::blocking(model)
         || model.removal.is_some()
         || model.guard.pending.is_some()
     {

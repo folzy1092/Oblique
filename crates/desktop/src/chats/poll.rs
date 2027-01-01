@@ -11,6 +11,7 @@ static REQUEST: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct Panel {
     scope: Scope,
+    owner: i64,
     peer: PeerId,
     id: MessageId,
     ticket: Arc<()>,
@@ -27,6 +28,10 @@ impl Panel {
     fn current(&self, m: &Model) -> bool {
         self.scope == m.scope
             && m.auth == Auth::Authorized
+            && self.owner > 0
+            && m.owner_peer() == Some(PeerId(self.owner))
+            && !m.sync_delayed
+            && m.held.is_none()
             && (m.primary == Some(self.peer) || m.secondary == Some(self.peer))
             && may_copy(m, self.peer)
             && m.change.is_none()
@@ -55,6 +60,7 @@ impl Panel {
                 return;
             };
             if self.stale
+                || view.owner() != self.owner
                 || !view.can_edit()
                 || self.selection.is_empty() && !view.can_retract()
                 || view.quiz() && self.selection.len() != 1
@@ -71,6 +77,7 @@ impl Panel {
             Command::OpenPoll {
                 request,
                 scope: self.scope,
+                owner: self.owner,
                 peer: self.peer,
                 id: self.id,
                 ticket,
@@ -89,8 +96,15 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
     if let Some(waits) = m.waits_for(peer, id) {
         return m.not_yet(waits);
     }
+    let Some(owner) = m.owner_peer().filter(|peer| peer.0 > 0) else {
+        return m.warn("Дождитесь подтверждения текущего аккаунта.");
+    };
+    if m.sync_delayed {
+        return m.warn("Откройте опрос после восстановления синхронизации.");
+    }
     let mut panel = Panel {
         scope: m.scope,
+        owner: owner.0,
         peer,
         id,
         ticket: Arc::new(()),
@@ -112,8 +126,23 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
     m.poll = Some(panel);
 }
 
+fn retire(m: &mut Model) -> Option<Panel> {
+    let old = m.poll.take()?;
+    let ticket = Arc::downgrade(&old.ticket);
+    m.commands.retain(|cmd| match cmd {
+        Command::OpenPoll {
+            ticket: pending, ..
+        }
+        | Command::VotePoll {
+            ticket: pending, ..
+        } => !pending.ptr_eq(&ticket),
+        _ => true,
+    });
+    Some(old)
+}
+
 pub(crate) fn cancel(m: &mut Model) {
-    m.poll = None;
+    let _ = retire(m);
 }
 
 pub(crate) const VOTE_UNKNOWN: &str =
@@ -123,7 +152,7 @@ const CLOSED: &str = "Опрос закрыт: нет соединения. От
 /// The connection is being repaired, and a vote on its way has no answer.
 /// Returns what the person has to know about it.
 pub(crate) fn interrupt(m: &mut Model) -> Option<&'static str> {
-    let poll = m.poll.take()?;
+    let poll = retire(m)?;
     Some(if poll.voting && poll.pending.is_some() {
         VOTE_UNKNOWN
     } else {
@@ -169,23 +198,26 @@ pub(crate) fn row_changed(m: &mut Model, peer: PeerId, id: MessageId) {
 }
 pub(crate) fn finished(m: &mut Model, request: u64, result: Result<PollView, Failure>) {
     revoke(m);
-    let Some(p) = m.poll.as_mut() else { return };
+    let Some(p) = m.poll.as_ref() else { return };
     if p.pending != Some(request) {
         return;
     }
+    if result.as_ref().is_ok_and(|v| {
+        v.owner() != p.owner || v.scope() != p.scope || v.peer() != p.peer || v.message() != p.id
+    }) {
+        // A receipt for another owner/row cannot keep the old lease alive
+        // or refresh on behalf of this user's now-invalid displayed poll.
+        cancel(m);
+        return;
+    }
+    let p = m.poll.as_mut().unwrap();
     p.pending = None;
     match result {
-        Ok(v) if v.scope() == p.scope && v.peer() == p.peer && v.message() == p.id => {
+        Ok(v) => {
             p.selection = v.chosen().unwrap_or(&[]).to_vec();
             p.view = Some(v);
             p.stale = false;
             p.error = None;
-        }
-        Ok(_) => {
-            p.stale = true;
-            p.view = None;
-            p.selection.clear();
-            p.error = Some("Опрос изменился.");
         }
         Err(_) => {
             p.stale = true;
@@ -363,6 +395,7 @@ mod tests {
             generation: 3,
         });
         fixture::load(&mut m, 3, 10);
+        m.ingest(m.scope, Event::Owner(PeerId(5)));
         #[cfg(feature = "lab")]
         {
             m.offline_fixture = false;
@@ -397,13 +430,17 @@ mod tests {
             request,
             ref ticket,
             scope,
+            owner,
             peer,
             id,
         }) = m.commands.pop()
         else {
             panic!()
         };
-        assert_eq!((scope, peer, id), (m.scope, PeerId(1), MessageId(6)));
+        assert_eq!(
+            (scope, owner, peer, id),
+            (m.scope, 5, PeerId(1), MessageId(6))
+        );
         assert_eq!(ticket.strong_count(), 1);
         let stale = Scope {
             generation: 4,
@@ -507,5 +544,193 @@ mod tests {
             },
         );
         assert!(m.poll.is_none());
+    }
+
+    #[test]
+    fn only_a_current_known_owner_can_queue_poll_open() {
+        let mut m = model();
+        m.ingest(m.scope, Event::Owner(PeerId(0)));
+        begin(&mut m, PeerId(1), MessageId(6));
+        assert!(m.poll.is_none());
+        assert!(
+            !m.commands
+                .iter()
+                .any(|c| matches!(c, Command::OpenPoll { .. }))
+        );
+        m.ingest(m.scope, Event::Owner(PeerId(5)));
+        m.ingest(m.scope, Event::SyncDelayed(true));
+        begin(&mut m, PeerId(1), MessageId(6));
+        assert!(m.poll.is_none());
+        m.ingest(m.scope, Event::SyncDelayed(false));
+        begin(&mut m, PeerId(1), MessageId(6));
+        assert!(m.poll.is_some());
+        assert!(matches!(
+            m.commands.pop(),
+            Some(Command::OpenPoll { owner: 5, .. })
+        ));
+    }
+
+    #[cfg(feature = "lab")]
+    fn solved(m: &Model, owner: i64) -> PollView {
+        let view = PollView::lab_solved_quiz(m.scope, owner, PeerId(1), MessageId(6));
+        assert!(!view.can_edit() && !view.can_retract());
+        view
+    }
+
+    #[cfg(feature = "lab")]
+    fn paint(m: &mut Model, ctx: &egui::Context) -> String {
+        fn collect(shape: &egui::epaint::Shape, painted: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    painted.push_str(t.galley.text());
+                    painted.push('\n');
+                }
+                egui::epaint::Shape::Vec(items) => {
+                    for shape in items {
+                        collect(shape, painted);
+                    }
+                }
+                _ => (),
+            }
+        }
+        let mut painted = String::new();
+        // Let the native modal settle and inspect actual text shapes, not a
+        // separately fabricated projection that might survive revocation.
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(700., 500.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| show(ui.ctx(), m, false, crate::streamer::Streamer::from(0)),
+            );
+            for shape in &out.shapes {
+                collect(&shape.shape, &mut painted);
+            }
+            out.textures_delta.clear();
+        }
+        painted
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn solved_quiz_is_erased_on_owner_or_order_loss_and_never_resurrected_by_late_result() {
+        for owner_changed in [false, true] {
+            let mut m = model();
+            let ctx = egui::Context::default();
+            let scope = m.scope;
+            begin(&mut m, PeerId(1), MessageId(6));
+            let Some(Command::OpenPoll { request, .. }) = m.commands.pop() else {
+                panic!("initial open")
+            };
+            let view = solved(&m, 5);
+            m.ingest(
+                scope,
+                Event::PollViewed {
+                    request,
+                    result: Ok(view),
+                },
+            );
+            let before = paint(&mut m, &ctx);
+            assert!(
+                before.contains("Синтетическое объяснение") && before.contains("Правильный ответ"),
+                "{before}"
+            );
+
+            // While the displayed answer is open, a refresh has been queued.
+            let (panel, commands) = (&mut m.poll, &mut m.commands);
+            panel.as_mut().unwrap().request(commands, false);
+            let Some(Command::OpenPoll {
+                request: old_request,
+                ticket,
+                ..
+            }) = m.commands.last()
+            else {
+                panic!("refresh")
+            };
+            let (old_request, ticket) = (*old_request, ticket.clone());
+            assert_eq!(ticket.strong_count(), 1);
+            let old = solved(&m, 5);
+            if owner_changed {
+                m.ingest(scope, Event::Owner(PeerId(9)));
+            } else {
+                m.ingest(scope, Event::SyncDelayed(true));
+            }
+            // Ingest itself retires the modal and queued capability, before
+            // any later event in the same frame can show the old solution.
+            assert!(m.poll.is_none() && ticket.strong_count() == 0);
+            assert!(!m.commands.iter().any(
+                |c| matches!(c, Command::OpenPoll { request, .. } if *request == old_request)
+            ));
+            let after = paint(&mut m, &ctx);
+            assert!(
+                !after.contains("Синтетическое объяснение") && !after.contains("Правильный ответ")
+            );
+            if !owner_changed {
+                m.ingest(scope, Event::SyncDelayed(false));
+            }
+            begin(&mut m, PeerId(1), MessageId(6));
+            let Some(Command::OpenPoll {
+                request: fresh,
+                owner,
+                ..
+            }) = m.commands.pop()
+            else {
+                panic!("fresh open")
+            };
+            assert_eq!(owner, if owner_changed { 9 } else { 5 });
+            assert_ne!(fresh, old_request);
+            m.ingest(
+                scope,
+                Event::PollViewed {
+                    request: old_request,
+                    result: Ok(old),
+                },
+            );
+            assert!(
+                m.poll
+                    .as_ref()
+                    .is_some_and(|p| p.pending == Some(fresh) && p.view.is_none())
+            );
+            assert!(!paint(&mut m, &ctx).contains("Синтетическое объяснение"));
+
+            let current = solved(&m, owner);
+            m.ingest(
+                scope,
+                Event::PollViewed {
+                    request: fresh,
+                    result: Ok(current),
+                },
+            );
+            assert!(paint(&mut m, &ctx).contains("Синтетическое объяснение"));
+        }
+    }
+
+    #[cfg(feature = "lab")]
+    #[test]
+    fn even_a_matching_request_number_cannot_admit_another_owners_solution() {
+        let mut m = model();
+        begin(&mut m, PeerId(1), MessageId(6));
+        let Some(Command::OpenPoll {
+            request,
+            ref ticket,
+            ..
+        }) = m.commands.pop()
+        else {
+            panic!("open")
+        };
+        let wrong = solved(&m, 9);
+        m.ingest(
+            m.scope,
+            Event::PollViewed {
+                request,
+                result: Ok(wrong),
+            },
+        );
+        assert!(m.poll.is_none() && ticket.strong_count() == 0);
     }
 }

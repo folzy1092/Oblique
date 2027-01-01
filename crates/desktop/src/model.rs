@@ -430,6 +430,11 @@ pub struct Model {
     pub message_link: Option<crate::chats::message_link::PendingLink>,
     pub shot: Option<crate::chats::shot::Shot>,
     pub poll: Option<crate::chats::poll::Panel>,
+    pub(crate) moderation: Option<crate::chats::moderation::Panel>,
+    pub(crate) moderation_wanted: Option<PeerId>,
+    pub(crate) moderation_width: f32,
+    pub(crate) moderation_source: Option<oblique_telegram::moderation::Target>,
+    pub(crate) moderation_covered: bool,
     pub(crate) removal: Option<crate::chats::removal::Removal>,
     pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
     pub(crate) deletion: Option<crate::chats::deletion::Deletion>,
@@ -489,6 +494,7 @@ pub struct Model {
     pub(crate) global_search: global_search::Search,
     pub(crate) pinned_bars: crate::chats::pinned_bar::Bars,
     pub(crate) text_selection: crate::chats::text_selection::State,
+    pub(crate) reaction_picker: crate::chats::reaction_picker::Picker,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -559,6 +565,11 @@ impl Model {
             message_link: None,
             shot: None,
             poll: None,
+            moderation: None,
+            moderation_wanted: None,
+            moderation_width: 0.,
+            moderation_source: None,
+            moderation_covered: false,
             removal: None,
             removal_doubts: vec![],
             deletion: None,
@@ -600,6 +611,7 @@ impl Model {
             global_search: Default::default(),
             pinned_bars: Default::default(),
             text_selection: Default::default(),
+            reaction_picker: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -1520,6 +1532,19 @@ impl Model {
             self.made_up(peer);
         }
     }
+    pub(crate) fn discard_hidden_chat_reads(&mut self) {
+        self.commands.retain(|c| {
+            if let Command::Read { peer, request, .. } = c {
+                if self.reads.get(peer).is_some_and(|r| r.request == *request) {
+                    self.reads.remove(peer);
+                }
+                false
+            } else {
+                !matches!(c, Command::Typing(_))
+            }
+        });
+        self.typing.clear();
+    }
     pub fn read_failed(&self, peer: PeerId) -> bool {
         self.reads.get(&peer).is_some_and(|r| r.failed)
             && self.dialog(peer).is_some_and(|d| d.unread > 0)
@@ -1806,6 +1831,7 @@ impl Model {
         self.text_selection.before_event(&event);
         self.folders.recount();
         crate::chats::forum_topics::before_event(self, &event);
+        crate::chats::reaction_picker::before_event(self, &event);
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
@@ -1837,8 +1863,53 @@ impl Model {
             }
             _ => (),
         }
+        if let Event::Dialogs { dialogs, .. } = &event {
+            crate::chats::moderation::dialogs(self, dialogs);
+        }
+        match &event {
+            Event::Auth(auth) if *auth != Auth::Authorized => {
+                crate::chats::moderation::cancel(self)
+            }
+            Event::Qr(_) | Event::Repairing | Event::SyncDelayed(true) => {
+                crate::chats::moderation::cancel(self)
+            }
+            Event::HistoryReset { peer } => crate::chats::moderation::changed(self, *peer),
+            Event::Groups(changes) => {
+                for (peer, _) in changes {
+                    crate::chats::moderation::changed(self, Some(*peer));
+                }
+            }
+            Event::Sharing(changes) => {
+                for (peer, _) in changes {
+                    crate::chats::moderation::changed(self, Some(*peer));
+                }
+            }
+            _ => (),
+        }
         self.global_search.follow(&event);
         match event {
+            Event::ReactionOpened {
+                request,
+                peer,
+                id,
+                result,
+            } => {
+                crate::chats::reaction_picker::opened(self, request, peer, id, result);
+            }
+            Event::Reacted {
+                request,
+                peer,
+                id,
+                result,
+            } => {
+                crate::chats::reaction_picker::finished(self, request, peer, id, result);
+            }
+            Event::ModerationViewed { request, result } => {
+                crate::chats::moderation::viewed(self, request, result)
+            }
+            Event::ModerationRemoved { request, result } => {
+                crate::chats::moderation::removed(self, request, result)
+            }
             Event::PollViewed { request, result } => {
                 crate::chats::poll::finished(self, request, result)
             }
@@ -2240,6 +2311,10 @@ impl Model {
                 self.reader
                     .read(archived, self.pages[usize::from(archived)]);
             }
+            // The profile form is a separate host-owned, non-persistent modal.
+            Event::SelfProfileIdentityUnavailable
+            | Event::SelfProfileRead { .. }
+            | Event::SelfProfileSaved { .. } => (),
             Event::Owner(peer) => {
                 self.notify_defaults.owner = Some(peer);
                 self.folders.dirty |= self.folders.custom(self.scope);
@@ -2696,6 +2771,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
+        crate::chats::moderation::revoke(self);
         crate::chats::question::revoke(self);
     }
 }

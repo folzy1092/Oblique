@@ -3,7 +3,7 @@
 //! 4c0445b1, core/src/chats.rs get_poll/send_vote (MIT, Timon2306).
 //! Independent implementation; never expose voter identities or auto-retry.
 use crate::{
-    Failure, MessageId, PeerId, Scope, chats, documents,
+    Failure, MessageId, PeerId, Scope, chats,
     poll_state::{Access, Mode, Observation, OptionId, PollKey, PollKind, PollState, Revoting},
     wire::Wire,
 };
@@ -29,6 +29,7 @@ fn blocked(key: FenceKey) -> bool {
 struct Lease {
     key: FenceKey,
     token: Arc<()>,
+    dispatched: bool,
 }
 impl Lease {
     fn reserve(key: FenceKey) -> Result<Self, Failure> {
@@ -38,11 +39,13 @@ impl Lease {
         }
         let token = Arc::new(());
         v.insert(key, token.clone());
-        Ok(Self { key, token })
+        Ok(Self {
+            key,
+            token,
+            dispatched: false,
+        })
     }
-    // Deliberately no Drop release: cancellation/disconnect/worker replacement
-    // are not causal terminal proof; unresolved entries survive in this process.
-    fn terminal(self) {
+    fn release(&self) {
         if let Ok(mut v) = fences().lock()
             && v.get(&self.key)
                 .is_some_and(|p| Arc::ptr_eq(p, &self.token))
@@ -50,6 +53,48 @@ impl Lease {
             v.remove(&self.key);
         }
     }
+    fn terminal(self) {
+        self.release();
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Cancellation before dispatch is proof that this permit never wrote.
+        // Cancellation after dispatch is not terminal proof.
+        if !self.dispatched {
+            self.release();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reserved_for_test(owner: i64, poll: i64) -> bool {
+    fences().lock().unwrap().contains_key(&(owner, poll))
+}
+
+// The current-thread synthetic account can arrange a real ticket revocation
+// at the exact reserve boundary without relying on Tokio yield scheduling.
+#[cfg(test)]
+type ReserveHook = (FenceKey, Box<dyn FnOnce()>);
+#[cfg(test)]
+thread_local! {
+    static RESERVE_HOOK: std::cell::RefCell<Option<ReserveHook>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn on_reserve_for_test(owner: i64, poll: i64, hook: impl FnOnce() + 'static) {
+    RESERVE_HOOK.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(((owner, poll), Box::new(hook)));
+    });
+}
+#[cfg(test)]
+fn after_reserve_for_test(key: FenceKey) {
+    RESERVE_HOOK.with(|slot| {
+        if slot.borrow().as_ref().is_some_and(|(k, _)| *k == key) {
+            let (_, hook) = slot.borrow_mut().take().unwrap();
+            hook();
+        }
+    });
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -89,6 +134,20 @@ impl PollView {
     pub fn scope(&self) -> Scope {
         self.scope
     }
+    pub(crate) fn delivery_current(
+        &self,
+        wire: &Wire,
+        scope: Scope,
+        ticket: &Weak<()>,
+    ) -> Result<(), Failure> {
+        if self.scope != scope {
+            return Err(Failure::Stale);
+        }
+        current(wire, self.owner, ticket)
+    }
+    pub fn owner(&self) -> i64 {
+        self.owner
+    }
     pub fn peer(&self) -> PeerId {
         self.peer
     }
@@ -118,6 +177,43 @@ impl PollView {
     }
     pub fn explanation(&self) -> Option<&str> {
         self.explanation.as_deref()
+    }
+    /// Synthetic display-only settled view for native lab visibility tests.
+    /// Closed and explicitly non-dispatchable: it cannot authorize a vote.
+    #[cfg(feature = "lab")]
+    pub fn lab_solved_quiz(scope: Scope, owner: i64, peer: PeerId, message: MessageId) -> Self {
+        Self {
+            scope,
+            owner,
+            peer,
+            message,
+            poll: 71199,
+            question: "Синтетический вопрос".into(),
+            choices: vec![
+                Choice {
+                    id: OptionId::new(&[1]).unwrap(),
+                    text: "Первый ответ".into(),
+                    voters: Some(2),
+                },
+                Choice {
+                    id: OptionId::new(&[2]).unwrap(),
+                    text: "Второй ответ".into(),
+                    voters: Some(1),
+                },
+            ],
+            chosen: Some(vec![1]),
+            multiple: false,
+            quiz: true,
+            public_votes: false,
+            revote: false,
+            closed: true,
+            server_closed: true,
+            hidden_results: false,
+            total: Some(3),
+            correct: Some(0),
+            explanation: Some("Синтетическое объяснение".into()),
+            uncertain: true,
+        }
     }
     pub fn can_retract(&self) -> bool {
         !self.quiz && self.can_edit() && self.chosen.as_ref().is_some_and(|c| !c.is_empty())
@@ -474,26 +570,84 @@ fn results(view: &mut PollView, value: &e::PollResults) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn active(wire: &Wire, ticket: &Weak<()>) -> Result<(), Failure> {
-    tokio::task::yield_now().await;
-    if ticket.strong_count() == 0 || !wire.mutation_clear() {
-        Err(Failure::Stale)
-    } else {
-        Ok(())
+fn current(wire: &Wire, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
+    if owner <= 0
+        || wire.session.owner()? != Some(owner)
+        || ticket.strong_count() == 0
+        || !wire.mutation_clear()
+    {
+        return Err(Failure::Stale);
     }
+    Ok(())
+}
+
+async fn active(wire: &Wire, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
+    tokio::task::yield_now().await;
+    current(wire, owner, ticket)
+}
+
+/// Poll-scoped equivalent of the direct document permission check, with
+/// expected-owner and ordered recovery gates before/after each awaited read.
+/// Do not learn private-chat sharing facts from another owner's answer.
+async fn direct_rights(
+    wire: &Wire,
+    peer: PeerId,
+    owner: i64,
+    ticket: &Weak<()>,
+) -> Result<(), Failure> {
+    active(wire, owner, ticket).await?;
+    if peer.0 <= 0 {
+        return Err(Failure::Denied);
+    }
+    let input = chats::resolve(wire, peer).await?;
+    active(wire, owner, ticket).await?;
+    let e::users::UserFull::Full(full) = wire
+        .checked(&f::users::GetFullUser { id: input.into() })
+        .await?;
+    active(wire, owner, ticket).await?;
+    let e::UserFull::Full(info) = full.full_user;
+    let e::PeerSettings::Settings(settings) = &info.settings;
+    let mut users = full.users.iter().filter(|u| u.id() == peer.0);
+    let Some(e::User::User(user)) = users.next() else {
+        return Err(Failure::Denied);
+    };
+    if full.users.len() > 10_000 || users.next().is_some() || info.id != peer.0 {
+        return Err(Failure::Denied);
+    }
+    if !user.min {
+        wire.sharing.full(&info);
+    }
+    if user.min
+        || user.bot
+        || user.deleted
+        || user.restricted
+        || user.restriction_reason.is_some()
+        || user.is_self != (peer.0 == owner)
+        || info.blocked
+        || info.noforwards_my_enabled
+        || info.noforwards_peer_enabled
+        || info.ttl_period.is_some()
+        || info.send_paid_messages_stars.is_some()
+        || user.send_paid_messages_stars.is_some()
+        || settings.charge_paid_message_stars.is_some()
+    {
+        return Err(Failure::Denied);
+    }
+    current(wire, owner, ticket)
 }
 
 async fn rights(wire: &Wire, peer: PeerId, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
-    active(wire, ticket).await?;
-    if wire.session.owner()? != Some(owner) || !ordinary_peer(peer) {
+    active(wire, owner, ticket).await?;
+    if !ordinary_peer(peer) {
         return Err(Failure::Denied);
     }
     if peer.0 > 0 {
-        documents::check_direct(wire, peer, owner).await?;
+        direct_rights(wire, peer, owner, ticket).await?;
     } else {
         let chat_id = -peer.0;
         let e::messages::ChatFull::Full(full) =
             wire.checked(&f::messages::GetFullChat { chat_id }).await?;
+        active(wire, owner, ticket).await?;
         let e::ChatFull::Full(info) = full.full_chat else {
             return Err(Failure::Denied);
         };
@@ -534,11 +688,7 @@ async fn rights(wire: &Wire, peer: PeerId, owner: i64, ticket: &Weak<()>) -> Res
             return Err(Failure::Denied);
         }
     }
-    active(wire, ticket).await?;
-    if wire.session.owner()? != Some(owner) {
-        return Err(Failure::Stale);
-    }
-    Ok(())
+    active(wire, owner, ticket).await
 }
 
 fn poll_update<'a>(
@@ -581,19 +731,20 @@ fn poll_update<'a>(
 
 async fn load(
     wire: &Wire,
+    owner: i64,
     scope: Scope,
     peer: PeerId,
     id: MessageId,
     ticket: &Weak<()>,
 ) -> Result<PollView, Failure> {
-    let owner = wire.session.owner()?.ok_or(Failure::Identity)?;
+    current(wire, owner, ticket)?;
     rights(wire, peer, owner, ticket).await?;
     let raw = wire
         .checked(&f::messages::GetMessages {
             id: vec![t::InputMessageId { id: id.0 }.into()],
         })
         .await?;
-    active(wire, ticket).await?;
+    active(wire, owner, ticket).await?;
     let rows = match raw {
         e::messages::Messages::Messages(m) => m.messages,
         e::messages::Messages::Slice(m) => m.messages,
@@ -609,8 +760,9 @@ async fn load(
             && view.correct.is_none()
             && (view.server_closed || view.chosen.as_ref().is_some_and(|c| !c.is_empty()))
     {
+        active(wire, owner, ticket).await?;
         let input = chats::resolve(wire, peer).await?;
-        active(wire, ticket).await?;
+        active(wire, owner, ticket).await?;
         let update = wire
             .checked(&f::messages::GetPollResults {
                 peer: input.into(),
@@ -618,23 +770,28 @@ async fn load(
                 poll_hash: 0,
             })
             .await?;
-        active(wire, ticket).await?;
+        active(wire, owner, ticket).await?;
         if let Some(u) = poll_update(&update, &view)? {
             results(&mut view, &u.results)?;
         }
     }
     rights(wire, peer, owner, ticket).await?;
+    view.delivery_current(wire, scope, ticket)?;
     Ok(view)
 }
 
 pub(crate) async fn open(
     wire: &Wire,
+    owner: i64,
     scope: Scope,
     peer: PeerId,
     id: MessageId,
     ticket: &Weak<()>,
 ) -> Result<PollView, Failure> {
-    load(wire, scope, peer, id, ticket).await
+    // The UI's known owner is not authorization. An old open request cannot
+    // read a newly authorized account's poll before an Owner event reaches it.
+    current(wire, owner, ticket)?;
+    load(wire, owner, scope, peer, id, ticket).await
 }
 
 pub(crate) async fn vote(
@@ -643,11 +800,13 @@ pub(crate) async fn vote(
     indices: &[usize],
     ticket: &Weak<()>,
 ) -> Result<PollView, Failure> {
+    current(wire, displayed.owner, ticket)?;
     if !displayed.valid_selection(indices) || blocked((displayed.owner, displayed.poll)) {
         return Err(Failure::Denied);
     }
     let mut fresh = load(
         wire,
+        displayed.owner,
         displayed.scope,
         displayed.peer,
         displayed.message,
@@ -676,29 +835,29 @@ pub(crate) async fn vote(
         state.request_vote()
     }
     .map_err(|_| Failure::Denied)?;
+    active(wire, fresh.owner, ticket).await?;
     let input = chats::resolve(wire, fresh.peer).await?;
     // The final rights proof follows peer resolution, not the earlier read.
-    // No further await between its terminal scope/ticket check and dispatch.
     rights(wire, fresh.peer, fresh.owner, ticket).await?;
-    if wire.session.owner()? != Some(fresh.owner) {
-        return Err(Failure::Stale);
-    }
-    let lease = Lease::reserve((fresh.owner, fresh.poll))?;
-    if state.take_dispatch(&intent).is_err() {
-        lease.terminal();
-        return Err(Failure::Stale);
-    }
-    let response = wire
-        .checked(&f::messages::SendVote {
-            peer: input.into(),
-            msg_id: fresh.message.0,
-            options: intent
-                .options()
-                .iter()
-                .map(|o| o.bytes().to_vec())
-                .collect(),
-        })
-        .await;
+    let request = f::messages::SendVote {
+        peer: input.into(),
+        msg_id: fresh.message.0,
+        options: intent
+            .options()
+            .iter()
+            .map(|o| o.bytes().to_vec())
+            .collect(),
+    };
+    let mut lease = Lease::reserve((fresh.owner, fresh.poll))?;
+    #[cfg(test)]
+    after_reserve_for_test((fresh.owner, fresh.poll));
+    // Reserve may block. Let an already-issued cancellation settle first.
+    // Drop releases an undispatched lease even when this future is cancelled.
+    tokio::task::yield_now().await;
+    current(wire, fresh.owner, ticket)?;
+    state.take_dispatch(&intent).map_err(|_| Failure::Stale)?;
+    lease.dispatched = true;
+    let response = wire.checked(&request).await;
     let response = match response {
         Ok(r) => r,
         Err(error) => {
@@ -707,13 +866,22 @@ pub(crate) async fn vote(
             return Err(error);
         }
     };
+    current(wire, fresh.owner, ticket)?;
     if fresh.quiz {
         // A quiz has one explicit answer. A generic success or a deficient
         // update cannot make another attempt safe. Re-read the exact message
         // and any needed full poll data under fresh permissions. On ambiguous
         // failure keep the existing process-wide dispatch fence.
         let _ = poll_update(&response, &fresh)?;
-        let mut verified = load(wire, fresh.scope, fresh.peer, fresh.message, ticket).await?;
+        let mut verified = load(
+            wire,
+            fresh.owner,
+            fresh.scope,
+            fresh.peer,
+            fresh.message,
+            ticket,
+        )
+        .await?;
         if !fresh.same_definition(&verified) || verified.chosen.as_deref() != Some(indices) {
             return Err(Failure::Unconfirmed);
         }
