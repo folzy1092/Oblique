@@ -556,3 +556,44 @@ async fn reaction_shown_history_alone_or_wrong_foreground_lease_has_no_rpc() {
         ));
     }
 }
+
+#[tokio::test]
+async fn reaction_queued_write_after_foreground_revoke_cannot_dispatch() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(
+        &a,
+        scripted(vec![
+            (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(rows())),
+            (
+                f::users::GetFullUser::CONSTRUCTOR_ID,
+                Ok(documents::full(false)),
+            ),
+            (f::messages::GetMessages::CONSTRUCTOR_ID, Ok(rows())),
+            (
+                f::users::GetFullUser::CONSTRUCTOR_ID,
+                Ok(documents::full(false)),
+            ),
+        ]),
+    )
+    .await;
+    ready(&mut c, &mut events).await;
+    let lease = foreground(&c);
+    c.command(inspect(&lease, 2)).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::ReactionOpened { result: Ok(_), .. })
+    ));
+    let queued = react(&lease, 3);
+    // Focus/streamer/route loss is observed immediately, regardless of FIFO
+    // order of queued user actions and even if an old strong owner survives.
+    c.account.reaction_view.set(scope(), None);
+    c.command(queued).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::Reacted {
+            result: Err(Failure::Stale),
+            ..
+        })
+    ));
+    assert!(events.try_recv().is_err());
+}

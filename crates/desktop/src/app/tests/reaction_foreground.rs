@@ -60,7 +60,13 @@ fn reaction_modal_keeps_only_its_foreground_row_across_actual_app_frames() {
         .ingest(scope, tg::Event::Owner(tg::PeerId(99)));
     lab.app.go(Page::Chats);
     lab.app.model.notice = None;
-    let peer = lab.app.model.primary.unwrap();
+    let primary = lab.app.model.primary.unwrap();
+    let peer = tg::PeerId(2);
+    lab.viewport = vec2(1650., 960.);
+    lab.app.model.split_pick = true;
+    lab.app.model.open(peer);
+    crate::model::fixture::populate(&mut lab.app.model, peer, 5);
+    lab.app.model.timelines.get_mut(&primary).unwrap().passive = true;
     let timeline = lab.app.model.timelines.get_mut(&peer).unwrap();
     timeline.passive = true;
     let row = timeline.rows.back_mut().unwrap();
@@ -68,15 +74,12 @@ fn reaction_modal_keeps_only_its_foreground_row_across_actual_app_frames() {
     let id = row.id;
     lab.app.model.commands.clear();
     let p = position(&mut lab, "Foreground reaction fixture");
-    assert!(
-        lab.app
-            .client
-            .as_ref()
-            .unwrap()
-            .shown()
-            .contains(&Some(peer))
+    assert_eq!(
+        lab.app.client.as_ref().unwrap().shown(),
+        [Some(primary), Some(peer)]
     );
-    let before = lab.app.model.dialog(peer).unwrap().read_inbox_max_id;
+    let read_through = |m: &Model| [primary, peer].map(|p| m.dialog(p).unwrap().read_inbox_max_id);
+    let before = read_through(&lab.app.model);
     click(&mut lab, p, PointerButton::Secondary);
     let menu = position(&mut lab, "Реакция…");
     click(&mut lab, menu, PointerButton::Primary);
@@ -92,11 +95,10 @@ fn reaction_modal_keeps_only_its_foreground_row_across_actual_app_frames() {
                 .remaining(peer, Instant::now())
                 .is_none()
         );
-        assert_eq!(
-            lab.app.model.dialog(peer).unwrap().read_inbox_max_id,
-            before
-        );
-        assert!(lab.app.model.timelines[&peer].passive);
+        assert_eq!(read_through(&lab.app.model), before);
+        for p in [primary, peer] {
+            assert!(lab.app.model.timelines[&p].passive);
+        }
     }
     lab.draw_input(RawInput {
         focused: false,
