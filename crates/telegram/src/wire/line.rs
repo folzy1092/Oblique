@@ -2,9 +2,7 @@
 //! A connection to one data centre which is not the one of the account. It has
 //! a pool of its own: a pool does nothing else while it connects, and a panic
 //! in one connection ends all of them.
-use super::{
-    Call, Courier, Failure, RPC_TIMEOUT, Reply, RpcFailure, Way, decode, failure, params,
-};
+use super::{Call, Courier, Failure, RPC_TIMEOUT, Reply, RpcFailure, Way, decode, failure, params};
 use grammers_client::{
     InvocationError, SenderPool,
     sender::SenderPoolHandle,

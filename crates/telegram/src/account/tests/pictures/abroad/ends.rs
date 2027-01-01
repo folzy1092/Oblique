@@ -252,9 +252,7 @@ async fn no_authorization_is_lost_when_home_breaks() {
         assert!(w.picture().await.1.is_ok());
     };
     visit_with(&Default::default(), &town, home, ui).await;
-    let all = [
-        Open, Ping, Export, Import, Closed, Open, Ping, File, Closed,
-    ];
+    let all = [Open, Ping, Export, Import, Closed, Open, Ping, File, Closed];
     assert_eq!(town.did(4), all);
 }
 

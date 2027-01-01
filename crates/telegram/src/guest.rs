@@ -44,6 +44,8 @@ const PAUSES: [Duration; 4] = [
     Duration::from_secs(120),
     Duration::from_secs(600),
 ];
+/// So many of them in a row can mean the line of the person, see `pause`.
+const DOUBTFUL: usize = 3;
 /// After an answer which nobody can read, such as "too many connections".
 const GARBLED: Duration = Duration::from_secs(120);
 const REFUSED: Duration = Duration::from_secs(600);
@@ -485,11 +487,12 @@ impl Guests {
     }
 
     fn pause(&self, courier: &Courier, dc: i32, begun: Instant) {
-        // Without an answer from home it can be the line of the person.
+        // Without an answer from home it can be the line of the person. But a
+        // quiet account asks nothing there, and a refusal can come at once.
         let alive = courier.home().is_some_and(|(at, _)| at >= begun);
         self.know(dc, |known| {
             let mut pause = PAUSES[known.lost.min(PAUSES.len() - 1)];
-            if !alive {
+            if !alive && known.lost < DOUBTFUL {
                 pause = pause.min(PAUSES[1]);
             }
             known.lost += 1;

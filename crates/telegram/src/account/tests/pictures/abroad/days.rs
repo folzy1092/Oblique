@@ -208,21 +208,31 @@ async fn a_silent_data_centre_is_asked_less_and_less() {
     assert_eq!(town.count(4, Ping), 0);
 }
 
-/// Without a word from home it can be the line of the person.
+/// Without a word from home it can be the line of the person, but not for ever:
+/// a quiet account asks nothing there, and a refusal leaves it no time.
 #[tokio::test(start_paused = true)]
 async fn a_broken_line_is_no_dead_data_centre() {
-    let town = Town::new(|_, did, before| (did == Open && before < 8).then(never).flatten());
-    let guest = Guest::new(&Default::default(), &town).await;
-    guest.home().await;
-    let mut pauses = Vec::new();
-    while let Some(rest) = guest.load(4).await {
-        pauses.push(rest);
-        pass(rest).await;
+    let refused = || fails(Failure::Offline);
+    for (answer, busy) in [(never as fn() -> Option<Answer>, false), (refused, true)] {
+        let town = Town::new(move |_, did, before| {
+            let fails = did == Open && before < 6 || did == Ping && before == 1;
+            fails.then(answer).flatten()
+        });
+        let guest = Guest::new(&Default::default(), &town).await;
+        guest.home().await;
+        let mut pauses = Vec::new();
+        while let Some(rest) = guest.load(4).await {
+            pauses.push(rest);
+            if busy {
+                guest.home().await;
+            }
+            pass(rest).await;
+        }
+        assert_eq!(pauses, [5, 30, 30, 600, 600, 600]);
+        // A good answer has ended the row.
+        pass(60).await;
+        assert_eq!(guest.load(4).await, Some(5));
     }
-    assert_eq!(pauses, [5, 30, 30, 30, 30, 30, 30, 30]);
-    // A good answer ends the row.
-    pass(60).await;
-    assert_eq!(guest.load(4).await, None);
 }
 
 /// A slow line shows itself in the last answer of home.
