@@ -567,6 +567,16 @@ async fn live_topic_edit_and_create_revoke_only_loaded_forum_without_rpc() {
                 Ok(Event::ForumTopicsInvalidated(PEER))
             ));
         }
+        // Ordinary service-message projection is retained for both loaded and
+        // unloaded peers; only the additional forum invalidation is scoped.
+        let expected_peer = crate::chats::peer_id(&peer(id)).unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Message(row)) if row.peer == expected_peer
+                && row.id == MessageId(pts)
+                && row.text.is_empty()
+                && matches!(row.extra.kind, crate::Kind::Service(_))
+        ));
         assert!(events.try_recv().is_err());
         assert!(c.groups.eligible_forum(PEER).is_some());
         assert_eq!(
