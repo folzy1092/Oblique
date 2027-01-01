@@ -132,6 +132,32 @@ async fn nobody_else_is_signed_out_if_home_refuses() {
     assert!(records(&vault)[0]);
 }
 
+/// The sign-out has stopped its picture, and the person has gone on.
+#[tokio::test(start_paused = true)]
+async fn a_refused_sign_out_leaves_no_half_open_connection() {
+    for step in [Open, Ping, Import, File] {
+        let town = Town::new(move |_, did, _| {
+            let slow = step == Open && did == Open;
+            slow.then(|| (2000, Ok(Vec::new())))
+        });
+        *town.slow.lock().unwrap() = Some((step, 2000));
+        let seen = town.clone();
+        let home = |call: &[u8]| (method(call) == LOG_OUT).then(|| fails(Failure::FloodWait(60)));
+        let ui = async move |w: &mut Window| {
+            w.want(&[far(1, 4)]);
+            w.rest(1).await;
+            assert_eq!(seen.did(4).last(), Some(&step));
+            w.submit(Command::Logout);
+            w.rest(0).await;
+            w.want(&[]);
+            w.rest(60).await;
+            assert_eq!(seen.lines().0, 0, "{step:?}");
+        };
+        let home = move |call: &[u8]| home(call).flatten();
+        visit_with(&Default::default(), &town, home, ui).await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_broken_disk_or_a_wait_elsewhere_does_not_stop_the_sign_out() {
     for stuck in [Record::Session, Record::Outbox] {

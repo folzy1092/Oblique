@@ -425,7 +425,11 @@ impl Account {
                         // home demands a wait, the next round goes on.
                         lane.attach(None);
                         let result = connection.logout(&guests).await;
-                        if !matches!(result, Err(Failure::FloodWait(_))) {
+                        if matches!(result, Err(Failure::FloodWait(_))) {
+                            // One can be half open, and without a picture
+                            // nobody would close it.
+                            guests.attach(None);
+                        } else {
                             live = None;
                             self.tell(Link::Idle);
                             self.emit(Event::Auth(Auth::Offline)).await?;
