@@ -450,7 +450,7 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
         .flatten()
         .find(|&peer| focused(composer_id(scope, peer)) || focused(search_id(scope, peer)));
     // A row of the list or a found message can have led to the second chat.
-    let found = m.global_search.chosen.map(|(peer, _)| peer);
+    let found = m.global_search.led;
     let led = |peer: &PeerId| found == Some(*peer) || focused(row_id(scope, *peer));
     let active = editor.or(m.secondary.filter(led)).or(m.primary);
     match action {

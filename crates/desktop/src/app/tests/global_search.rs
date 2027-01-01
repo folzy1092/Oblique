@@ -678,6 +678,49 @@ fn a_result_opens_where_it_can_be_seen() {
     }
 }
 
+/// Where the key for a search inside of a chat leads to.
+fn searched_chat(lab: &mut Lab) -> Option<PeerId> {
+    press(lab, Key::F, Modifiers::COMMAND);
+    let scope = lab.app.model.scope;
+    let open = |peer: &PeerId| crate::chat_keys::search_open(&lab.ctx, scope, *peer);
+    [CHAT, PeerId(2)].into_iter().find(open)
+}
+
+#[test]
+fn whatever_happens_in_the_other_chat_makes_it_the_active_one_again() {
+    let (left, right) = (egui::pos2(600., 400.), egui::pos2(1100., 400.));
+    for (pressed, peer) in [(left, CHAT), (right, PeerId(2))] {
+        let (_dir, mut lab) = beside_two_chats();
+        lab.click("второй чай");
+        // Beside the chats nothing happens to them.
+        click_at(&mut lab, egui::pos2(200., 900.));
+        assert_eq!(lab.app.model.global_search.led, Some(PeerId(2)));
+        click_at(&mut lab, pressed);
+        assert!(!typing(&lab));
+        assert_eq!(searched_chat(&mut lab), Some(peer));
+    }
+    // Whoever goes to the field of a chat with the keys and writes there.
+    for peer in [CHAT, PeerId(2)] {
+        let (_dir, mut lab) = beside_two_chats();
+        lab.click("второй чай");
+        let message = crate::chat_keys::composer_id(lab.app.model.scope, peer);
+        lab.ctx.memory_mut(|memory| memory.request_focus(message));
+        lab.draw(vec![]);
+        lab.draw(vec![Event::Text("привет".into())]);
+        assert_eq!(lab.app.model.composer(peer), "привет");
+        plain(&mut lab, Key::Escape);
+        assert!(!focused(&lab, message));
+        assert_eq!(searched_chat(&mut lab), Some(peer));
+    }
+    // A result which was only chosen has led nowhere.
+    let (_dir, mut lab) = beside_two_chats();
+    plain(&mut lab, Key::ArrowDown);
+    plain(&mut lab, Key::ArrowDown);
+    let chosen = lab.app.model.global_search.chosen;
+    assert_eq!(chosen, Some((PeerId(2), MessageId(7))));
+    assert_eq!(searched_chat(&mut lab), Some(CHAT));
+}
+
 /// The keys of a chat mean the one which was looked at last.
 #[test]
 fn a_result_makes_the_second_chat_the_active_one() {

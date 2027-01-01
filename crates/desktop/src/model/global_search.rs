@@ -73,6 +73,8 @@ pub(crate) struct Search {
     pub(crate) stage: Stage,
     /// A chosen message whose chat this connection has not described yet.
     opening: Option<Key>,
+    /// The chat a result has led to, until something happens in another one.
+    pub(crate) led: Option<PeerId>,
     /// The chat in which somebody was writing before.
     pub(crate) back: Option<PeerId>,
 }
@@ -152,7 +154,7 @@ impl Search {
     /// and what was found in these chats can still be read.
     pub(super) fn interrupt(&mut self, kept: impl Fn(PeerId) -> bool) {
         self.remove(|(peer, _)| !kept(peer));
-        (self.chosen, self.opening) = (None, None);
+        (self.chosen, self.opening, self.led) = (None, None, None);
         if !matches!(self.stage, Stage::Idle) {
             self.stage = Stage::Outdated;
         }
@@ -208,9 +210,15 @@ impl Search {
         self.opening.is_some()
     }
 
-    /// The person has gone somewhere else, or writes in a chat.
-    pub(crate) fn leave(&mut self) {
+    /// The person has gone to this chat, or writes there.
+    pub(crate) fn leave(&mut self, to: PeerId) {
         self.opening = None;
+        self.used(to);
+    }
+
+    /// Something happens in this chat, so the keys do not mean another one.
+    pub(crate) fn used(&mut self, peer: PeerId) {
+        self.led.take_if(|led| *led != peer);
     }
 
     /// This connection has described the chat. Returns the message which waits
@@ -400,6 +408,7 @@ impl Model {
             // The second one of two chats stays where it is, if it can be seen.
             self.split_pick |= self.split_fits && self.secondary == Some(peer);
             crate::chat_keys::open_passive(self, peer);
+            self.global_search.led = Some(peer);
             if !self.online() || !self.untold.contains(&peer) {
                 return self.find(peer, Find::Answered(id));
             }

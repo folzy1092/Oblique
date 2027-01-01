@@ -182,7 +182,7 @@ impl Model {
 
     pub fn update_composer(&mut self, ctx: &Context, peer: PeerId, text: String) {
         // Whoever writes here must not be taken to a found message.
-        self.global_search.leave();
+        self.global_search.leave(peer);
         // Keep only an uncommitted composition in the submitted field. Let
         // TextEdit see it on the next frame, without changing the saved
         // revision, its cursor or the temporary draft underneath.

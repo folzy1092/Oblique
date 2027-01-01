@@ -2185,6 +2185,11 @@ fn pane(
     let p = style.palette;
     let mut route = None;
     m.drawn[usize::from(secondary)] = Some(peer);
+    let pressed = ui.input(|input| input.pointer.any_pressed());
+    let here = ui.available_rect_before_wrap();
+    if pressed && ui.rect_contains_pointer(here) {
+        m.global_search.used(peer);
+    }
     let title = m.dialog(peer).map(|d| {
         let hide = p.streamer.elsewhere(peer, d.group.as_deref());
         hide.name(&d.title).to_owned()
