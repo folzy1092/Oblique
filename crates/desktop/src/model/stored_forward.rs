@@ -60,6 +60,7 @@ impl Model {
             reply_to: None,
             forward: Some(forward),
         });
+        self.want_chat(peer, None);
     }
 
     pub(super) fn forward_line(
@@ -101,10 +102,15 @@ impl Model {
         }
     }
 
-    /// The worker tells all lines before it answers anything.
+    /// The worker tells all lines before it answers anything. Each of them can
+    /// only be reached in its chat, which this page need not have brought.
     pub(super) fn forwards_told(&mut self) {
         if !self.forwards_wait() {
             unheard(self);
+        }
+        let lines = self.pending.iter().filter(|p| p.forward.is_some());
+        for peer in lines.map(|p| p.peer).collect::<Vec<_>>() {
+            self.want_chat(peer, None);
         }
     }
 }

@@ -431,6 +431,11 @@ fn listed(dialog: &Dialog) -> bool {
 }
 
 impl Model {
+    /// A line which waits for the person can only be reached in its chat.
+    fn shows(&self, dialog: &Dialog) -> bool {
+        listed(dialog) || self.unsent(dialog.peer)
+    }
+
     /// After the first chats of a connection, after a change on any device and
     /// while chats or facts are missing. Called for every frame.
     pub(crate) fn request_folders(&mut self) {
@@ -667,7 +672,7 @@ impl Model {
             let kept = |peer: PeerId| self.untold.contains(&peer) && !self.is_open(peer);
             let gone = dialogs
                 .iter()
-                .filter(|told| kept(told.peer) && !listed(told));
+                .filter(|told| kept(told.peer) && !self.shows(told));
             let gone: HashSet<_> = gone.map(|told| told.peer).collect();
             self.leave_list(&gone);
             for told in dialogs {
@@ -682,7 +687,7 @@ impl Model {
                     {
                         again.push(peer);
                     }
-                } else if !self.folders.plan.settled.contains(&peer) && listed(&told) {
+                } else if !self.folders.plan.settled.contains(&peer) && self.shows(&told) {
                     // It has not been left or deleted since the question.
                     found.push(told);
                 }

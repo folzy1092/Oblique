@@ -234,6 +234,42 @@ fn a_chat_which_has_come_before_the_page_mixes_up_no_rows() {
     }
 }
 
+/// A forward to the own notes can wait although nobody has written there yet.
+#[test]
+fn the_line_of_a_forward_brings_its_chat_into_the_list() {
+    let line = |request| Event::ForwardPending {
+        request,
+        peer: PeerId(90),
+        random_id: 7,
+        left: 1,
+        options: Default::default(),
+    };
+    // From an earlier start, of this connection, and none at all.
+    for case in 0..3 {
+        let mut m = listed();
+        let ticket = back(&mut m);
+        folders(&mut m, ticket);
+        if case == 0 {
+            tell(&mut m, line(None));
+        }
+        let rows = (1..=6).map(|peer| same(&m, peer)).collect();
+        page(&mut m, rows, true);
+        if case == 1 {
+            tell(&mut m, line(Some(4)));
+        }
+        if case == 2 {
+            m.want_chat(PeerId(90), None);
+        }
+        let (ticket, peers) = asked(&mut m).unwrap();
+        assert_eq!(peers, [PeerId(90)]);
+        let mut empty = unknown(90, 0);
+        empty.0.top_message = MessageId(0);
+        chats(&mut m, ticket, vec![empty]);
+        m.open(PeerId(90));
+        assert_eq!(m.primary == Some(PeerId(90)), case < 2, "{case}");
+    }
+}
+
 #[test]
 fn news_in_a_chat_which_an_answer_has_left_out_asks_about_it_again() {
     let mut m = listed();
