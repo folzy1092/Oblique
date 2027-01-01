@@ -2059,7 +2059,9 @@ impl Model {
                 return;
             }
             Event::SyncDelayed(delayed) => {
-                self.sync_delayed = delayed && self.auth == Auth::Authorized;
+                let next = delayed && self.auth == Auth::Authorized;
+                self.folders.mention_badges_sync(self.sync_delayed, next);
+                self.sync_delayed = next;
             }
             Event::Failed(err) => self.worker_failure(err),
             Event::ActionFailed(err) => self.fail_action(crate::errors::network(err)),
@@ -2316,6 +2318,7 @@ impl Model {
             | Event::SelfProfileRead { .. }
             | Event::SelfProfileSaved { .. } => (),
             Event::Owner(peer) => {
+                self.folders.mention_badges_owner(Some(peer));
                 self.notify_defaults.owner = Some(peer);
                 self.folders.dirty |= self.folders.custom(self.scope);
             }
@@ -2333,6 +2336,7 @@ impl Model {
                 }
             }
             Event::NotifyDefaults(defaults) => {
+                self.folders.mention_badges_owner(defaults.owner);
                 let known = |d: NotifyDefaults| [d.users, d.groups, d.channels];
                 // An update may only say that a value is no longer certain.
                 let mut lost = known(self.notify_defaults).into_iter().zip(known(defaults));

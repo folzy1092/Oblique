@@ -20,6 +20,8 @@ use oblique_telegram::{Dialog, GroupInfo, GroupKind, NotifyDefaults, PeerId, Sco
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+mod mention;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Refresh(Scope),
@@ -70,6 +72,10 @@ pub(crate) struct FolderState {
     pub(crate) uncertain: Vec<PeerId>,
     /// The mention of these chats is the last known one and may be read.
     mentions: HashSet<PeerId>,
+    // Display-only reset fence, bounded by the existing metadata keys.
+    mention_badge_doubt: HashSet<PeerId>,
+    mention_badge_owner: Option<PeerId>,
+    mention_badge_owner_conflict: bool,
     /// Open chats which had something unread when they were opened. As in
     /// MawGram, reading them does not take them out of a folder.
     held: Vec<PeerId>,
@@ -93,6 +99,9 @@ impl FolderState {
         self.unknown = 0;
         self.uncertain = Vec::new();
         self.mentions = HashSet::new();
+        self.mention_badge_doubt.clear();
+        self.mention_badge_owner = None;
+        self.mention_badge_owner_conflict = false;
         self.held = Vec::new();
         self.mute_deadline = None;
         self.counts = Counts::default();
@@ -103,6 +112,7 @@ impl FolderState {
 
     /// Only the requests end. What is on the screen stays there.
     pub(crate) fn interrupt(&mut self, scope: Scope) {
+        self.mention_badges_reset(None);
         self.book.interrupt(scope);
         self.plan.disconnected();
     }
@@ -129,6 +139,7 @@ impl FolderState {
         self.metadata.remove(&peer);
         self.uncertain.retain(|p| *p != peer);
         self.mentions.remove(&peer);
+        self.mention_badge_doubt.remove(&peer);
         self.held.retain(|p| *p != peer);
         self.order.forget(peer);
         self.plan.forget(peer);
@@ -152,6 +163,7 @@ impl FolderState {
                 row.activity = self.order.settle(row.peer, old, row.activity, top);
                 if row.has_unread_mention.is_some() {
                     self.mentions.remove(&row.peer);
+                    self.mention_badge_doubt.remove(&row.peer);
                 } else if mention.is_some() {
                     row.has_unread_mention = mention;
                     self.mentions.insert(row.peer);
@@ -208,6 +220,7 @@ impl FolderState {
     /// Nobody will tell what has happened in the meantime, in one chat or in
     /// all these rows.
     pub fn history_reset(&mut self, scope: Scope, peer: Option<PeerId>, rows: &[Dialog]) {
+        self.mention_badges_reset(peer);
         let rows = rows.iter().map(|row| row.peer);
         let lost = rows.filter(|row| peer.is_none_or(|peer| peer == *row));
         self.order.outdated.extend(lost);
