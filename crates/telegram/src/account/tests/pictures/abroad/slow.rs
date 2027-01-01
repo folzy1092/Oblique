@@ -119,6 +119,24 @@ async fn a_picture_comes_through_a_very_slow_line_in_the_end() {
     visit(&town, ui).await;
 }
 
+/// Ask for a shot and wait for what becomes of it. None if the connection of
+/// the account is made anew.
+async fn shot(w: &mut Window) -> Option<Failure> {
+    let consent = Arc::new(());
+    w.submit(Command::CheckShot {
+        request: 7,
+        rows: vec![chats::project(text(11).into(), None).unwrap().unwrap()],
+        ticket: Arc::downgrade(&consent),
+    });
+    loop {
+        match w.events.recv().await.unwrap() {
+            Event::ShotChecked { result, .. } => return result.err(),
+            Event::Repairing => return None,
+            _ => (),
+        }
+    }
+}
+
 /// `Wire::within` takes silence for a broken connection. Here only the parts
 /// from elsewhere show that it is none.
 #[tokio::test(start_paused = true)]
@@ -133,23 +151,35 @@ async fn parts_from_elsewhere_show_that_the_internet_works() {
     let ui = async |w: &mut Window| {
         w.want(&[want_from(PeerId(6), 1, 4, 8 * FIRST)]);
         w.rest(1).await;
-        let consent = Arc::new(());
-        w.submit(Command::CheckShot {
-            request: 7,
-            rows: vec![chats::project(text(11).into(), None).unwrap().unwrap()],
-            ticket: Arc::downgrade(&consent),
-        });
-        assert!(w.picture().await.1.is_ok());
-        w.submit(history());
         // It is too slow for a shot, but that ends nothing.
-        loop {
-            match w.events.recv().await.unwrap() {
-                Event::ShotChecked { result, .. } => assert!(result.is_err()),
-                Event::History { .. } => break,
-                Event::Repairing | Event::Auth(Auth::Offline) => panic!("offline"),
-                _ => (),
+        assert_eq!(shot(w).await, Some(Failure::Slow));
+        answered(w).await;
+    };
+    visit_with(&Default::default(), &town, home, ui).await;
+}
+
+/// Then only silence of home itself shows that its connection is dead.
+#[tokio::test(start_paused = true)]
+async fn parts_from_elsewhere_do_not_hide_a_dead_home_for_long() {
+    let town = Town::on(None, 15 * FIRST, |_, _, _| None);
+    *town.slow.lock().unwrap() = Some((File, 300));
+    let home = |call: &[u8]| (method(call) != EXPORT).then(never).flatten();
+    let seen = town.clone();
+    let ui = async move |w: &mut Window| {
+        let all: Vec<_> = (1..40)
+            .map(|id| want_from(PeerId(6), id, 4, 15 * FIRST))
+            .collect();
+        w.want(&all);
+        // Home still answers questions for missed updates, at any moment.
+        let (mut begun, mut missed) = (Now::now(), MISSED.get());
+        while shot(w).await.is_some() {
+            if missed != MISSED.get() {
+                (begun, missed) = (Now::now(), MISSED.get());
             }
         }
+        let took = begun.elapsed().as_secs();
+        assert!((20..50).contains(&took), "{took}");
+        assert!(seen.count(4, File) > 100);
     };
     visit_with(&Default::default(), &town, home, ui).await;
 }

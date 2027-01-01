@@ -2,7 +2,9 @@
 //! A connection to one data centre which is not the one of the account. It has
 //! a pool of its own: a pool does nothing else while it connects, and a panic
 //! in one connection ends all of them.
-use super::{Call, Courier, Failure, Reply, RpcFailure, Way, decode, failure, params};
+use super::{
+    Call, Courier, Failure, RPC_TIMEOUT, Reply, RpcFailure, Way, decode, failure, params,
+};
 use grammers_client::{
     InvocationError, SenderPool,
     sender::SenderPoolHandle,
@@ -178,7 +180,13 @@ impl Courier {
         };
         let body = call.await;
         match &body {
-            Ok(_) => self.shared.answered.set(Some(Instant::now())),
+            Ok(_) => {
+                // While home is only slow. A dead home must be found out.
+                let home = self.home().map(|(at, _)| at.elapsed());
+                if home.is_some_and(|silent| silent <= RPC_TIMEOUT) {
+                    self.shared.answered.set(Some(Instant::now()));
+                }
+            }
             Err(RpcFailure::Other(Failure::FloodWait(seconds))) => {
                 let (now, wait) = (Instant::now(), Duration::from_secs((*seconds).into()));
                 self.shared.wait(method, now.checked_add(wait));

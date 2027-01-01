@@ -277,7 +277,8 @@ enum Endpoint {
 /// other at once.
 #[derive(Default)]
 struct Shared {
-    /// When the last answer to a request came, from anywhere. See `within`.
+    /// When the last answer came which shows that the internet works. See
+    /// `within`.
     answered: Cell<Option<Instant>>,
     /// When the account has got its last answer, and how long that took.
     home: Cell<Option<(Instant, Duration)>>,
