@@ -54,8 +54,9 @@ pub(crate) struct Drawn {
 pub(crate) struct Covered {
     /// The row of the photograph. It is looked at, so it stays loaded.
     photo: Option<MessageId>,
-    /// The end was on the screen: the newest row then.
-    end: Option<MessageId>,
+    /// The end was on the screen: the last row above anything missing, and the
+    /// newest one.
+    end: Option<(MessageId, MessageId)>,
     /// It has just been closed, and the next frame shows what has come below.
     left: bool,
 }
@@ -170,7 +171,7 @@ impl Timeline {
             .rows
             .back()
             .filter(|_| self.at_bottom && !self.restoring_saved);
-        let end = last.map(|row| row.id);
+        let end = last.map(|row| (self.seen_to(row.id), row.id));
         self.covered = Covered {
             photo,
             end,
@@ -181,9 +182,12 @@ impl Timeline {
     /// It is closed. Nobody has seen what has come below the end meanwhile, so
     /// the view begins with that. If all of it fits, this is the end again.
     pub(crate) fn uncover(&mut self) {
-        let Some(last) = std::mem::take(&mut self.covered).end else {
+        let Some((seen, newest)) = std::mem::take(&mut self.covered).end else {
             return;
         };
+        // Something above the newest row can have come too.
+        let missing = self.holes.after.contains(&seen);
+        let last = if missing { newest } else { seen };
         let new = self.rows.partition_point(|row| row.id.0 <= last.0);
         if let Some(id) = self.rows.get(new).map(|row| row.id) {
             self.begin_at_new(id);
@@ -213,13 +217,24 @@ impl Timeline {
         !self.restore && self.at_bottom && (wider || old != 0. && old != height)
     }
 
-    /// The frame is over, and the text of its first row begins there. `end` if
-    /// the view has stayed at the end with another size.
-    pub(crate) fn drew(&mut self, text: Option<f32>, end: bool) {
+    /// The first visible row is another one, but it is still the same end.
+    pub(super) fn keep_old_end(&mut self) {
+        if let Some((_, place)) = &mut self.holes.end {
+            *place = self.anchor;
+        }
+    }
+
+    /// The frame is over, and the text of its first row begins there. The view
+    /// has stood at the old end before it, and has got another size.
+    pub(crate) fn drew(&mut self, text: Option<f32>, old_end: bool, resized: bool) {
         let first = self.anchor.zip(text);
         self.drawn.text = first.map(|((id, _), text)| (id, text));
-        if end && let Some((_, place)) = &mut self.holes.end {
-            *place = self.anchor;
+        // Rows which get lower, or go, pull the older ones down. The person can
+        // only have gone the other way.
+        let key = |place: Place| place.map(|(id, y)| (id.0, y));
+        let pulled = |place| self.at_bottom && key(self.anchor) <= key(place);
+        if old_end && (resized || self.holes.end.is_some_and(|(_, place)| pulled(place))) {
+            self.keep_old_end();
         }
         if std::mem::take(&mut self.covered.left)
             && self.at_bottom
@@ -313,8 +328,12 @@ impl Timeline {
         if self.at_bottom && !self.restoring_saved {
             self.holes.end = Some((self.seen_to(kept), self.anchor));
         }
-        if self.holes.after.last() != Some(&kept) {
+        let mut older = self.holes.after.iter().rev();
+        if older.next() != Some(&kept) {
             self.holes.after.push(kept);
+        } else if self.holes.passed == Some(kept) {
+            // More is missing there now than the person has gone past.
+            self.holes.passed = older.next().copied();
         }
         self.renewal = Some(Renewal {
             kept,
@@ -469,8 +488,8 @@ impl Model {
             t.upsert(row);
         }
         t.restore = true;
-        if follows && let Some((_, place)) = &mut t.holes.end {
-            *place = t.anchor;
+        if follows {
+            t.keep_old_end();
         }
         if closed {
             self.say_gone(peer);

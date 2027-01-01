@@ -182,6 +182,7 @@ impl Timeline {
 
     fn reindex(&mut self, previous: Option<usize>) {
         self.restore = true;
+        let old_end = self.at_old_end();
         let anchor = previous.and_then(|before| {
             let (id, _) = self.anchor?;
             match self.rows.binary_search_by_key(&id.0, |row| row.id.0) {
@@ -199,6 +200,9 @@ impl Timeline {
             }
         });
         self.heights.reindex(self.rows.len(), anchor);
+        if old_end {
+            self.keep_old_end();
+        }
     }
 
     fn confirm_before(&mut self, oldest: MessageId) {
