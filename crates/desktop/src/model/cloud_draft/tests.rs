@@ -139,12 +139,8 @@ fn admission_rejects_wrong_owner_scope_revision_pair_hidden_or_dirty_editor_befo
 fn reserved_mark_is_newer_than_prior_snapshot_and_same_peer_version_rejects_late_old_write() {
     let mut m = model();
     let temp = tempfile::tempdir().unwrap();
-    let store = Store::create(
-        &temp.path().join("profile"),
-        b"fixture passphrase",
-        b"fixture",
-    )
-    .unwrap();
+    let root = crate::lab_dir(&temp).unwrap().join("profile");
+    let store = Store::create(&root, b"fixture passphrase", b"fixture").unwrap();
     let store = std::sync::Arc::new(store);
     let lease = store.lease(SCOPE.account.0).unwrap();
     assert_eq!(lease.publish_session(OWNER, b"synthetic"), Ok(true));

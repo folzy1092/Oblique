@@ -36,7 +36,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("profile");
+        let root = crate::lab_dir(&dir).unwrap().join("profile");
         let ctx = Context::default();
         let mut app = App::new(
             Startup {
