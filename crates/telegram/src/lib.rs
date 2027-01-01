@@ -35,6 +35,7 @@ mod guest;
 mod headers;
 pub mod inline_buttons;
 mod link;
+pub mod moderation;
 mod mute;
 mod mute_change;
 mod notify_defaults;
@@ -78,7 +79,13 @@ pub use polls::PollView;
 pub mod profile;
 pub mod quote_reply_state;
 mod reaction_counts;
+mod reaction_presence;
+pub use reaction_presence::ReactionView;
+mod reaction_send;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
+pub use reaction_send::{
+    Intent as ReactionIntent, Outcome as ReactionOutcome, Snapshot as ReactionSnapshot,
+};
 pub use server_clock::ServerClock;
 mod seen;
 mod server_clock;
@@ -420,6 +427,14 @@ pub enum Command {
         ids: Vec<MessageId>,
     },
     /// Explicit read of a currently selected poll row.
+    OpenModeration {
+        request: u64,
+        target: moderation::Target,
+        ticket: moderation::ModerationTicket,
+    },
+    RemoveBasicMember {
+        intent: moderation::RemovalIntent<moderation::Target>,
+    },
     OpenPoll {
         request: u64,
         scope: Scope,
@@ -443,6 +458,23 @@ pub enum Command {
     SharedHistoryOpen {
         id: u64,
         jump: shared_history::Jump,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Explicit read of a currently visible ordinary direct message.
+    InspectReaction {
+        request: u64,
+        scope: Scope,
+        peer: PeerId,
+        id: MessageId,
+        ticket: std::sync::Weak<()>,
+    },
+    /// One absolute reaction change against a consumed exact inspection lease.
+    React {
+        request: u64,
+        scope: Scope,
+        peer: PeerId,
+        id: MessageId,
+        intent: ReactionIntent,
         ticket: std::sync::Weak<()>,
     },
     /// The native view holds the only strong ticket until cancellation or completion.
@@ -921,9 +953,29 @@ pub enum Event {
     /// The same difference also establishes a new incoming delivery. Keep
     /// the final edited projection without displaying the original first.
     RecoveredMessage(Message),
+    ModerationViewed {
+        request: u64,
+        result: Result<moderation::ModerationView, Failure>,
+    },
+    ModerationRemoved {
+        request: u64,
+        result: Result<moderation::ModerationOutcome, Failure>,
+    },
     PollViewed {
         request: u64,
         result: Result<PollView, Failure>,
+    },
+    ReactionOpened {
+        request: u64,
+        peer: PeerId,
+        id: MessageId,
+        result: Result<ReactionSnapshot, Failure>,
+    },
+    Reacted {
+        request: u64,
+        peer: PeerId,
+        id: MessageId,
+        result: Result<ReactionOutcome, Failure>,
     },
     /// A live independent update invalidates an open poll snapshot only.
     PollChanged {
@@ -1290,6 +1342,8 @@ pub struct Telegram {
     history_seen: u64,
     login: account::LoginControl,
     shown: Arc<watch::Sender<profile::Shown>>,
+    reaction_view: reaction_presence::Foreground,
+    moderation_view: Arc<watch::Sender<Option<moderation::Foreground>>>,
     wanted: Arc<watch::Sender<Vec<WantedPicture>>>,
     link: Arc<watch::Sender<Link>>,
     closed: sharing::Earlier,
@@ -1355,6 +1409,8 @@ impl Telegram {
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
         let shown = actor.shown.clone();
+        let reaction_view = actor.reaction_view.clone();
+        let moderation_view = actor.moderation_view.clone();
         let wanted = actor.wanted.clone();
         let link = actor.link.clone();
         let closed = actor.sharing.earlier.clone();
@@ -1388,6 +1444,8 @@ impl Telegram {
             history_seen: 0,
             login,
             shown,
+            reaction_view,
+            moderation_view,
             wanted,
             link,
             closed,
@@ -1411,6 +1469,27 @@ impl Telegram {
         }
     }
 
+    /// Only this foreground picker may inspect/change its exact ordinary row.
+    /// It never makes the chat visible for unrelated worker requests.
+    pub fn show_reaction(&self, scope: Scope, view: Option<ReactionView>) {
+        if scope == self.scope {
+            self.reaction_view.set(scope, view);
+        }
+    }
+
+    pub fn show_moderation(&self, scope: Scope, view: Option<moderation::Foreground>) {
+        if scope == self.scope {
+            self.moderation_view
+                .send_replace(view.filter(|v| v.target().scope == scope));
+        }
+    }
+    #[cfg(feature = "lab")]
+    pub fn shown_moderation(&self) -> Option<moderation::Target> {
+        self.moderation_view
+            .borrow()
+            .as_ref()
+            .map(moderation::Foreground::target)
+    }
     /// The private chats which an earlier worker of this account has named in
     /// `Event::Sharing` as closed. This one says it when they are open.
     pub fn closed(&self, scope: Scope, chats: impl IntoIterator<Item = PeerId>) {
@@ -1430,6 +1509,12 @@ impl Telegram {
         }
     }
 
+    /// Synthetic Lab observation of the foreground projection only.
+    #[cfg(feature = "lab")]
+    pub fn shown_reaction(&self) -> Option<(Scope, PeerId, MessageId)> {
+        self.reaction_view.target()
+    }
+
     #[cfg(feature = "lab")]
     pub fn shown(&self) -> [Option<PeerId>; 2] {
         *self.shown.borrow()
@@ -1442,9 +1527,15 @@ impl Telegram {
         {
             return Err(Failure::Stale);
         }
+        if matches!(&command,Command::OpenModeration {target,..} if target.scope != scope)
+            || matches!(&command,Command::RemoveBasicMember {intent} if intent.target().scope != scope)
+        {
+            return Err(Failure::Stale);
+        }
         if matches!(&command, Command::SendQuote { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
+            || matches!(&command, Command::InspectReaction { scope: sent, .. } | Command::React { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
@@ -1598,6 +1689,10 @@ pub enum FailureScope {
     Shot(u64),
     Download(u64),
     Poll(u64),
+    ReactionOpen(u64, PeerId, MessageId),
+    Reaction(u64, PeerId, MessageId),
+    ModerationView(u64),
+    ModerationRemove(u64),
     Dialogs(bool),
     Folders(folder_projection::Ticket),
     FolderChats(folder_projection::Ticket),
@@ -1635,6 +1730,26 @@ impl FailureScope {
             Self::Forward(request) => Event::Forwarded {
                 request,
                 outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
+            },
+            Self::ReactionOpen(request, peer, id) => Event::ReactionOpened {
+                request,
+                peer,
+                id,
+                result: Err(error),
+            },
+            Self::Reaction(request, peer, id) => Event::Reacted {
+                request,
+                peer,
+                id,
+                result: Err(error),
+            },
+            Self::ModerationView(request) => Event::ModerationViewed {
+                request,
+                result: Err(error),
+            },
+            Self::ModerationRemove(request) => Event::ModerationRemoved {
+                request,
+                result: Err(error),
             },
             Self::Poll(request) => Event::PollViewed {
                 request,
@@ -1800,6 +1915,12 @@ impl Event {
                 outcome: ForwardOutcome::NotSent(ForwardStop::Failed(error)),
                 ..
             }
+            | Self::ModerationViewed {
+                result: Err(error), ..
+            }
+            | Self::ModerationRemoved {
+                result: Err(error), ..
+            }
             | Self::PollViewed {
                 result: Err(error), ..
             }
@@ -1807,6 +1928,12 @@ impl Event {
                 result: Err(error), ..
             }
             | Self::ForumHistory {
+                result: Err(error), ..
+            }
+            | Self::ReactionOpened {
+                result: Err(error), ..
+            }
+            | Self::Reacted {
                 result: Err(error), ..
             }
             | Self::MessageLink {
@@ -1900,6 +2027,16 @@ impl Command {
             Self::CopyMessageLink { request, .. } => FailureScope::MessageLink(request),
             Self::CheckShot { request, .. } => FailureScope::Shot(request),
             Self::Download { request, .. } => FailureScope::Download(request),
+            Self::InspectReaction {
+                request, peer, id, ..
+            } => FailureScope::ReactionOpen(request, peer, id),
+            Self::React {
+                request, peer, id, ..
+            } => FailureScope::Reaction(request, peer, id),
+            Self::OpenModeration { request, .. } => FailureScope::ModerationView(request),
+            Self::RemoveBasicMember { ref intent } => {
+                FailureScope::ModerationRemove(intent.request())
+            }
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }
@@ -2052,6 +2189,16 @@ impl Command {
                     && shot::valid(rows)
                     && rows.iter().all(|row| row.text_kind == TextKind::Plain)
             }
+            Self::InspectReaction {
+                request, peer, id, ..
+            }
+            | Self::React {
+                request, peer, id, ..
+            } => *request > 0 && peer.0 > 0 && id.0 > 0,
+            Self::OpenModeration {
+                request, target, ..
+            } => *request > 0 && target.valid(),
+            Self::RemoveBasicMember { intent } => intent.valid(),
             Self::OpenPoll {
                 request, peer, id, ..
             } => *request > 0 && peer.0 != 0 && id.0 > 0,
