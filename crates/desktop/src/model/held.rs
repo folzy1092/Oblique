@@ -154,8 +154,9 @@ impl Model {
         self.suspend_pairs(Auth::Offline);
         self.forget_next_sends();
 
-        // The worker has dropped it too.
-        let _ = self.global_search.close();
+        let chats = &self.indices;
+        self.global_search
+            .interrupt(|peer| chats.contains_key(&peer));
         crate::chats::pinned_bar::close_all(self);
         // Each of them tells what it leaves in doubt.
         crate::chats::forward::cancel(self);
@@ -269,7 +270,12 @@ impl Model {
     /// This connection has described the chat, so what an open one waits for
     /// can be asked now.
     pub(super) fn told(&mut self, peer: PeerId) {
-        if self.untold.remove(&peer) && self.is_open(peer) {
+        if !self.untold.remove(&peer) {
+            return;
+        }
+        let found = self.global_search.described(peer);
+        // Whoever has closed the chat meanwhile does not want it any more.
+        if self.is_open(peer) {
             if let Some(t) = self.timelines.get_mut(&peer) {
                 t.older.failed = false;
             }
@@ -277,6 +283,9 @@ impl Model {
             self.renew_found(peer);
             if let Some(t) = self.timelines.get_mut(&peer) {
                 t.seek_saved_place();
+            }
+            if let Some(key) = found {
+                self.open_found(key);
             }
         }
     }

@@ -125,7 +125,8 @@ impl Model {
                 0 => u32::from(dialog.unread_mark == Some(true)),
                 count => count,
             };
-            if unread == 0 || self.group_unavailable(dialog.peer) {
+            let gone = self.group_unavailable(dialog.peer) || self.moved(dialog.peer);
+            if unread == 0 || gone {
                 return None;
             }
             let mute = dialog.mute.effective(self.mute_default(dialog), now);

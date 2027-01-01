@@ -44,6 +44,7 @@ mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
 mod row;
+pub(crate) mod text_selection;
 mod ticks;
 pub(crate) use row::Look;
 pub(crate) mod schedule;
@@ -469,7 +470,10 @@ fn rail(ui: &mut Ui, m: &mut Model, p: Palette, s: &mut Settings) -> Option<Rout
                         route = Some(Route::Save);
                     }
                     Item::Search => {
-                        ui.memory_mut(|mem| mem.request_focus(chat_keys::list_id(m.scope)))
+                        // The field appears after this click, which would take
+                        // the cursor out of it.
+                        m.find_chat = true;
+                        ui.ctx().request_repaint();
                     }
                 }
             }
@@ -657,6 +661,12 @@ fn row_menu(ui: &mut Ui, m: &mut Model, peer: PeerId, now: Option<i64>, p: &Pale
 fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usize>) {
     connection::line(ui, m, p);
     ui.add_space(4.);
+    if m.split_pick {
+        ui.colored_label(p.primary, "Выберите второй чат");
+    }
+    if global_search::panel(ui, m, s, &p) {
+        return;
+    }
     Frame::new()
         .fill(p.high)
         .corner_radius(24)
@@ -670,15 +680,7 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                 filters::search(ui, m, p, search_id);
             });
         });
-    let mut searching = std::mem::take(&mut m.global_search);
-    let global = global_search::panel(ui, m, p, &mut searching);
-    m.global_search = searching;
-    for demand in global.demands {
-        global_search::dispatch(m, p.streamer, demand);
-    }
-    if global.shown {
-        return;
-    }
+    global_search::button(ui, m, &p);
     if let Some(action) = crate::folder_view::show(ui, &m.folders, m.scope, &s.theme, p) {
         m.folder_action(action);
     }
@@ -690,9 +692,6 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     if custom {
         let waits = m.folder_waits();
         crate::folder_view::hint(ui, m.folders.unknown, m.folder_limited(), waits);
-    }
-    if m.split_pick {
-        ui.colored_label(p.primary, "Выберите второй чат");
     }
     if m.filtered.is_empty() && page != DialogPage::Loading {
         if let Some(text) = filters::empty(m) {
@@ -1263,6 +1262,17 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         m.request_history(peer);
     }
     let reached = m.reached(peer);
+    let quote_pane = if m.primary == Some(peer) {
+        text_selection::Pane::Primary
+    } else {
+        text_selection::Pane::Secondary
+    };
+    let quote_authority = text_selection::PaneAuthority::current(
+        m,
+        quote_pane,
+        m.owner_peer(),
+        ui.ctx().cumulative_pass_nr(),
+    );
     let Some(t) = m.timelines.get_mut(&peer) else {
         return;
     };
@@ -1327,6 +1337,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     let mut last = None;
     let mut reply = None;
+    let mut quote_staged = false;
+    let mut selection_owned = m.text_selection.gesture();
     let mut clicked = None;
     let mut press = None;
     // Such a click only closes it.
@@ -1581,7 +1593,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 let origin = bubble.left_bottom() + vec2(0., reactions.as_ref().map_or(0., |r| r.height));
                 let keyboard = inline_buttons::current_keyboard(message, peer,
                     inline_allowed && !veiled && t.waits_for(waits, message.id).is_none());
-                let inspect = !global_search::privacy_lost(ui.ctx()) && inline_inspect;
+                let inspect = !privacy_lost(ui.ctx()) && inline_inspect;
                 strip.paint(ui, keyboard, inline_buttons::Placement {
                     origin,
                     visible,
@@ -1615,10 +1627,27 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     (sharp, state) = m.loads.draw(ui.ctx(), row, picture, rect.size());
                 }
             }
+            let words = !service && (picture.is_none() || !message.text.is_empty());
+            let origin = bubble.min + vec2(13., text_top);
+            let row_id = ui.scope_id().with(("message", m.scope, peer, message.id));
+            let quote_witness = quote_authority.as_ref().and_then(|authority| authority.witness(
+                t, message.id,
+                text_selection::Painted {
+                    galley: &text.galley,
+                    gate: text_selection::FrameGate {
+                        focused: !privacy_lost(ui.ctx()),
+                        visible: words && !veiled,
+                        unobscured: !menu || egui::Popup::is_id_open(ui.ctx(), row_id.with("popup")),
+                        streamer: p.streamer.on(),
+                    },
+                    geometry: text_selection::Geometry { origin, clip: visible },
+                    pass: ui.ctx().cumulative_pass_nr(),
+                },
+            ));
             let response = ui.interact(
                 bubble,
-                ui.scope_id().with(("message", m.scope, peer, message.id)),
-                Sense::click(),
+                row_id,
+                if quote_witness.is_some() { Sense::click_and_drag() } else { Sense::click() },
             );
             // The picture itself is only there if it is on the screen and
             // neither a spoiler nor the streamer mode covers it.
@@ -1629,6 +1658,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             // Preserve Enter on a caption's own interactive text. Shift+Enter
             // deliberately selects the separate photo action from that row.
             let photo_key = photo_ready
+                && !m.text_selection.gesture()
                 && !menu
                 && response.has_focus()
                 && ui.input(|i| i.events.iter().any(|e| matches!(e,
@@ -1702,7 +1732,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 let header = ui.interact(link.rect, id, sense);
                 header.widget_info(|| egui::WidgetInfo::labeled(role, true, link.label));
-                if chosen(&header) && !menu {
+                if chosen(&header) && !menu && !m.text_selection.gesture() {
                     moved_by_click(ui, Series::Header);
                     answered = link.to.map(|to| (message.id, to));
                 }
@@ -1712,13 +1742,27 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 }
             });
             let hovered = response.hovered() || header.as_ref().is_some_and(|h| h.hovered());
-            let words = !service && (picture.is_none() || !message.text.is_empty());
-            let origin = bubble.min + vec2(13., text_top);
             let spot_at = |at: Option<egui::Pos2>| {
                 let at = at.filter(|_| words && !veiled)?;
                 text.spot(at - origin)
             };
             let spot = spot_at(response.hover_pos());
+            let was_gesture = m.text_selection.gesture();
+            let pressed_spot = spot_at(ui.input(|i| i.pointer.press_origin()));
+            let quote_input = quote_witness.as_ref().map(|witness| m.text_selection.row(witness, &response, pressed_spot.is_some()));
+            let quote_owns = quote_input.as_ref().is_some_and(|input| input.owns) || m.text_selection.gesture();
+            if quote_owns {
+                selection_owned = true;
+                activate_history = false;
+            } else if was_gesture && response.clicked_by(egui::PointerButton::Primary) {
+                selection_owned = false;
+                activate_history |= t.passive;
+            }
+            let chosen = |response: &egui::Response| !quote_owns && chosen(response);
+            if quote_witness.as_ref().is_some_and(|w| response.hover_pos().is_some_and(|pos| w.cursor_at(pos).is_some()))
+                && spot.is_none() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
             let over = place.filter(|_| photo_ready).zip(response.hover_pos());
             if spot.is_some() || over.is_some_and(|(rect, at)| rect.contains(at)) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1845,6 +1889,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     .clicked()
                 {
                     save = Some(file.clone());
+                    ui.close();
+                }
+                if quote_input.as_ref().is_some_and(|input| input.quote_ready)
+                    && ui.button("Ответить с цитатой").clicked()
+                    && let Some(witness) = &quote_witness
+                    && m.text_selection.stage(witness)
+                {
+                    quote_staged = true;
+                    selection_owned = true;
+                    activate_history = false;
                     ui.close();
                 }
                 // A reply can also be chosen while there is no connection. It is
@@ -1994,6 +2048,11 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             if words && veiled {
                 streamer::lines(&painter, origin, &text.galley, colors.text);
             } else if words {
+                if let Some(input) = &quote_input {
+                    for rect in &input.highlight {
+                        painter.rect_filled(*rect, 1., p.primary.gamma_multiply(0.28));
+                    }
+                }
                 text.paint(&painter, origin, colors, spot);
             }
             if !photo::ends(message) {
@@ -2004,7 +2063,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         }
         ui.set_height(t.heights.top(n));
     });
-    if activate_history {
+    if activate_history && !selection_owned {
         t.activate_history();
     }
     // Record the position after egui handles scrolling and bottom stickiness.
@@ -2070,7 +2129,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     if older {
         m.request_history(peer);
     }
-    if let Some(id) = reply {
+    if quote_staged {
+        m.replies.remove(&peer);
+        ui.ctx()
+            .memory_mut(|mem| mem.request_focus(chat_keys::composer_id(m.scope, peer)));
+        ui.ctx().request_repaint();
+    } else if let Some(id) = reply {
+        m.text_selection.cancel_pending(peer);
         m.replies.insert(peer, id);
     }
     if let Some(way) = answered {
@@ -2107,12 +2172,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         double_click::handle(m, peer, index, &response, theme);
     }
     if let Some(id) = last
+        && !selection_owned
         && !m.away
         && ui.ctx().input(active_window)
     {
         m.request_read(peer, id, retry);
     }
-    if !m.away && ui.ctx().input(active_window) {
+    if !selection_owned && !m.away && ui.ctx().input(active_window) {
         m.read_missing(peer, retry);
     }
     if let Some(file) = save {
@@ -2198,6 +2264,11 @@ fn pane(
     let p = style.palette;
     let mut route = None;
     m.drawn[usize::from(secondary)] = Some(peer);
+    let pressed = ui.input(|input| input.pointer.any_pressed());
+    let here = ui.available_rect_before_wrap();
+    if pressed && ui.rect_contains_pointer(here) {
+        m.global_search.used(peer);
+    }
     let title = m.dialog(peer).map(|d| {
         let hide = p.streamer.elsewhere(peer, d.group.as_deref());
         hide.name(&d.title).to_owned()
@@ -2353,7 +2424,33 @@ fn pane(
         .frame(frame)
         .show(ui, |ui| {
             let top = ui.available_rect_before_wrap().top();
-            if let Some(line) = m
+            if m.text_selection.has_pending(peer) || m.text_selection.waiting(peer) {
+                let line = if m.text_selection.cancelling(peer) {
+                    "Отмена цитаты…".to_owned()
+                } else if m.text_selection.waiting(peer) {
+                    "Проверка цитаты…".to_owned()
+                } else {
+                    m.text_selection
+                        .preview(m, peer)
+                        .map(|text| format!("Цитата · {}", crate::model::short_line(text, 120)))
+                        .unwrap_or_else(|| {
+                            "Цитата больше недоступна. Выберите заново или отмените.".to_owned()
+                        })
+                };
+                let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Отменить").clicked() {
+                        m.text_selection.cancel_pending(peer);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(line).color(p.text))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
+                });
+            } else if let Some(line) = m
                 .replies
                 .get(&peer)
                 .and_then(|id| reply_line(m, peer, *id, &p))
@@ -2373,7 +2470,8 @@ fn pane(
             ui.add_enabled_ui(m.drafts_ready, |ui| {
                 crate::paste_guard::warning(ui, m, peer, p);
                 let removing = m.removing(peer);
-                if unavailable || removing {
+                let moved = m.moved(peer);
+                if unavailable || removing || moved {
                     // A local warning can still discard a transient edit.
                     ui.disable();
                 }
@@ -2413,6 +2511,8 @@ fn pane(
                                 .font(egui::FontId::proportional(16.))
                                 .hint_text(if removing {
                                     "Ждём ответа Telegram о чате…"
+                                } else if moved {
+                                    "Группа стала супергруппой"
                                 } else {
                                     "Сообщение…"
                                 })
@@ -2501,7 +2601,21 @@ fn pane(
                     } else {
                         "Отправить"
                     };
-                    if icon(ui, Glyph::Send, action, false, p).clicked() {
+                    let quote_blocked = m.text_selection.blocked(peer);
+                    let quote_schedule = m.text_selection.has_pending(peer)
+                        && m.send_options(peer).schedule_date.is_some();
+                    let send = ui
+                        .add_enabled_ui(!quote_blocked && !quote_schedule, |ui| {
+                            icon(ui, Glyph::Send, action, false, p)
+                        })
+                        .inner;
+                    if quote_blocked {
+                        send.on_disabled_hover_text(
+                            "Цитата проверяется или отменена. Текст останется в поле.",
+                        );
+                    } else if quote_schedule {
+                        send.on_disabled_hover_text("Цитаты не поддерживают отложенную отправку.");
+                    } else if question::pressed(&send) {
                         m.request_send(peer);
                     }
                 });
@@ -2565,6 +2679,25 @@ pub(crate) fn shared_history_input_allowed(input: &egui::InputState) -> bool {
         })
         && !input.key_pressed(egui::Key::Escape)
 }
+/// Raw focus loss wins even if a later same-batch focus gain restores the
+/// final flag. Also usable on logic-only/minimized frames before worker poll.
+pub(crate) fn privacy_lost(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        !i.focused
+            || !i.raw.focused
+            || i.viewport().focused == Some(false)
+            || i.viewport().visible() == Some(false)
+            || i.viewport().minimized == Some(true)
+            || i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            || i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+    })
+}
+
 pub(crate) fn active_window(input: &egui::InputState) -> bool {
     input.focused && input.viewport().visible() != Some(false)
 }
@@ -2583,7 +2716,7 @@ pub fn render(
         ui.ctx(),
         m.auth == oblique_telegram::Auth::Authorized
             && !p.streamer.on()
-            && !global_search::privacy_lost(ui.ctx())
+            && !privacy_lost(ui.ctx())
             && inline_copy_modal_free(m),
     );
     // The editor can keep its widget focus after the window loses focus.
@@ -2613,6 +2746,15 @@ pub fn render(
         });
         false
     });
+    let mut text_state = std::mem::take(&mut m.text_selection);
+    if p.streamer.on() || m.global_search.is_open() {
+        text_state.cover();
+    } else if !active || privacy_lost(ui.ctx()) {
+        text_state.pause();
+    }
+    text_state.revalidate_model(m);
+    text_state.begin_frame(ui.ctx());
+    m.text_selection = text_state;
     m.line.begin_frame();
     m.guard.enabled = s.paste_guard;
     m.enter_sends = s.enter_sends;
@@ -2642,14 +2784,10 @@ pub fn render(
     m.apply_dialog_order();
     m.folders.hide_all = s.theme.hide_all_chats;
     m.prepare_folder_frame();
-    if compact && m.primary.is_some() {
-        global_search::cancel(m);
-    }
-    let (global_escape, cancel) = global_search::escape(ui.ctx(), &mut m.global_search);
-    if let Some(cancel) = cancel {
-        global_search::dispatch(m, p.streamer, cancel);
-    }
-    let keys = if global_escape || m.global_search.is_open() {
+    let quote_escape = !m.global_search.is_open()
+        && m.guard.pending.is_none()
+        && m.text_selection.escape(ui.ctx());
+    let keys = if quote_escape {
         chat_keys::Navigation::default()
     } else {
         chat_keys::handle(ui.ctx(), m, compact)
@@ -2665,7 +2803,8 @@ pub fn render(
                 let mut pick = None;
                 ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for d in m.dialogs.iter().filter(|d| !d.archived).take(10) {
+                        let listed = m.dialogs.iter().filter(|d| !d.archived && !m.moved(d.peer));
+                        for d in listed.take(10) {
                             let hide = p.streamer.list(d.peer, d.group.as_deref());
                             let title = if hide.name {
                                 streamer::HIDDEN.to_owned()
@@ -2755,9 +2894,18 @@ pub fn render(
                 });
             });
         m.shared_history_cancel();
+        m.text_selection.cover();
+        m.text_selection.finish_frame(ui.ctx());
         return route;
     };
     let split = ui.available_width() >= 720.;
+    if m.secondary.is_some() && split {
+        m.text_selection
+            .secondary_painted(ui.ctx().content_rect().width());
+    } else {
+        m.text_selection.secondary_hidden();
+    }
+    m.split_fits = split;
     let pinned_visible = [active, active && split && m.secondary.is_some()];
     pinned_bar::reconcile_model(m, p.streamer, pinned_visible);
     if active && m.online() {
@@ -2827,6 +2975,10 @@ pub fn render(
         m.shared_history_end_frame();
         details::finish_shared_jump(ui.ctx(), m);
     }
+    let mut text_state = std::mem::take(&mut m.text_selection);
+    text_state.revalidate_model(m);
+    text_state.finish_frame(ui.ctx());
+    m.text_selection = text_state;
     route
 }
 

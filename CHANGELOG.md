@@ -96,6 +96,10 @@
   приложении пока ничего не изменилось: сохранить можно только небольшой
   текстовый файл.
 * В списке чатов видно время последнего сообщения, а в группах и имя автора.
+* «Поиск по сообщениям» находит слова во всех чатах аккаунта, а не только
+  в загруженных. Результат открывает чат на найденном сообщении. Запрос уходит
+  в Telegram только по Enter или кнопке «Найти». Потеря связи не стирает
+  ни запрос, ни найденное в чатах списка.
 * На вкладках папок видно число непрочитанных чатов. Если у всех этих
   чатов отключены уведомления, вместо цветного фона у числа контур. Можно считать только чаты с уведомлениями.
 * Вкладку «Все чаты» можно скрыть.
@@ -135,6 +139,11 @@
   отказывал уже после подтверждения. Из личного чата с таймером и из любого
   чата с запретом копирования пересылать по-прежнему нельзя. В группах и каналах
   решает только таймер самого сообщения.
+* В личном чате можно ответить с цитатой: выделите часть сообщения мышью и
+  выберите «Ответить с цитатой» в меню правой кнопки. Если сообщение
+  изменилось или удалено, ответ не уходит и не превращается в обычный. Пока
+  такой ответ ждёт повтора, старая сборка не откроет очередь сообщений этого
+  аккаунта.
 * Удалить можно любое сообщение, на которое у вас есть право, и не только
   у себя. Вопрос говорит, у кого оно исчезнет, а флажок выбирает, удалять ли
   его у собеседника или у участников группы. Раньше удалялись только свои тексты
@@ -190,6 +199,10 @@ If Telegram has not confirmed a forward, it waits as a line above the message fi
 of the other chat, even after a restart, and the list shows this chat. Only you can
 repeat it. While there is such a line, an older build cannot open the queue of messages
 of this account.
+In a private chat you can answer with a quote: mark a part of a message and choose
+"Ответить с цитатой" in its menu. If the message has changed or is gone, the answer
+does not go out and does not turn into an ordinary one. While such an answer waits for
+a repetition, an older build cannot open the queue of messages of this account.
 An answer to another message can be forwarded as well. A text can also go to a bot
 and into a chat with an auto-delete timer or closed for copying. Nothing goes out of a
 private chat with such a timer or a chat closed for copying. In groups and channels only
@@ -197,6 +210,10 @@ the timer of the message itself counts.
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.
+**Поиск по сообщениям** finds words in all chats of the account, not only in
+the loaded ones, and opens the chat at the message. The words go to Telegram only
+on Enter or with the button. A lost connection erases neither them nor the results
+in the listed chats.
 The folder tabs show how many of their chats are unread.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 

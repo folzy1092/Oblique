@@ -251,8 +251,9 @@ impl FolderState {
         };
         if surface(&self.book, scope) == Surface::Tabs {
             let unread = dialogs.iter().enumerate().filter(|(_, dialog)| {
-                let lost = matches!(dialog.group.as_deref(), Some(GroupInfo::Unavailable));
-                !lost && is_unread(dialog.unread, dialog.unread_mark)
+                let group = dialog.group.as_deref();
+                let gone = matches!(group, Some(GroupInfo::Unavailable | GroupInfo::Migrated));
+                !gone && is_unread(dialog.unread, dialog.unread_mark)
             });
             let mut near = 0;
             let facts = unread.map(|(place, dialog)| {

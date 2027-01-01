@@ -747,10 +747,13 @@ mod tests {
             ..Settings::default()
         };
         let mut wallpaper = Default::default();
+        let mut time = 0.;
         let mut draw = |m: &mut Model, events| {
+            time += 0.05;
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     focused: true,
+                    time: Some(time),
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
                         vec2(1440., 800.),
@@ -794,6 +797,26 @@ mod tests {
                 modifiers: Default::default(),
             }],
         );
+        // A text press may become a drag, depending on platform font
+        // geometry. Nothing may acknowledge the other pane, and an
+        // undecided text press must be allowed to wait for its release.
+        assert!(matches!(
+            m.commands.as_slice(),
+            [] | [Command::Read {
+                peer: PeerId(1),
+                ..
+            }]
+        ));
+        assert!(m.timelines[&PeerId(2)].passive);
+        draw(
+            &mut m,
+            vec![egui::Event::PointerButton {
+                pos,
+                pressed: false,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            }],
+        );
         assert!(matches!(
             m.commands.as_slice(),
             [Command::Read {
@@ -824,7 +847,7 @@ mod tests {
             button: egui::PointerButton::Primary,
             modifiers: Default::default(),
         };
-        let retry = draw(&mut m, vec![click(pos, false)]).expect("retry control");
+        let retry = draw(&mut m, vec![]).expect("retry control");
         draw(
             &mut m,
             vec![egui::Event::PointerMoved(retry), click(retry, true)],

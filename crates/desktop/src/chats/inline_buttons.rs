@@ -336,7 +336,7 @@ fn copy_context(
                 egui::Button::new("Callback недоступен: не текст UTF-8"),
             );
         } else if ui.button("Скопировать callback").clicked()
-            && !super::global_search::privacy_lost(ui.ctx())
+            && !super::privacy_lost(ui.ctx())
             && lease(ui.ctx(), menu_key()).is_some_and(|l| l.matches(response.id, keyboard))
             && let Some(text) = button.callback_copy_text()
         {

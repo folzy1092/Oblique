@@ -76,6 +76,7 @@ mod poll_state;
 mod polls;
 pub use polls::PollView;
 pub mod profile;
+pub mod quote_reply_state;
 mod reaction_counts;
 pub use reaction_counts::{ORDINARY_REACTIONS, ReactionCounts};
 pub use server_clock::ServerClock;
@@ -262,6 +263,9 @@ pub const FOLDER_CHATS: usize = 100;
 /// The most messages of one `Command::Answered`.
 pub const ANSWERED: usize = 100;
 
+/// The most bytes of the words which the search over all chats takes.
+pub const GLOBAL_QUERY: usize = 512;
+
 /// The most messages of one `Command::CheckDeletion`, as in MawGram.
 pub const DELETED_AT_ONCE: usize = 100;
 
@@ -368,27 +372,14 @@ pub enum Command {
         before: Option<MessageId>,
         query: String,
     },
-    /// Explicit global search. The view owns one strong lease; dropping it
-    /// revokes this entire search. Search and request IDs increase per scope.
-    StartGlobalSearch {
-        scope: Scope,
-        search: u64,
+    /// One page of the search over all chats, asked for with Enter or a button.
+    /// Dropping the lease ends the wait for its answer.
+    GlobalSearch {
         request: u64,
         query: String,
-        include_archive: bool,
-        ticket: std::sync::Weak<()>,
-    },
-    ContinueGlobalSearch {
-        scope: Scope,
-        search: u64,
-        request: u64,
-        retry: bool,
-        ticket: std::sync::Weak<()>,
-    },
-    CancelGlobalSearch {
-        scope: Scope,
-        search: u64,
-        request: u64,
+        after: Option<GlobalSearchCursor>,
+        /// Only the chats of the archive instead of all.
+        archive: bool,
         ticket: std::sync::Weak<()>,
     },
     /// Explicit read of a visible pinned bar. Each pane owns one strong lease.
@@ -494,6 +485,18 @@ pub enum Command {
         /// Supplied by the native composer only. Never persisted in the journal.
         draft: Option<(oblique_store::DraftMark, oblique_store::PruneDrafts)>,
     },
+    /// One explicit same-chat ordinary quote send. The source witness is
+    /// ephemeral; only a salted metadata guard may enter the outbox.
+    SendQuote {
+        scope: Scope,
+        request: u64,
+        peer: PeerId,
+        text: String,
+        quote: quote_reply_state::Request,
+        options: SendOptions,
+        draft: Option<(oblique_store::DraftMark, oblique_store::PruneDrafts)>,
+        ticket: std::sync::Weak<()>,
+    },
     /// Read the original revision after an unsuccessful edit. No replacement
     /// text or write is part of this request.
     CheckEdit {
@@ -582,17 +585,39 @@ pub enum ChatRemoval {
     Delete,
 }
 
-/// Presentation state of one explicit global-message search lifetime.
+/// Where a page of the search over all chats has ended. Telegram wants all of
+/// it back for the next one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlobalSearchStatus {
-    Idle,
-    Loading,
-    More,
+pub struct GlobalSearchCursor {
+    pub rate: i32,
+    pub peer: PeerId,
+    pub id: MessageId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalSearchEnd {
+    /// An unaddressable hit may erase a result from any earlier page.
+    /// No rows or positional boundary from this search remain trustworthy.
+    Invalidated,
+    More(GlobalSearchCursor),
     Complete,
+    /// There may be more messages, but no way leads to them.
     Partial,
-    Failed,
-    Retryable,
-    Cancelled,
+}
+
+/// Negative evidence from this page, scoped to this one search. Message IDs
+/// alone are ambiguous across channels. A denied continuation revokes its peer.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct SearchRedactions {
+    pub messages: Vec<(PeerId, MessageId)>,
+    pub peers: Vec<PeerId>,
+}
+
+/// A message of that search. Its chat need not be in the list.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FoundMessage {
+    pub title: String,
+    pub message: Message,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -841,22 +866,20 @@ pub enum Event {
         request: u64,
         error: Failure,
     },
-    /// IDs only. The view must separately revalidate a hit before showing
-    /// its content or navigating. Revocation updates use the same search and
-    /// latest request ID; they are not new requests.
+    /// The rows stand in the order of the answer. They are for reading only.
     GlobalSearch {
-        scope: Scope,
-        search: u64,
         request: u64,
-        status: GlobalSearchStatus,
-        hits: Vec<(PeerId, MessageId)>,
+        rows: Vec<FoundMessage>,
+        redactions: SearchRedactions,
+        end: GlobalSearchEnd,
+        /// Telegram has found more on this page than the rows show.
+        hidden: bool,
+        /// How many messages there are on all pages, if Telegram knows it.
+        count: Option<usize>,
     },
     GlobalSearchFailed {
-        scope: Scope,
-        search: u64,
         request: u64,
         error: Failure,
-        retryable: bool,
     },
     /// Read-only pin IDs with bounded admitted text previews. Unknown differs from empty.
     /// Ordered invalidations carry the last request ID, not a new request.
@@ -1419,14 +1442,12 @@ impl Telegram {
         {
             return Err(Failure::Stale);
         }
-        if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
+        if matches!(&command, Command::SendQuote { scope: sent, .. } if *sent != scope)
+            || matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::VotePoll { view, .. } if view.scope() != scope)
             || matches!(&command, Command::CreateGroup { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::CreateChannel { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::InviteToGroup { scope: sent, .. } if *sent != scope)
-            || matches!(&command, Command::StartGlobalSearch { scope: sent, .. }
-                | Command::ContinueGlobalSearch { scope: sent, .. }
-                | Command::CancelGlobalSearch { scope: sent, .. } if *sent != scope)
             || matches!(&command, Command::ReadPins { scope: sent, .. } | Command::ClosePins { scope: sent, .. } if *sent != scope)
         {
             return Err(Failure::Stale);
@@ -1598,7 +1619,7 @@ pub enum FailureScope {
     Search(PeerId, u64),
     SharedHistory(u64),
     SharedHistoryOpen(u64),
-    GlobalSearch(Scope, u64, u64),
+    GlobalSearch(u64),
     Pins(Scope, u8, u64, PeerId),
     Answered(PeerId, u64),
     Send(PeerId, u64),
@@ -1652,13 +1673,7 @@ impl FailureScope {
                 request,
                 error,
             },
-            Self::GlobalSearch(scope, search, request) => Event::GlobalSearchFailed {
-                scope,
-                search,
-                request,
-                error,
-                retryable: false,
-            },
+            Self::GlobalSearch(request) => Event::GlobalSearchFailed { request, error },
             Self::Pins(scope, pane, request, peer) => Event::PinsFailed {
                 scope,
                 pane,
@@ -1893,26 +1908,9 @@ impl Command {
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
-            Self::StartGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            }
-            | Self::ContinueGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            }
-            | Self::CancelGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            } => FailureScope::GlobalSearch(scope, search, request),
             Self::SharedHistory { id, .. } => FailureScope::SharedHistory(id),
             Self::SharedHistoryOpen { id, .. } => FailureScope::SharedHistoryOpen(id),
+            Self::GlobalSearch { request, .. } => FailureScope::GlobalSearch(request),
             Self::ReadPins {
                 scope,
                 pane,
@@ -1928,7 +1926,9 @@ impl Command {
                 ..
             } => FailureScope::Pins(scope, pane, request, peer),
             Self::Answered { peer, request, .. } => FailureScope::Answered(peer, request),
-            Self::Send { peer, request, .. } => FailureScope::Send(peer, request),
+            Self::Send { peer, request, .. } | Self::SendQuote { peer, request, .. } => {
+                FailureScope::Send(peer, request)
+            }
             Self::Read {
                 peer,
                 request,
@@ -1971,35 +1971,17 @@ impl Command {
             Self::Search { query, before, .. } => {
                 before.is_none_or(|id| id.0 > 0) && query.len() <= 1024 && !query.trim().is_empty()
             }
-            Self::StartGlobalSearch {
-                scope,
-                search,
+            Self::GlobalSearch {
                 request,
                 query,
+                after,
                 ..
             } => {
-                global_search::Scope::new(scope.account.0, scope.generation).is_some()
-                    && *search > 0
-                    && *request > 0
-                    && query.len() <= 512
+                *request > 0
+                    && after.is_none_or(|after| after.id.0 > 0)
+                    && query.len() <= GLOBAL_QUERY
                     && !query.trim().is_empty()
                     && !query.chars().any(char::is_control)
-            }
-            Self::ContinueGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            }
-            | Self::CancelGlobalSearch {
-                scope,
-                search,
-                request,
-                ..
-            } => {
-                global_search::Scope::new(scope.account.0, scope.generation).is_some()
-                    && *search > 0
-                    && *request > 0
             }
             Self::ReadPins {
                 scope,
@@ -2079,6 +2061,23 @@ impl Command {
                 indices,
                 ..
             } => *request > 0 && view.valid_selection(indices),
+            Self::SendQuote {
+                scope,
+                request,
+                peer,
+                text,
+                quote,
+                options,
+                ticket,
+                ..
+            } => {
+                options.check_schedule()?;
+                *request > 0
+                    && options.schedule_date.is_none()
+                    && valid_text(text)
+                    && ticket.strong_count() > 0
+                    && quote.valid_for(*scope, *peer)
+            }
             Self::Send {
                 text,
                 reply_to,
@@ -2141,12 +2140,13 @@ impl Drop for Command {
             | Self::SubmitCode(value)
             | Self::SubmitPassword(value)
             | Self::Search { query: value, .. }
-            | Self::StartGlobalSearch { query: value, .. }
+            | Self::GlobalSearch { query: value, .. }
             | Self::CheckEdit {
                 expected: value, ..
             }
             | Self::CreateGroup { title: value, .. }
-            | Self::Send { text: value, .. } => value.zeroize(),
+            | Self::Send { text: value, .. }
+            | Self::SendQuote { text: value, .. } => value.zeroize(),
             Self::Edit { expected, text, .. } => {
                 expected.zeroize();
                 text.zeroize();

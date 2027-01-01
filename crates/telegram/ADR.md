@@ -21,6 +21,7 @@ MawGram commit 005e8da85278b1840fb67e38e31a21a6d253cd76 was inspected read-only.
 | intro/intro_phone.cpp, intro_code.cpp, intro_password_check.cpp, intro_qr.cpp | auth.rs and wire.rs handle phone challenges, QR refresh, migration, password verification and typed failures. The official API credentials must be the project's own. |
 | main/main_domain.h and .cpp | The reference has both account caps set to 100. One worker belongs to one local account and screen generation. Synthetic roster limits are independently checked in migration. |
 | apiwrap.cpp, data/data_histories.cpp | chats.rs projects dialogs, history pages, search, read-through receipts, typing and plain text replies. An outgoing random ID is committed before invoking messages.sendMessage. |
+| api/api_messages_search.cpp, data/data_search_controller.cpp | global_search.rs reads one page of messages.searchGlobal, whose people and chats give each row its title, author and limits. The worker keeps neither the words nor the results of a search. Only the chats and people of an answer are known afterwards, like those of any other answer. The window sends the place of the next page back, and the wait ends when the window drops its lease or after 8 seconds. Nor does the worker compare an answer with earlier deletions: if the index of Telegram is behind, a deleted message can stand among the results again, as in MawGram. |
 | api/api_editing.cpp, data/data_histories.cpp | actions.rs checks one outgoing plain-text message before an edit. |
 | history/history_item.cpp, boxes/delete_messages_box.cpp, data/data_histories.cpp | message_delete.rs has the rules for who may delete a message and for whom. account/message_delete.rs reads the messages, offers what can go and sends one confirmed deletion. |
 | window/window_peer_menu.cpp, apiwrap.cpp | actions.rs sets a single dialog's pin or archive state. account.rs also handles individual changes from other sessions. |
@@ -145,6 +146,16 @@ An answer in the same chat carries a number, and the window looks for that messa
 The short packets of private chats and small groups describe nobody. If such a packet comes from a person whose name is not known, or forwards something of one, the worker reads the difference instead (`Names::strange`), as MawGram does in `api_updates.cpp`. The message then counts as a missed one, so its notification can come about a second later. Every page of the list teaches its names too, as long as there is room for them.
 
 For a message of another chat, a story or a scheduled message only the header itself is shown: name, quote and kind. There is no request and no way to open it. A header which names the author of a message in the same chat, as for an answer across two topics, still points to that message. Pictures inside of the header, formatting in a quote, the chat's name beside the author, a bot's name (`via`) and the special phrases for announcements are missing. Scripted checks are in `src/headers/tests.rs` and `src/account/tests/answered.rs`. Real chats, topics and imported histories remain unverified.
+
+## NET-05 · An answer with a quote
+
+Only a text in a private chat can be quoted (`src/quote_reply_state.rs`). The window marks a part of one row. It keeps the text of the quote only after the person has chosen it, and never writes it down.
+
+**Enter is the decision.** Before it the quote belongs to the window: another chat, another page, a photograph, streamer mode or a loaded change of the row end it, and the person has to choose again. Another window in front does not. After it the message goes out like any other. Opening something else does not take it back. Only a lock, a sign-out, another account, a lost connection, a forbidden copy or a change of the quoted message does.
+
+**The worker reads three times before it writes** (`submit.rs`): the rights in the chat, the message itself, and the rights once more. It compares the message with the row which the person has seen. Packets which have come meanwhile do not count, because an account with groups always has some, and these answers are as new as they are. A changed quote is refused by Telegram as well. Nothing ever turns into an ordinary answer.
+
+The outbox stores the number of the message, the place of the quote and a digest with its own salt (`guard.rs`), no word of it. «Повторить» reads the message again and builds the quote from it, if the digest still fits. A forward with a quote is no record of ours. An older program calls a record with a quote corrupt. Scripted checks are in [quote_reply.rs](src/account/tests/quote_reply.rs).
 
 ## NET-05 · What others have read
 

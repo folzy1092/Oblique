@@ -12,6 +12,7 @@ impl Model {
         if let Some(t) = self.timelines.get_mut(&channel) {
             t.hide_authors(author);
         }
+        self.global_search.hide_authors(channel);
         self.folders.plan.unsigned(channel, author);
     }
 }

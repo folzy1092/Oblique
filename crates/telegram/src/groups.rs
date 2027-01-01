@@ -196,6 +196,12 @@ impl GroupInfo {
         !matches!(self, Self::Active(_))
     }
 
+    /// Whether nothing of this chat can be read any more. An ordinary group
+    /// stays in the list with its messages after the account has left it.
+    pub fn lost(&self, peer: PeerId) -> bool {
+        *self == Self::Unavailable || *self == Self::Left && peer.0 < -1_000_000_000_000
+    }
+
     /// A protected group shows its messages, but nothing of them may leave it.
     pub fn may_copy(&self) -> bool {
         matches!(self, Self::Active(details) if !details.protected)

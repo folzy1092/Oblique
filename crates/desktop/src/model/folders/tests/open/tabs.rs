@@ -452,12 +452,17 @@ fn a_tab_has_the_number_of_its_unread_chats() {
     ];
     assert_eq!(tabs(&mut screen, &mut m), now);
 
-    // Nobody can read a chat which the account has lost.
+    // Nobody can read a chat which the account has lost, and the list has a
+    // supergroup instead of the group which it was before.
     let i = m.indices[&PeerId(3)];
-    m.dialogs[i].group = Some(std::sync::Arc::new(GroupInfo::Unavailable));
-    unread(&mut m, 4, 0);
     let one = ["Все чаты", "Все", "Люди"].map(|tab| format!("{tab}, 1 непрочитанный чат"));
-    assert_eq!(tabs(&mut screen, &mut m), one);
+    for gone in [GroupInfo::Unavailable, GroupInfo::Migrated] {
+        m.dialogs[i].group = Some(std::sync::Arc::new(gone));
+        for count in [1, 0] {
+            unread(&mut m, 4, count);
+        }
+        assert_eq!(tabs(&mut screen, &mut m), one);
+    }
 }
 
 /// The fill and the line of the number on the first tab.
@@ -602,6 +607,18 @@ fn the_keyboard_goes_from_one_folder_to_the_next() {
     m.filter.clear();
     assert!(screen.ctx.memory(|mem| mem.has_focus(field)));
     screen.ctx.memory_mut(|mem| mem.surrender_focus(field));
+    // The search stands in place of the tabs.
+    m.global_search.open();
+    screen.settle(&mut m);
+    for text in [true, false] {
+        if !text {
+            let field = crate::chats::global_search::query_id();
+            screen.ctx.memory_mut(|mem| mem.surrender_focus(field));
+        }
+        assert_eq!(go(&mut screen, &mut m, DOWN), (work, chat));
+    }
+    m.global_search.close();
+    screen.settle(&mut m);
     // From the archive it goes on to the first folder.
     m.select_folder(true);
     assert_eq!(go(&mut screen, &mut m, DOWN), (work, None));

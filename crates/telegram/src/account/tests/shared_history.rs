@@ -99,7 +99,7 @@ async fn shared_file_and_link_use_exact_filter_and_fresh_permissions() {
             }
             script(raw)
         });
-        let mut c = authorized_fixture(&a, rpc).await;
+        let mut c = active_read_fixture(&a, rpc).await;
         let mut pager = Pager::new(current(), kind).unwrap();
         let request = pager.request(current()).unwrap().unwrap();
         let consent = Arc::new(());
@@ -148,7 +148,7 @@ async fn shared_revocation_during_preflight_prevents_search() {
         revoke.borrow_mut().take();
         Ok(documents::full(false))
     });
-    let mut c = authorized_fixture(&a, rpc).await;
+    let mut c = active_read_fixture(&a, rpc).await;
     let mut pager = Pager::new(current(), Kind::Link).unwrap();
     let request = pager.request(current()).unwrap().unwrap();
     assert_eq!(
@@ -179,7 +179,7 @@ async fn shared_wrong_slot_and_postcheck_denial_release_nothing() {
         .request(wrong)
         .unwrap()
         .unwrap();
-    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let mut c = active_read_fixture(&a, scripted(vec![])).await;
     assert_eq!(
         c.command(Command::SharedHistory {
             id: 1,
@@ -192,7 +192,7 @@ async fn shared_wrong_slot_and_postcheck_denial_release_nothing() {
     assert!(events.try_recv().is_err());
     drop(c);
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(
+    let mut c = active_read_fixture(
         &a,
         scripted(vec![
             (USER, Ok(documents::full(false))),
@@ -255,7 +255,7 @@ async fn shared_open_is_bounded_passive_context_and_revalidates_exact_label() {
             }
             script(raw)
         });
-        let mut c = authorized_fixture(&a, rpc).await;
+        let mut c = active_read_fixture(&a, rpc).await;
         c.command(Command::SharedHistory {
             id: 1,
             request: request.clone(),
@@ -407,7 +407,7 @@ fn forum_and_shared_dispatch_barriers_keep_independent_scopes() {
 async fn shared_malformed_payload_is_scoped_but_raw_transport_is_not() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let consent = Arc::new(());
-    let mut c = authorized_fixture(
+    let mut c = active_read_fixture(
         &a,
         scripted(vec![
             (USER, Ok(documents::full(false))),
@@ -471,7 +471,7 @@ async fn shared_malformed_payload_is_scoped_but_raw_transport_is_not() {
 async fn shared_malformed_rights_payload_is_scoped() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let consent = Arc::new(());
-    let mut c = authorized_fixture(&a, scripted(vec![(USER, Ok(vec![1, 2, 3]))])).await;
+    let mut c = active_read_fixture(&a, scripted(vec![(USER, Ok(vec![1, 2, 3]))])).await;
     let request = Pager::new(current(), Kind::Link)
         .unwrap()
         .request(current())
@@ -511,7 +511,7 @@ async fn shared_ticket_revoked_while_ui_queue_is_full_never_emits_positive_page(
         *observed.borrow_mut() += 1;
         script(raw)
     });
-    let mut c = authorized_fixture(&a, rpc).await;
+    let mut c = active_read_fixture(&a, rpc).await;
     let consent = Arc::new(());
     let ticket = Arc::downgrade(&consent);
     let request = Pager::new(current(), Kind::Link)
@@ -554,7 +554,7 @@ async fn shared_contradictory_same_id_user_empty_is_scoped() {
     let encoded = documents::full(false);
     let mut full = t::users::UserFull::from_bytes(&encoded[4..]).unwrap();
     full.users.push(t::UserEmpty { id: 6 }.into());
-    let mut c = authorized_fixture(
+    let mut c = active_read_fixture(
         &a,
         scripted(vec![(USER, Ok(e::users::UserFull::Full(full).to_bytes()))]),
     )

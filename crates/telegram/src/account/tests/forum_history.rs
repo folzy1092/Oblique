@@ -119,7 +119,7 @@ fn history(rows: Vec<e::Message>, count: i32) -> Vec<u8> {
     .to_bytes()
 }
 async fn live(a: &Account, rpc: Script) -> Connected<'_> {
-    let c = authorized_fixture(a, rpc).await;
+    let c = active_read_fixture(a, rpc).await;
     c.wire
         .session
         .cache_peers(vec![PeerInfo::from(e::Chat::Channel(channel()))])
@@ -452,7 +452,7 @@ async fn real_actor_requires_loaded_forum_and_emits_only_scoped_history() {
     };
     message.peer_id = dialog.peer.clone();
     let dialogs = e::messages::Dialogs::Slice(d).to_bytes();
-    let mut c = authorized_fixture(
+    let mut c = active_read_fixture(
         &owner,
         scripted(vec![
             (f::messages::GetDialogs::CONSTRUCTOR_ID, Ok(dialogs)),
@@ -490,7 +490,7 @@ async fn real_actor_requires_loaded_forum_and_emits_only_scoped_history() {
 #[tokio::test]
 async fn live_topic_edit_and_create_revoke_only_loaded_forum_without_rpc() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
-    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let mut c = active_read_fixture(&a, scripted(vec![])).await;
     c.groups.watch(&[crate::Dialog {
         peer: PEER,
         group: Some(Arc::new(forum())),

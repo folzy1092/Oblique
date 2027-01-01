@@ -332,7 +332,7 @@ pub(crate) fn dispatch(
             request,
             message,
         } => {
-            if !super::global_search::privacy_lost(ctx)
+            if !super::privacy_lost(ctx)
                 && can_navigate(model, streamer, key, message, visible)
                 && matches!(model.pinned_bars.navigate(key,true,|id| id==message),Some(Demand::Navigate{request:r,message:m,..}) if r==request && m==message)
             {
@@ -374,7 +374,7 @@ pub(crate) fn auto_load_drawn(
     streamer: Streamer,
     allowed: bool,
 ) {
-    if !allowed || super::global_search::privacy_lost(ctx) {
+    if !allowed || super::privacy_lost(ctx) {
         close_all(model);
         return;
     }
@@ -398,7 +398,7 @@ pub(crate) fn auto_load_drawn(
 /// Reserve the same compact toolbar slot when denied to avoid shifting the
 /// other actions as privacy changes, but expose no interactive widget.
 pub(crate) fn toolbar(ui: &mut Ui, model: &mut Model, p: Palette, pane: Pane, visible: bool) {
-    let visible = visible && !super::global_search::privacy_lost(ui.ctx());
+    let visible = visible && !super::privacy_lost(ui.ctx());
     let key = current_key(model, p.streamer, pane, visible);
     #[cfg(test)]
     ui.ctx()
@@ -445,7 +445,7 @@ pub(crate) fn panel(
     pane: Pane,
     visible: bool,
 ) -> Vec<Demand> {
-    let visible = visible && !super::global_search::privacy_lost(ui.ctx());
+    let visible = visible && !super::privacy_lost(ui.ctx());
     let Some(key) = current_key(model, p.streamer, pane, visible) else {
         return bars.close(pane).into_iter().collect();
     };

@@ -2,7 +2,7 @@
 //! The question before a chat is left or deleted (OB-CHAT-MENU-01). MawGram
 //! 005e8da8, boxes/moderate_messages_box.cpp. One answer belongs to one chat of
 //! one connection and is used once. Nothing is ever repeated by itself.
-use super::global_search::privacy_lost;
+use super::privacy_lost;
 use super::question::{Pause, Reply, Sent, buttons, dialog, left, name, waiting};
 use crate::{model::Model, streamer::Hide, theme::Palette};
 use eframe::egui::{Context, Id};

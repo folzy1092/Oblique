@@ -57,7 +57,7 @@ How often: **D** = many times a day, **W** = about weekly, **R** = rarely. That 
 | Unread count, pin, archive, mute, mark read, leave, delete | works (no live proof) | ui/chats.rs:595; ui/model/chat_menu.rs | D | | | claude-review, OB-CHAT-MENU-01 |
 | Photos of people and groups | missing: letters on a colour | ui/chats.rs:354 | D | M | transfers | NET-07 |
 | Forum topics | missing: topics are mixed in one history | no `messages.getForumTopics` (tl:2846) | W | L, written +5096 | | #39 (astra-aux, now coordinator / proposed for codex-oblique) |
-| Global search of messages and public chats | missing: only loaded chats, one open chat, people by @name | no `searchGlobal` (tl:2663) | W | M | | free |
+| Global search of messages and public chats | messages of all chats work (no live proof), public chats and posts are missing | tg/global_search.rs; no `contacts.search`, no `channels.searchPosts` | W | S for the rest | | claude-review OB-SEARCH-GLOBAL-02 |
 | Contacts, search by @name, details of a person or group, new group, adding people, search in the open chat | works (no live proof) | #72, #73, #75 | W | | | claude-review |
 
 ### Writing

@@ -89,6 +89,7 @@ impl Outbox {
             random_id: line,
             text: String::new(),
             reply_to: None,
+            quote_guard: None,
             options,
             forward: Some(Forwarding { source, hide, rows }),
         });

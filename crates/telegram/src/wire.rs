@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -146,6 +146,12 @@ fn redact(err: InvocationError, proxy: bool, method: Option<u32>) -> RpcFailure 
         Rpc(e) if e.is("PASSWORD_HASH_INVALID") => Failure::InvalidPassword,
         Rpc(e) if e.is("PHONE_NUMBER_INVALID") => Failure::Input,
         Rpc(e) if e.is("API_ID_INVALID") || e.is("API_ID_PUBLISHED_FLOOD") => Failure::Credentials,
+        Rpc(e)
+            if method == Some(messages::SearchGlobal::CONSTRUCTOR_ID)
+                && e.is("SEARCH_QUERY_EMPTY") =>
+        {
+            Failure::Input
+        }
         Rpc(e) if e.is("USERNAME_NOT_OCCUPIED") || e.is("USERNAME_INVALID") => Failure::UnknownPeer,
         Rpc(e) if e.is("RANDOM_ID_DUPLICATE") => Failure::Unconfirmed,
         Rpc(e) if e.is("AUTH_KEY_DUPLICATED") => Failure::ConflictingSession,
@@ -291,8 +297,9 @@ struct Shared {
     home: Cell<Option<(Instant, Duration)>>,
     /// By method. The account stores a wait only when it is free again.
     waits: RefCell<HashMap<u32, Instant>>,
-    /// The session has been refused beside the account.
+    /// The session has been refused beside the account, or nothing answers.
     refused: Notify,
+    refusal_pending: Cell<bool>,
     doubted: Cell<Option<Instant>>,
 }
 
@@ -330,6 +337,7 @@ impl Shared {
                 let now = Instant::now();
                 if self.doubted.get().is_none_or(|last| now - last >= DOUBTS) {
                     self.doubted.set(Some(now));
+                    self.refusal_pending.set(true);
                     self.refused.notify_one();
                 }
             }
@@ -429,7 +437,10 @@ pub(crate) struct Wire {
     shared: Rc<Shared>,
     endpoint: Endpoint,
     updates: mpsc::Receiver<UpdatesLike>,
-    /// How many packets came before those which have been thrown away.
+    /// Small FIFO inspected by an explicit send. It is still part of the
+    /// actor queue, not yet applied to any account state or update counters.
+    inspected: VecDeque<UpdatesLike>,
+    /// How many packets still in the raw receiver precede the gap.
     before_gap: Option<usize>,
     #[cfg(test)]
     _keep_alive: Option<mpsc::Sender<UpdatesLike>>,
@@ -467,6 +478,7 @@ impl Wire {
             endpoint: Endpoint::Live(live),
             updates: pool.updates,
             before_gap: None,
+            inspected: VecDeque::new(),
             #[cfg(test)]
             _keep_alive: None,
             #[cfg(test)]
@@ -508,6 +520,7 @@ impl Wire {
             endpoint: Endpoint::Fixture(script.into()),
             updates,
             before_gap: None,
+            inspected: VecDeque::new(),
             _keep_alive: None,
             delay: Duration::ZERO,
         }
@@ -559,6 +572,7 @@ impl Wire {
             endpoint: Endpoint::Slow(script.into(), centres),
             updates,
             before_gap: None,
+            inspected: VecDeque::new(),
             _keep_alive: Some(tx),
             delay: Duration::ZERO,
         }
@@ -589,7 +603,50 @@ impl Wire {
 
     /// Packets already received, but not taken yet, and a gap not told yet.
     pub(crate) fn waiting(&self) -> usize {
-        self.updates.len() + usize::from(self.before_gap.is_some())
+        self.inspected.len() + self.updates.len() + usize::from(self.before_gap.is_some())
+    }
+
+    /// Snapshot for reads which can expose history or authorize a later action.
+    /// Unlike quote lookahead, observing it must not move any packet or consume
+    /// the pending transport marker. Only the account loop processes recovery.
+    pub(crate) fn mutation_clear(&self) -> bool {
+        self.waiting() == 0 && !self.shared.refusal_pending.get() && !self.updates.is_closed()
+    }
+
+    /// Look at already-received packets without reordering or applying them.
+    /// A busy receiver costs at most a small fixed number of inspections; it
+    /// must return to the ordinary actor loop rather than outrun recovery.
+    pub(crate) fn check_waiting(
+        &mut self,
+        inspect: impl Fn(&UpdatesLike) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        const LIMIT: usize = 16;
+        if self.before_gap.is_some()
+            || self.shared.refusal_pending.get()
+            || self.updates.is_closed()
+        {
+            return Err(Failure::Stale);
+        }
+        for packet in &self.inspected {
+            inspect(packet)?;
+        }
+        loop {
+            let count = self.updates.len();
+            if count == 0 {
+                return Ok(());
+            }
+            if count > LIMIT - self.inspected.len() {
+                return Err(Failure::Stale);
+            }
+            let packet = self.updates.try_recv().map_err(|_| Failure::Stale)?;
+            self.note_raw_take();
+            let result = inspect(&packet);
+            self.inspected.push_back(packet);
+            result?;
+            if self.before_gap.is_some() {
+                return Err(Failure::Stale);
+            }
+        }
     }
 
     /// Whatever has been received so far is older than these people.
@@ -597,10 +654,20 @@ impl Wire {
         self.statuses.keep(users, self.waiting());
     }
 
+    /// A read was given up, and nothing has answered for a while. See `next`.
+    pub(crate) fn doubt(&self) {
+        self.shared.refusal_pending.set(true);
+        self.shared.refused.notify_one();
+    }
+
     /// The next update. A session which has been refused for a picture makes
-    /// the account ask for missed updates, and the answer to that decides. It
-    /// also asks when packets have been thrown away.
+    /// the account ask for missed updates, and the answer to that decides. So
+    /// does a connection which may be dead. It also asks when packets have been
+    /// thrown away.
     pub(crate) async fn next(&mut self) -> Result<UpdatesLike, Failure> {
+        if let Some(packet) = self.inspected.pop_front() {
+            return Ok(packet);
+        }
         if self.before_gap == Some(0) {
             self.before_gap = None;
             return Ok(UpdatesLike::ConnectionClosed);
@@ -608,8 +675,16 @@ impl Wire {
         let update = tokio::select! {
             biased;
             update = self.updates.recv() => update.ok_or(Failure::Offline)?,
-            _ = self.shared.refused.notified() => return Ok(UpdatesLike::ConnectionClosed),
+            _ = self.shared.refused.notified() => {
+                self.shared.refusal_pending.set(false);
+                return Ok(UpdatesLike::ConnectionClosed);
+            }
         };
+        self.note_raw_take();
+        Ok(update)
+    }
+
+    fn note_raw_take(&mut self) {
         let left = self.updates.len();
         // Nobody else makes room, so a full buffer is seen here.
         if left + 1 >= ROOM {
@@ -618,7 +693,6 @@ impl Wire {
         if let Some(before) = &mut self.before_gap {
             *before -= 1;
         }
-        Ok(update)
     }
 
     pub(crate) fn take_wait(
@@ -660,6 +734,16 @@ impl Wire {
             return Err(Failure::Unsupported);
         }
         Ok(decoded)
+    }
+
+    /// For a request whose answer alone may be at fault. That says nothing
+    /// about the connection, which `Failure::Protocol` would end.
+    pub(crate) async fn invoke_apart<R: tl::RemoteCall + tl::Identifiable>(
+        &self,
+        request: &R,
+    ) -> Result<R::Return, Failure> {
+        let body = self.raw(request).await?;
+        decode(&body).map_err(|_| Failure::Unsupported)
     }
 
     pub(crate) async fn checked_read_origin<R: tl::RemoteCall + tl::Identifiable>(
@@ -965,6 +1049,14 @@ mod tests {
         }
         let invite = refused(messages::AddChatUser::CONSTRUCTOR_ID, 400, "USER_KICKED");
         assert_eq!(invite, RpcFailure::Invite(crate::InviteRefusal::Removed));
+        // Its own search says so in other words.
+        for (search, reason) in [
+            (messages::SearchGlobal::CONSTRUCTOR_ID, Failure::Input),
+            (messages::Search::CONSTRUCTOR_ID, Failure::Denied),
+        ] {
+            let expected = RpcFailure::Other(reason);
+            assert_eq!(refused(search, 400, "SEARCH_QUERY_EMPTY"), expected);
+        }
     }
 
     /// Other requests get the error which they have always got.

@@ -179,19 +179,6 @@ async fn pinned_final_rights_revocation_never_exposes_provisional_ids() {
 async fn pinned_fresh_closed_rights_revoke_both_panes() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let mut script = read(&[9]);
-    let global_reply = e::messages::Messages::Slice(t::messages::MessagesSlice {
-        inexact: false,
-        count: 1,
-        next_rate: None,
-        offset_id_offset: None,
-        search_flood: None,
-        messages: vec![text(20).into()],
-        topics: vec![],
-        chats: vec![],
-        users: vec![user(6, false)],
-    })
-    .to_bytes();
-    script.push((f::messages::SearchGlobal::CONSTRUCTOR_ID, Ok(global_reply)));
     script.extend(read(&[7]));
     script.extend([
         (USER, Ok(documents::full(false))),
@@ -201,28 +188,11 @@ async fn pinned_fresh_closed_rights_revoke_both_panes() {
     let mut c = authorized_fixture(&a, scripted(script)).await;
     let left = Arc::new(());
     let right = Arc::new(());
-    let global = Arc::new(());
     c.execute(open(0, 1, &left)).await.unwrap();
     snapshot(&mut events, 0, 1, Some(&[9]), true, false);
-    c.execute(Command::StartGlobalSearch {
-        scope: S,
-        search: 1,
-        request: 1,
-        query: "fixture".into(),
-        include_archive: false,
-        ticket: Arc::downgrade(&global),
-    })
-    .await
-    .unwrap();
-    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
-        scope:S, search:1, request:1, status:crate::GlobalSearchStatus::Complete, hits,
-    } if hits == vec![(PeerId(6), MessageId(20))]));
     c.execute(open(1, 1, &right)).await.unwrap();
     snapshot(&mut events, 1, 1, Some(&[7]), true, false);
     assert_eq!(c.execute(open(0, 2, &left)).await, Err(Failure::Denied));
-    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
-        scope:S, search:1, request:1, status:crate::GlobalSearchStatus::Partial, hits,
-    } if hits.is_empty()));
     snapshot(&mut events, 1, 1, None, false, true);
     assert!(matches!(events.try_recv().unwrap(), Event::Sharing(rows)
         if rows == vec![(PeerId(6), true)]));
@@ -231,84 +201,56 @@ async fn pinned_fresh_closed_rights_revoke_both_panes() {
     assert!(events.try_recv().is_err());
 }
 
-fn global_page(id: i32) -> Vec<u8> {
-    e::messages::Messages::Slice(t::messages::MessagesSlice {
-        inexact: false,
-        count: 1,
-        next_rate: None,
-        offset_id_offset: None,
-        search_flood: None,
-        messages: vec![text(id).into()],
-        topics: vec![],
-        chats: vec![],
-        users: vec![user(6, false)],
-    })
-    .to_bytes()
-}
-
+/// The pinned messages are shown only where everything is allowed. A search shows
+/// what Telegram finds, so a refusal there says nothing about its rows.
 #[tokio::test]
-async fn pinned_blocked_full_fences_future_global_until_fresh_authorized_proof() {
+async fn pinned_refusal_of_a_blocked_person_leaves_the_found_messages_alone() {
     let (a, mut events) = account(Arc::new(TestVault::default()));
     let e::users::UserFull::Full(mut full) =
         e::users::UserFull::from_bytes(&documents::full(false)).unwrap();
     let e::UserFull::Full(info) = &mut full.full_user;
     info.blocked = true; // Sharing itself remains open: no noforwards flag.
     let blocked = e::users::UserFull::Full(full).to_bytes();
-    let search = f::messages::SearchGlobal::CONSTRUCTOR_ID;
+    let found = e::messages::Messages::Messages(t::messages::Messages {
+        messages: vec![text(20).into()],
+        topics: vec![],
+        chats: vec![],
+        users: vec![user(6, false)],
+    });
     let mut script = read(&[9]);
-    script.extend([
-        (search, Ok(global_page(20))),
-        (USER, Ok(blocked)),
-        (search, Ok(global_page(20))),
-    ]);
+    script.push((USER, Ok(blocked)));
+    script.push((
+        f::messages::SearchGlobal::CONSTRUCTOR_ID,
+        Ok(found.to_bytes()),
+    ));
     script.extend(read(&[8]));
-    script.push((search, Ok(global_page(20))));
     let mut c = authorized_fixture(&a, scripted(script)).await;
     let lease = Arc::new(());
-    let global = Arc::new(());
-    let query = |search| Command::StartGlobalSearch {
-        scope: S,
-        search,
-        request: 1,
-        query: "fixture".into(),
-        include_archive: false,
-        ticket: Arc::downgrade(&global),
-    };
     c.execute(open(0, 1, &lease)).await.unwrap();
     snapshot(&mut events, 0, 1, Some(&[9]), true, false);
-    c.execute(query(1)).await.unwrap();
-    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
-        search:1, status:crate::GlobalSearchStatus::Complete, hits, ..
-    } if hits == vec![(PeerId(6), MessageId(20))]));
     assert_eq!(c.execute(open(0, 2, &lease)).await, Err(Failure::Denied));
-    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
-        search:1, status:crate::GlobalSearchStatus::Partial, hits, ..
-    } if hits.is_empty()));
     snapshot(&mut events, 0, 2, None, false, true);
     assert!(c.account.sharing.knows(PeerId(6)));
     assert!(!c.account.sharing.search_allowed(PeerId(6)));
-    // A gap removes sharing freshness, but not the cache's peer entry. An
-    // unrelated denial must not prune this fence, and an ordinary profile
-    // observation without the pin actor's full rights proof cannot clear it.
-    c.account.sharing.missed();
-    c.invalidate_pin_search_authority(PeerId(7));
-    assert!(c.pin_search_denied.contains(&PeerId(6)));
-    let e::users::UserFull::Full(fresh) =
-        e::users::UserFull::from_bytes(&documents::full(false)).unwrap();
-    let e::UserFull::Full(info) = fresh.full_user;
-    c.wire.sharing.full(&info);
-    c.sharing().await.unwrap();
-    assert!(c.account.sharing.search_allowed(PeerId(6)));
-    c.execute(query(2)).await.unwrap();
-    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
-        search:2, status:crate::GlobalSearchStatus::Partial, hits, ..
-    } if hits.is_empty()));
+    c.execute(Command::GlobalSearch {
+        request: 1,
+        query: "fixture".into(),
+        after: None,
+        archive: false,
+        ticket: Arc::downgrade(&lease),
+    })
+    .await
+    .unwrap();
+    // The next answer looks at the refused pane once more.
+    snapshot(&mut events, 0, 2, None, false, true);
+    let Ok(Event::GlobalSearch { rows, .. }) = events.try_recv() else {
+        panic!("no answer to the search")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message.peer, PeerId(6));
     c.execute(open(0, 3, &lease)).await.unwrap();
     snapshot(&mut events, 0, 3, Some(&[8]), true, false);
-    c.execute(query(3)).await.unwrap();
-    assert!(matches!(events.try_recv().unwrap(), Event::GlobalSearch {
-        search:3, status:crate::GlobalSearchStatus::Complete, hits, ..
-    } if hits == vec![(PeerId(6), MessageId(20))]));
+    assert!(c.account.sharing.search_allowed(PeerId(6)));
     assert!(events.try_recv().is_err());
 }
 

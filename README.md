@@ -362,7 +362,17 @@ Oblique сначала покажет адрес и спросит. Другие
 непрочитанных. С клавишей Ctrl она сразу ведёт вниз. До кнопки можно дойти
 клавишей Tab.
 Сообщение из другого чата или историю отсюда открыть нельзя: видно только
-то, что пришло вместе с ответом. Ответить с цитатой пока нельзя.
+то, что пришло вместе с ответом.
+
+В личном чате можно ответить с цитатой: выделите мышью часть сообщения,
+нажмите на неё правой кнопкой и выберите «Ответить с цитатой». Цитата
+берётся из одного текстового сообщения, до 1024 знаков и без оформления. В
+группах и каналах, у сообщений со спойлером или таймером и вместе с отложенной
+отправкой это пока не работает. Перед отправкой Oblique сверяет сообщение с
+Telegram. Если оно изменилось, удалено или его нельзя копировать, ответ не
+уходит и не превращается в обычный, а текст остаётся у вас. Другое окно поверх
+Oblique выбранной цитате не мешает. Если же до отправки открыть другой чат или
+другую страницу, выберите её заново.
 
 У пересланного сообщения видно, от кого оно, а у публикации канала ещё
 и подпись. Скрытое имя остаётся просто именем. Режим стримера скрывает эти
@@ -479,6 +489,35 @@ Oblique хранит загруженные фотографии только в
 а новых сообщений нет. Такой чат попадает в фильтр «Непрочитанные».
 Если есть новые сообщения, вместо точки отображается их количество.
 В автономном стенде пример с точкой есть у диалога «Кирилл».
+
+## Поиск по сообщениям во всех чатах
+
+Кнопка «Поиск по сообщениям» над списком ищет слова сразу во всех чатах
+аккаунта, в том числе в тех, которых ещё нет в списке. Запрос уходит в Telegram
+только по Enter или кнопке «Найти», а пока вы пишете, ничего не отправляется.
+Архив участвует в поиске, а если открыт он сам, поиск идёт только по нему.
+
+В результатах видны название чата, автор в группе, дата и текст вокруг
+найденного слова. Щелчок открывает чат на этом сообщении. С клавиатуры
+результат выбирают стрелки вверх и вниз, а открывает Enter. Результаты остаются
+рядом, пока вы читаете. Поиск и открытие результата ничего не отмечают
+прочитанным. Следующие сообщения загружает кнопка в конце или стрелка вниз на
+последнем результате, всего не больше 1000 за один запрос. Спойлеры
+в результатах закрыты, одноразовых сообщений там нет. Если показано не всё,
+что нашёл Telegram, об этом сказано над списком. Публичные каналы, в которых
+вас нет, Oblique так не ищет. Сообщения, написанные до превращения группы
+в супергруппу, открываются в прежней группе. В списке чатов её нет, и писать
+там уже нельзя.
+
+Запрос и результаты хранятся только в памяти. Oblique стирает их при
+блокировке, в режиме стримера, при сворачивании окна или уходе в трей, при
+переходе на другую страницу, смене аккаунта и отключении от сети. Кнопки
+«Чаты» и «Архив» сбоку и сочетания **Ctrl+Shift+M** и **Ctrl+Shift+A**, на Mac
+с Command, открывают вместо поиска список чатов и тоже стирают его. Пока курсор
+стоит в поле поиска, эти сочетания не действуют. На Mac
+Oblique не узнаёт, что окно свернули в Dock, поэтому там поиск остаётся, пока
+вы его не закроете. Если связь пропала сама, запрос и найденное в чатах списка
+остаются на экране, а искать снова можно после её возвращения.
 
 ## Папки
 
@@ -642,8 +681,9 @@ Enter, текст останется в поле и сам потом не от�
 
 Когда связь вернулась, список и открытые чаты обновляются на месте. Сообщение,
 которое вы читали, не сдвигается. Если вы были в конце чата, а новые сообщения
-не помещаются на экран, вверху окажется первое пропущенное. Найденные сообщения
-и открытый ответ Oblique запрашивает снова.
+не помещаются на экран, вверху окажется первое пропущенное. Сообщения, найденные
+в чате, и открытый ответ Oblique запрашивает снова, а поиск по всем чатам
+повторяете вы сами.
 
 Если пропущено очень много сообщений, на их месте стоит надпись. Она остаётся,
 пока они не загружены, даже если связь прервётся ещё раз. Остальные сообщения
@@ -794,7 +834,9 @@ Oblique этот файл не откроют. **Экспортировать н
 Чтобы переслать скрытое сообщение или выбрать чат со скрытым именем, сначала
 выключите режим. «Избранное» остаётся в списке получателей всегда.
 
-Режим меняет только показ. Поле ввода, поисковый запрос, текст открытой правки, сведения
+Поиск по сообщениям во всех чатах в этом режиме закрыт, а его запрос и результаты стёрты.
+
+Режим меняет только показ. Поле ввода, запрос поиска внутри чата, текст открытой правки, сведения
 об аккаунтах и скопированный текст остаются видимыми. Oblique пока не отличает
 ботов от людей и не поддерживает исключения для отдельных чатов. Пункт
 «Не показывать окно на записи экрана» просит об этом систему в Windows и macOS.
@@ -1082,7 +1124,19 @@ sending, and the line above the message field says what you are answering. For
 messages which are not loaded, Oblique asks Telegram for that line by itself, but
 only for the answers on the screen, and tries again later if this fails. A
 message of another chat or a story cannot be opened from here, only what came
-with the answer is shown. You cannot answer with a quote yet. A forwarded message
+with the answer is shown.
+
+In a private chat you can answer with a quote: mark a part of a message with the
+mouse, press the right button on it and choose "Ответить с цитатой". The quote
+comes from one text message, has up to 1024 characters and no formatting. Groups
+and channels, messages with a spoiler or a timer, and scheduled sending are not
+supported yet. Before sending, Oblique compares the message with Telegram. If it
+has changed, is gone or must not be copied, the answer does not go out and does not
+turn into an ordinary one, and its text stays with you. Another window above
+Oblique does not disturb a chosen quote. If you open another chat or page before
+sending, choose it again.
+
+A forwarded message
 says from whom it is, and a channel post also its signature. A hidden name stays
 only a name. Streamer mode hides these names and lines together with the names
 and texts of the chat. A snapshot of a message does not contain them.
@@ -1141,6 +1195,28 @@ The query matches titles and previews in the current folder's loaded
 dialogs. Use **Ещё диалоги** at the end of the list when available to
 load another page. A chat which the list has not reached yet appears in it by
 itself when a new message arrives there or the chat is pinned.
+
+**Поиск по сообщениям** above the list looks for words in the messages of all
+chats, also of those which the list has not reached. The words go to Telegram
+only on Enter or with **Найти**, never while you write. Archived chats take
+part, and with the archive open only they do. Each result shows its chat, the author in a group, the
+date and the text around the word. A click opens the chat at this message, and
+Up, Down and Enter do the same from the keyboard. The results stay beside the
+chat while you read. Neither the search nor an opened result marks anything as
+read. A button at the end or Down on the last result loads more, up to 1000
+messages for one query. Spoilers stay closed, and messages which can be seen
+once are left out. A line above the results says when Telegram has found more
+than they show. Public channels without you are not searched. Messages from
+before a group became a supergroup open in the old group. It is not in the
+list, and nobody can write there any more.
+The words and the results are kept in memory only. A lock, streamer mode, a
+minimised window, the tray, another page, another account and disconnecting
+erase them. So do **Чаты** and **Архив** at the side and the keys Ctrl+Shift+M
+and Ctrl+Shift+A, with Command on a Mac, which bring back the list of chats in
+place of the search. They do nothing while the cursor is in the search field. On a Mac Oblique does not learn that its window was
+minimised, so the search stays there until you close it. If the connection
+breaks by itself, the words and the results in the listed chats stay on the
+screen, and a new search waits for its return.
 
 **Блокировать автоматически** in Settings locks the profile after 1 minute,
 5 minutes, 1 hour or 5 hours without input in this window. It is off until
@@ -1256,8 +1332,9 @@ computer has slept, and so does the automatic lock.
 
 After the return the list and the open chats are renewed in place, and the
 message you were reading does not move. If you were at the end and the missed
-messages do not fit, the first of them is at the top. Found messages and an open
-answered message are asked for again.
+messages do not fit, the first of them is at the top. Messages found in a chat
+and an open answered message are asked for again. The search over all chats is
+repeated only by you.
 
 A heading marks the place of very many missed messages. It stays until they are
 loaded, also after another break. The rest loads when you scroll near it or press

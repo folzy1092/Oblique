@@ -287,7 +287,7 @@ impl App {
             || !self.photo_can_show(ctx)
             || self.photo_viewer.is_open()
             || self.settings.theme.streamer.on()
-            || crate::chats::global_search::privacy_lost(ctx)
+            || crate::chats::privacy_lost(ctx)
             || !crate::chats::inline_copy_modal_free(&self.model)
         {
             crate::chats::revoke_inline_copy(ctx);
@@ -296,11 +296,34 @@ impl App {
         }
     }
 
+    fn sync_text_selection(&mut self, ctx: &egui::Context) {
+        self.model
+            .text_selection
+            .secondary_resize(ctx.content_rect().width());
+        if !self.chats_in_front()
+            || self.photo_viewer.is_open()
+            || self.settings.theme.streamer.on()
+            || self.model.global_search.is_open()
+        {
+            self.model.text_selection.cover();
+            return;
+        }
+        let mut state = std::mem::take(&mut self.model.text_selection);
+        if self.unseen(ctx) || crate::chats::privacy_lost(ctx) {
+            state.pause();
+        }
+        state.revalidate_model(&self.model);
+        self.model.text_selection = state;
+    }
+
     fn photo_can_show(&self, ctx: &egui::Context) -> bool {
+        self.chats_in_front() && !self.unseen(ctx)
+    }
+    /// Whether another window is above them is not asked.
+    fn chats_in_front(&self) -> bool {
         self.page == Page::Chats
             && self.model.shows_chats()
             && !self.desk.screen_locked
-            && !self.unseen(ctx)
             && self.pending.is_none()
             && self.protection.is_none()
             && self.shield.is_none()
@@ -321,8 +344,8 @@ impl App {
         if page != Page::Chats {
             chats::forum_topics::close(&mut self.model);
             self.model.shared_history_cancel();
+            self.model.text_selection.cover();
             self.photo_viewer_revoke = true;
-            crate::chats::global_search::cancel(&mut self.model);
             crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.previews = Default::default();
             self.model.typing.clear();
@@ -449,6 +472,7 @@ impl App {
     }
     #[cfg(feature = "lab")]
     fn lab_select(&mut self, slot: u64) {
+        self.model.text_selection.revoke();
         if self.model.drafts_ready {
             let drafts = std::mem::take(&mut self.model.drafts);
             let view = std::mem::take(&mut self.model.resume.view);
@@ -502,10 +526,10 @@ impl App {
         self.go(Page::Chats);
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
+        self.model.text_selection.revoke();
         if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
-        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         #[cfg(feature = "lab")]
@@ -522,8 +546,8 @@ impl App {
         if action != AfterSave::ConfirmProfile {
             chats::forum_topics::close(&mut self.model);
             self.model.shared_history_cancel();
+            self.model.text_selection.revoke();
             self.photo_viewer_revoke = true;
-            crate::chats::global_search::cancel(&mut self.model);
             crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.change = None;
             self.model.save_document = None;
@@ -727,6 +751,7 @@ impl App {
         submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        self.model.text_selection.revoke();
         self.photo_viewer_revoke = true;
         if self.joining || self.pending == Some(AfterSave::Close) {
             return;
@@ -745,7 +770,7 @@ impl App {
         self.repeat.zeroize();
         self.login_form = Default::default();
         self.model.qr = None;
-        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        self.model.global_search.close();
         crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         crate::actions::lock(&mut self.model);
@@ -917,7 +942,6 @@ impl App {
         });
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
-        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         self.diagnostics = Default::default();
@@ -1196,6 +1220,18 @@ impl App {
                         through,
                     },
                 ),
+                Command::SendQuote { request, peer, .. } => {
+                    // This demonstration has no authoritative Telegram quote
+                    // preflight. Never fabricate a sent quote in a live window.
+                    self.model.ingest(
+                        scope,
+                        tg::Event::SendFailed {
+                            peer,
+                            request,
+                            error: tg::Failure::Unsupported,
+                        },
+                    );
+                }
                 Command::Send {
                     options,
                     peer,
@@ -1415,37 +1451,22 @@ impl App {
                         },
                     );
                 }
-                Command::StartGlobalSearch {
-                    scope: sent,
-                    search,
+                Command::GlobalSearch {
                     request,
                     ref query,
-                    include_archive,
                     ref ticket,
-                } if self.model.offline_fixture && sent == scope && ticket.strong_count() > 0 => {
-                    let (status, hits) = crate::chats::global_search::fixture_hits(
-                        &self.model,
-                        query,
-                        include_archive,
-                    );
-                    self.model.ingest(
-                        scope,
-                        tg::Event::GlobalSearch {
-                            scope,
-                            search,
-                            request,
-                            status,
-                            hits,
-                        },
-                    );
+                    ..
+                } if self.model.offline_fixture && ticket.strong_count() > 0 => {
+                    let answer = tg::Event::GlobalSearch {
+                        redactions: Default::default(),
+                        request,
+                        rows: self.model.stand_found(query),
+                        end: tg::GlobalSearchEnd::Complete,
+                        hidden: false,
+                        count: None,
+                    };
+                    self.model.ingest(scope, answer);
                 }
-                Command::ContinueGlobalSearch { .. } if self.model.offline_fixture => {
-                    self.model.ingest(
-                        scope,
-                        command.failure_scope().failed(tg::Failure::Unsupported),
-                    );
-                }
-                Command::CancelGlobalSearch { .. } if self.model.offline_fixture => (),
                 Command::Search {
                     peer,
                     request,
@@ -1500,7 +1521,6 @@ impl App {
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
         self.model.shared_history_cancel();
-        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
         crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         // No more completions can arrive. Apply the offline transition before
@@ -1536,7 +1556,6 @@ impl App {
     /// stays beside an empty page.
     fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
         if auth != Auth::Authorized {
-            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
             crate::chats::pinned_bar::close_all(&mut self.model);
             crate::chats::revoke_inline_copy(ctx);
         }
@@ -1600,7 +1619,6 @@ impl App {
                         self.settings = prefs;
                         self.pass_exists = true;
                         self.reset_proxy_input();
-                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         crate::chats::pinned_bar::close_all(&mut self.model);
                         crate::chats::revoke_inline_copy(ctx);
                         self.activate(self.settings.active);
@@ -1612,7 +1630,6 @@ impl App {
                         self.client = Some(client);
                     }
                     Ok(Completion::Switched(selection)) => {
-                        crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                         crate::chats::pinned_bar::close_all(&mut self.model);
                         crate::chats::revoke_inline_copy(ctx);
                         self.settings = selection.settings;
@@ -1761,7 +1778,6 @@ impl App {
             );
             #[cfg(feature = "lab")]
             if self.startup.lab {
-                crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
                 crate::chats::pinned_bar::close_all(&mut self.model);
                 crate::chats::revoke_inline_copy(ctx);
                 self.lab_drafts.clear();
@@ -2607,6 +2623,7 @@ impl eframe::App for App {
         self.lock_when_idle(ctx);
         self.follow_signals(ctx);
         self.photo_viewer_revoke |= self.desk.screen_locked || self.unseen(ctx);
+        self.sync_text_selection(ctx);
         self.model.away = self.desk.screen_locked || !self.idle.attended();
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
@@ -2628,7 +2645,6 @@ impl eframe::App for App {
             self.lock(ctx);
         }
         self.sync_inline_copy(ctx);
-        crate::chats::global_search::scrub_retired_model(&mut self.model, ctx);
         if self.page != Page::Chats
             || self.settings.theme.streamer.on()
             || self.desk.screen_locked
@@ -2638,9 +2654,8 @@ impl eframe::App for App {
             || self.shield.is_some()
             || self.joining
             || self.photo_viewer.is_open()
-            || crate::chats::global_search::privacy_lost(ctx)
+            || crate::chats::privacy_lost(ctx)
         {
-            crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
             crate::chats::pinned_bar::close_all(&mut self.model);
             crate::chats::revoke_inline_copy(ctx);
         } else {
@@ -2650,6 +2665,17 @@ impl eframe::App for App {
                 crate::chats::pinned_bar::viewport_width(ctx),
             );
         }
+        // A glance at another window leaves the search over all chats as it is.
+        // Before other eyes and in the tray nothing of it stays.
+        if self.page != Page::Chats
+            || self.settings.theme.streamer.on()
+            || self.desk.screen_locked
+            || self.desk.hidden
+            || ctx.input(|i| i.viewport().minimized == Some(true))
+        {
+            self.model.global_search.close();
+        }
+        crate::chats::global_search::tidy(ctx, &self.model);
         let account = if self.photo_viewer.is_open() {
             None
         } else {
@@ -2662,6 +2688,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(wait);
         }
         self.sync_inline_copy(ctx);
+        self.sync_text_selection(ctx);
         self.model.previews.tidy();
         if self.model.stale_passes > 0 {
             // egui forgets the text of a row at the start of the second pass
@@ -2690,7 +2717,8 @@ impl eframe::App for App {
         chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         let ctx = ui.ctx().clone();
         self.sync_inline_copy(&ctx);
-        crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
+        self.sync_text_selection(&ctx);
+        crate::chats::global_search::tidy(&ctx, &self.model);
         crate::streamer::Streamer::cover(&ctx);
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
@@ -2702,7 +2730,7 @@ impl eframe::App for App {
         if outcome != crate::photo_viewer_egui::Outcome::Hidden {
             chats::forum_topics::close(&mut self.model);
             self.model.shared_history_cancel();
-            crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
+            self.model.text_selection.cover();
             crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.typing.clear();
             match outcome {
@@ -2985,9 +3013,8 @@ impl eframe::App for App {
                 // The new modal covers forum details; revoke before dispatch.
                 chats::forum_topics::close(&mut self.model);
                 self.model.shared_history_cancel();
-                // A full photo modal hides the global-search list. Revoke
-                // its lease and editor before any subsequent worker poll.
-                crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
+                // The photo covers selection; the search remains behind the modal.
+                self.model.text_selection.cover();
                 crate::chats::pinned_bar::close_all(&mut self.model);
                 crate::chats::revoke_inline_copy(&ctx);
             } else {
@@ -3052,6 +3079,7 @@ impl eframe::App for App {
             self.settings.theme.streamer,
             pin_visible,
         );
+        self.sync_text_selection(&ctx);
         self.end_frame(&ctx, false);
     }
     fn output_hook(&mut self, _: &egui::Context, _: &mut egui::FullOutput) {
@@ -3088,6 +3116,7 @@ mod tests {
     mod enter;
     mod expiry;
     mod forward;
+    mod global_search;
     mod held;
     mod idle_lock;
     mod inline_copy;
@@ -5406,6 +5435,107 @@ mod tests {
         assert_eq!(cold.app.settings.active, 1);
         assert!(!cold.app.settings.paste_guard);
         assert_eq!(std::fs::read(source).unwrap(), bytes);
+    }
+
+    /// Many people press Enter and change the window in the same moment.
+    #[test]
+    fn a_sent_quote_goes_out_although_the_person_leaves_at_once() {
+        type Leave = fn(&mut Lab);
+        let ways: [(&str, Leave, usize); 4] = [
+            (
+                "another window",
+                |lab| {
+                    lab.draw_input(RawInput {
+                        events: vec![egui::Event::WindowFocused(false)],
+                        ..Default::default()
+                    });
+                },
+                1,
+            ),
+            ("another page", |lab| lab.app.go(Page::Settings), 1),
+            ("another chat", |lab| lab.app.model.open(tg::PeerId(2)), 1),
+            (
+                "another account",
+                |lab| lab.app.switch(&lab.ctx.clone(), 2),
+                0,
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (number, (name, leave, left)) in ways.into_iter().enumerate() {
+            let place = crate::lab_dir(&dir).unwrap().join(number.to_string());
+            let mut lab = Lab::new(place, false);
+            lab.app.settings.slots = vec![1, 2];
+            lab.app.go(Page::Chats);
+            let (model, peer, _) = crate::chats::text_selection::tests::staged_quote_model();
+            lab.app.model = model;
+            lab.app.model.request_send(peer);
+            let command = lab.app.model.commands.pop().unwrap();
+            let Command::SendQuote { ticket, .. } = &command else {
+                panic!("typed quote expected")
+            };
+            leave(&mut lab);
+            lab.app.sync_text_selection(&lab.ctx.clone());
+            assert_eq!(ticket.strong_count(), left, "{name}");
+        }
+    }
+
+    #[test]
+    fn attempted_account_switch_revokes_quote_even_when_defer_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        for durable in [false, true] {
+            let mut lab = Lab::new(
+                crate::lab_dir(&dir)
+                    .unwrap()
+                    .join(if durable { "staged" } else { "waiting" }),
+                false,
+            );
+            lab.app.startup.lab = false;
+            lab.app.settings.slots = vec![1, 2];
+            let (model, peer, target) = crate::chats::text_selection::tests::staged_quote_model();
+            lab.app.model = model;
+            lab.app.go(Page::Chats);
+            lab.app.model.request_send(peer);
+            let command = lab.app.model.commands.pop().unwrap();
+            let (request, ticket) = match &command {
+                Command::SendQuote {
+                    request, ticket, ..
+                } => (*request, ticket.clone()),
+                _ => panic!("typed quote expected"),
+            };
+            if durable {
+                lab.app.model.ingest(
+                    lab.app.model.scope,
+                    tg::Event::Pending {
+                        request: Some(request),
+                        peer,
+                        random_id: 38,
+                        text: "response".into(),
+                        reply_to: Some(target),
+                        options: tg::SendOptions::default(),
+                    },
+                );
+                lab.app.save_error = true;
+            }
+            assert_eq!(ticket.strong_count(), 1);
+            let scope = lab.app.model.scope;
+            lab.app.switch(&lab.ctx, 2);
+            assert_eq!(ticket.strong_count(), 0);
+            assert_eq!(lab.app.model.scope, scope);
+            assert!(lab.app.pending.is_none());
+            if durable {
+                assert!(lab.app.model.pending.iter().any(|p| p.id == 38));
+                assert!(!lab.app.model.text_selection.has_pending(peer));
+            } else {
+                assert!(lab.app.model.text_selection.blocked(peer));
+                assert!(
+                    lab.app
+                        .model
+                        .notice
+                        .as_deref()
+                        .is_some_and(|s| s.contains("дождитесь подтверждения отправки"))
+                );
+            }
+        }
     }
 
     #[test]

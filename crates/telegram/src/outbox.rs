@@ -28,6 +28,8 @@ pub(crate) struct Intent {
     pub(crate) random_id: i64,
     pub(crate) text: String,
     pub(crate) reply_to: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quote_guard: Option<crate::quote_reply_state::guard::Guard>,
     // Original v1 journals have neither flag. Keep their shape for ordinary sends.
     #[serde(default, skip_serializing_if = "SendOptions::is_default")]
     pub(crate) options: SendOptions,
@@ -121,6 +123,7 @@ impl Outbox {
                             None => valid_text(&item.text),
                         }
                         || item.reply_to.is_some_and(|id| id.0 <= 0)
+                        || item.quote_guard.is_some_and(|guard| !guard.valid() || item.forward.is_some() || item.reply_to.is_none() || item.peer.0 <= 0 || item.options.schedule_date.is_some())
                 })
             {
                 return Err(VaultError::Corrupt.into());
@@ -244,6 +247,36 @@ impl Outbox {
         options: SendOptions,
         draft: Option<(u64, (DraftMark, PruneDrafts))>,
     ) -> Result<i64, Failure> {
+        self.stage_bound(peer, text, (reply_to, None), options, draft)
+    }
+
+    pub(crate) fn stage_quote(
+        &mut self,
+        peer: PeerId,
+        text: String,
+        id: MessageId,
+        guard: crate::quote_reply_state::guard::Guard,
+        options: SendOptions,
+        draft: Option<(u64, (DraftMark, PruneDrafts))>,
+    ) -> Result<i64, Failure> {
+        if id.0 <= 0 || peer.0 <= 0 || !guard.valid() || options.schedule_date.is_some() {
+            let _text = Zeroizing::new(text);
+            return Err(Failure::Input);
+        }
+        self.stage_bound(peer, text, (Some(id), Some(guard)), options, draft)
+    }
+
+    fn stage_bound(
+        &mut self,
+        peer: PeerId,
+        text: String,
+        (reply_to, quote_guard): (
+            Option<MessageId>,
+            Option<crate::quote_reply_state::guard::Guard>,
+        ),
+        options: SendOptions,
+        draft: Option<(u64, (DraftMark, PruneDrafts))>,
+    ) -> Result<i64, Failure> {
         let mut text = Zeroizing::new(text);
         options.check_schedule()?;
         let owner = self.data.owner.ok_or(Failure::State)?;
@@ -255,6 +288,7 @@ impl Outbox {
             peer,
             text: std::mem::take(&mut text),
             reply_to,
+            quote_guard,
             options,
             random_id: id,
             forward: None,

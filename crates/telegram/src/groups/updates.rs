@@ -12,7 +12,13 @@ use crate::session::{channel_id, chat_id};
 use crate::{Dialog, Event, PeerId};
 
 #[derive(Default)]
-pub(crate) struct Loaded(HashMap<PeerId, Arc<GroupInfo>>, HashSet<PeerId>);
+pub(crate) struct Loaded {
+    full: HashMap<PeerId, Arc<GroupInfo>>,
+    // Search-only observations may tighten a record, never grant forum access.
+    found_lost: HashMap<PeerId, bool>,
+    dialog_groups: HashSet<PeerId>,
+    forums: HashSet<PeerId>,
+}
 
 fn changed_peer(update: &e::Update, owner: i64) -> Option<PeerId> {
     use e::Update::*;
@@ -53,7 +59,7 @@ impl Loaded {
     /// The details told a newer size. Without it, a return to the size of the
     /// chat list would not look like a change.
     pub(crate) fn counted(&mut self, peer: PeerId, size: u32) {
-        if let Some(info) = self.0.get_mut(&peer)
+        if let Some(info) = self.full.get_mut(&peer)
             && let GroupInfo::Active(details) = Arc::make_mut(info)
         {
             details.members = Some(size);
@@ -99,21 +105,22 @@ impl Loaded {
                 .as_deref()
                 .is_some_and(crate::forum_topics_wire::allowed)
         }) {
-            self.1.insert(dialog.peer);
+            self.forums.insert(dialog.peer);
         }
         for dialog in page.iter().filter(|d| {
             !d.group
                 .as_deref()
                 .is_some_and(crate::forum_topics_wire::allowed)
         }) {
-            self.1.remove(&dialog.peer);
+            self.forums.remove(&dialog.peer);
         }
         // Match the desktop's first occurrence rule for overlapping pages,
         // except a fresh denial must immediately hide earlier grants.
         let mut changes = Vec::new();
         for d in page {
             if let Some(group) = &d.group {
-                let current = self.0.entry(d.peer).or_insert_with(|| group.clone());
+                self.dialog_groups.insert(d.peer);
+                let current = self.full.entry(d.peer).or_insert_with(|| group.clone());
                 if Self::tighten(current, group) {
                     changes.push((d.peer, current.clone()));
                 }
@@ -122,8 +129,56 @@ impl Loaded {
         (!changes.is_empty()).then_some(Event::Groups(changes))
     }
 
+    /// The chats of found messages need not be in the list. Losing one of them
+    /// has to be told as well while its messages are on the screen.
+    pub(crate) fn found(&mut self, chats: &[e::Chat]) -> (Vec<PeerId>, Option<Event>) {
+        let mut revoked = Vec::new();
+        let mut changes = Vec::new();
+        for chat in chats {
+            let Some(peer) = dialog_of(chat) else {
+                continue;
+            };
+            // The search can tighten authority, not confer it. An incidental
+            // min record alone cannot prove a previously known forum changed.
+            let record = snapshot(chat);
+            let denies_forum = match chat {
+                e::Chat::Channel(c) if !c.min => record
+                    .as_ref()
+                    .is_some_and(|info| !crate::forum_topics_wire::allowed(info)),
+                e::Chat::ChannelForbidden(_) => true,
+                _ => false,
+            };
+            if denies_forum && self.forums.remove(&peer) {
+                revoked.push(peer);
+            }
+            match (self.full.get_mut(&peer), record) {
+                (Some(current), Some(next)) => {
+                    if Self::tighten(current, &next) {
+                        changes.push((peer, current.clone()));
+                    }
+                }
+                (Some(_), None) => (),
+                (None, Some(next @ GroupInfo::Active(_))) => {
+                    self.full.insert(peer, Arc::new(next));
+                }
+                (None, Some(next)) if next.lost(peer) => {
+                    if self.found_lost.insert(peer, true) == Some(false) {
+                        changes.push((peer, Arc::new(next)));
+                    }
+                }
+                (None, _) => {
+                    self.found_lost.entry(peer).or_default();
+                }
+            }
+        }
+        (
+            revoked,
+            (!changes.is_empty()).then_some(Event::Groups(changes)),
+        )
+    }
+
     pub(crate) fn restrict_page(&mut self, peer: PeerId, chats: &[e::Chat]) -> Option<Event> {
-        let current = self.0.get_mut(&peer)?;
+        let current = self.full.get_mut(&peer)?;
         let mut changed = false;
         let mut revoked_forum = false;
         for chat in chats {
@@ -131,7 +186,7 @@ impl Loaded {
                 continue;
             }
             if !crate::forum_topics_wire::allowed(&GroupInfo::project(chat)) {
-                revoked_forum |= self.1.remove(&peer);
+                revoked_forum |= self.forums.remove(&peer);
             }
             if let Some(next) = snapshot(chat) {
                 changed |= Self::tighten(current, &next);
@@ -145,7 +200,7 @@ impl Loaded {
     }
 
     pub(crate) fn get(&self, peer: PeerId) -> Option<&GroupInfo> {
-        self.0.get(&peer).map(Arc::as_ref)
+        self.full.get(&peer).map(Arc::as_ref)
     }
 
     /// People of this account's own request have joined. Without a new total
@@ -155,7 +210,7 @@ impl Loaded {
         peer: PeerId,
         joined: crate::group_invite::Joined,
     ) -> Option<Event> {
-        let current = self.0.get_mut(&peer)?;
+        let current = self.full.get_mut(&peer)?;
         let GroupInfo::Active(details) = current.as_ref() else {
             return None;
         };
@@ -173,44 +228,57 @@ impl Loaded {
     /// What a direct answer of the server says about one chat right now.
     pub(crate) fn settle(&mut self, peer: PeerId, info: GroupInfo) -> Option<Event> {
         if !crate::forum_topics_wire::allowed(&info) {
-            self.1.remove(&peer);
+            self.forums.remove(&peer);
         }
-        let current = self.0.get_mut(&peer).filter(|old| ***old != info)?;
+        let current = self.full.get_mut(&peer).filter(|old| ***old != info)?;
         *current = Arc::new(info);
         Some(Event::Groups(vec![(peer, current.clone())]))
     }
 
     pub(crate) fn forget(&mut self, peer: PeerId) {
-        self.1.remove(&peer);
-        self.0.remove(&peer);
+        self.forums.remove(&peer);
+        self.dialog_groups.remove(&peer);
+        self.full.remove(&peer);
+    }
+
+    /// Whether nothing of a found chat can be read any more. A full record of
+    /// the answer knows better than an older loss, a reduced one does not.
+    pub(crate) fn closed(&self, peer: PeerId, chats: &[e::Chat]) -> bool {
+        let active = |chat| matches!(snapshot(chat), Some(GroupInfo::Active(_)));
+        let mut own = chats.iter().filter(|chat| dialog_of(chat) == Some(peer));
+        let lost = match self.get(peer) {
+            Some(group) => group.lost(peer),
+            None => self.found_lost.get(&peer) == Some(&true),
+        };
+        lost && !own.any(active)
     }
 
     pub(crate) fn unavailable(&self, peer: PeerId) -> bool {
         matches!(
-            self.0.get(&peer).map(Arc::as_ref),
+            self.full.get(&peer).map(Arc::as_ref),
             Some(GroupInfo::Unavailable)
         )
     }
 
     /// Private chats are not listed here and have no such limits.
     pub(crate) fn can_mute(&self, peer: PeerId) -> bool {
-        peer.0 > 0 || self.0.get(&peer).is_some_and(|group| group.can_mute())
+        peer.0 > 0 || self.full.get(&peer).is_some_and(|group| group.can_mute())
     }
 
     pub(crate) fn can_mark(&self, peer: PeerId, unread: bool) -> bool {
-        let group = self.0.get(&peer);
+        let group = self.full.get(&peer);
         peer.0 > 0 || group.is_some_and(|group| group.can_mark(peer, unread))
     }
 
     pub(crate) fn eligible_forum(&self, peer: PeerId) -> Option<(PeerId, &GroupInfo)> {
-        if !self.1.contains(&peer) {
+        if !self.forums.contains(&peer) {
             return None;
         }
         let info = self.get(peer)?;
         crate::forum_topics_wire::allowed(info).then_some((peer, info))
     }
     pub(crate) fn disable_forum(&mut self, peer: PeerId) -> bool {
-        self.1.remove(&peer)
+        self.forums.remove(&peer)
     }
 
     /// Reconcile permission only for already observed peers; a contradictory
@@ -220,7 +288,7 @@ impl Loaded {
             .0
             .iter()
             .filter_map(|(u, _)| changed_peer(u, owner))
-            .filter(|peer| self.0.contains_key(peer))
+            .filter(|peer| self.dialog_groups.contains(peer))
             .map(|peer| (peer, (None, false)))
             .collect();
         for chat in &batch.2 {
@@ -248,8 +316,8 @@ impl Loaded {
                     .as_ref()
                     .is_some_and(crate::forum_topics_wire::allowed)
             {
-                self.1.insert(peer);
-            } else if self.1.remove(&peer) {
+                self.forums.insert(peer);
+            } else if self.forums.remove(&peer) {
                 removed.push(peer);
             }
         }
@@ -257,7 +325,7 @@ impl Loaded {
     }
 
     pub(crate) fn changes(&mut self, batch: &UpdateAndPeers, owner: i64) -> Option<Event> {
-        if self.0.is_empty() {
+        if self.full.is_empty() && self.found_lost.is_empty() {
             return None;
         }
         // Grammers can return chat objects even for skipped duplicate updates.
@@ -266,7 +334,7 @@ impl Loaded {
             .0
             .iter()
             .filter_map(|(u, _)| changed_peer(u, owner))
-            .filter(|peer| self.0.contains_key(peer))
+            .filter(|peer| self.full.contains_key(peer) || self.found_lost.contains_key(peer))
             .map(|peer| (peer, None))
             .collect();
         if pending.is_empty() {
@@ -293,7 +361,14 @@ impl Loaded {
         let mut changes = Vec::new();
         for (peer, record) in pending {
             let mut next = record.unwrap_or(GroupInfo::Partial);
-            let Some(previous) = self.0.get_mut(&peer) else {
+            let Some(previous) = self.full.get_mut(&peer) else {
+                if next.lost(peer) {
+                    if self.found_lost.insert(peer, true) == Some(false) {
+                        changes.push((peer, Arc::new(next)));
+                    }
+                } else if !matches!(next, GroupInfo::Partial) {
+                    self.found_lost.insert(peer, false);
+                }
                 continue;
             };
             // Telegram often leaves the number out. MawGram keeps the last one.
