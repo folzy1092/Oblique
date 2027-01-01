@@ -524,6 +524,16 @@ impl Loads {
         }
     }
 
+    /// The account has a new connection, perhaps on another way. The worker has
+    /// forgotten which data centres were silent, and says so at once if one is
+    /// still to be left alone. A wait which Telegram demands goes on.
+    pub(crate) fn connected(&mut self) {
+        for photo in self.photos.values_mut() {
+            let elsewhere = |why| matches!(why, PictureFailure::Elsewhere(_));
+            photo.failed = photo.failed.filter(|(_, why, ..)| !elsewhere(*why));
+        }
+    }
+
     /// Hidden by the streamer mode. Not even a texture stays, unless another
     /// chat shows it.
     pub(in crate::chats) fn hide(&mut self, picture: &Picture) {

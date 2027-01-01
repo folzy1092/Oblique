@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
+use crate::model::{Model, fixture};
 use eframe::egui::RawInput;
 use image::{Rgb, RgbImage};
+use oblique_telegram::{AccountId, Auth, Event, Scope};
 
 const SMALL: (u16, u16) = (320, 240);
 const LARGE: (u16, u16) = (800, 600);
@@ -378,6 +380,29 @@ fn a_picture_elsewhere_comes_by_itself_later() {
     s.settle(&[&a], 200.);
     s.draw(&[&a], 200.);
     assert_eq!(s.sizes, [Some([200, 150])]);
+}
+
+/// Perhaps the person has found another way to this data centre.
+#[test]
+fn a_new_connection_ends_the_wait_for_another_data_centre() {
+    use PictureFailure::{Elsewhere, Gone, Wait};
+    for (failure, again) in [(Elsewhere(600), true), (Wait(600), false), (Gone, false)] {
+        let a = picture(1, false);
+        let mut s = Screen::new();
+        let wanted = s.look(&[&a], 200.);
+        s.fail(&wanted[0], failure);
+        s.wait(5_000);
+        let mut m = Model::new(Scope {
+            account: AccountId(1),
+            generation: 1,
+        });
+        fixture::load(&mut m, 1, 0);
+        m.hold();
+        std::mem::swap(&mut m.loads, &mut s.loads);
+        m.ingest(m.scope, Event::Auth(Auth::Authorized));
+        std::mem::swap(&mut m.loads, &mut s.loads);
+        assert_eq!(s.draw(&[&a], 200.).len(), usize::from(again), "{failure:?}");
+    }
 }
 
 #[test]
