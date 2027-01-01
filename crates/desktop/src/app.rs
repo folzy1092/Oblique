@@ -296,6 +296,56 @@ impl App {
         }
     }
 
+    fn chat_modal_blocking(&self) -> bool {
+        self.model.reaction_picker.blocking() || chats::moderation::blocking(&self.model)
+    }
+    fn publish_modal_foregrounds(&self) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        let scope = self.model.scope;
+        let reaction = self.model.reaction_picker.foreground();
+        let moderation = chats::moderation::foreground(&self.model);
+        match (reaction, moderation) {
+            (Some(reaction), None) => {
+                client.show_moderation(scope, None);
+                client.show_reaction(scope, Some(reaction));
+            }
+            (None, Some(moderation)) => {
+                client.show_reaction(scope, None);
+                client.show_moderation(scope, Some(moderation));
+            }
+            _ => {
+                client.show_reaction(scope, None);
+                client.show_moderation(scope, None);
+            }
+        }
+    }
+    fn sync_reaction_picker(&mut self, ctx: &egui::Context) {
+        let allowed = !self.photo_viewer_revoke
+            && self.photo_can_show(ctx)
+            && !self.photo_viewer.is_open()
+            && !self.settings.theme.streamer.on()
+            && chats::moderation::modal_input_allowed(ctx)
+            && !chats::moderation::blocking(&self.model);
+        crate::chats::reaction_picker::reconcile(
+            &mut self.model,
+            allowed,
+            ctx.content_rect().width(),
+        );
+        if let Some(client) = &self.client {
+            if self.chat_modal_blocking() {
+                client.show(self.model.scope, [None; 2]);
+                client.want(self.model.scope, Vec::new());
+            }
+            // Only retire a lost reaction here. The other modal is reconciled
+            // separately before publication; do not renew it from stale raw input.
+            if self.model.reaction_picker.foreground().is_none() {
+                client.show_reaction(self.model.scope, None);
+            }
+        }
+    }
+
     fn sync_text_selection(&mut self, ctx: &egui::Context) {
         self.model
             .text_selection
@@ -305,6 +355,11 @@ impl App {
             || self.settings.theme.streamer.on()
             || self.model.global_search.is_open()
         {
+            self.model.text_selection.cover();
+            crate::chats::reaction_picker::close_model(&mut self.model);
+            return;
+        }
+        if self.chat_modal_blocking() {
             self.model.text_selection.cover();
             return;
         }
@@ -345,6 +400,7 @@ impl App {
             chats::forum_topics::close(&mut self.model);
             self.model.shared_history_cancel();
             self.model.text_selection.cover();
+            crate::chats::reaction_picker::close_model(&mut self.model);
             self.photo_viewer_revoke = true;
             crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.previews = Default::default();
@@ -354,6 +410,7 @@ impl App {
             crate::chats::forward::cancel(&mut self.model);
             crate::chats::question::close(&mut self.model);
             crate::chats::poll::cancel(&mut self.model);
+            crate::chats::moderation::cancel(&mut self.model);
             crate::chats::message_link::cancel(&mut self.model);
             crate::attachment::cancel_picker(&mut self.model);
             self.model.guard.pending = None;
@@ -472,7 +529,9 @@ impl App {
     }
     #[cfg(feature = "lab")]
     fn lab_select(&mut self, slot: u64) {
+        chats::moderation::cancel(&mut self.model);
         self.model.text_selection.revoke();
+        crate::chats::reaction_picker::close_model(&mut self.model);
         if self.model.drafts_ready {
             let drafts = std::mem::take(&mut self.model.drafts);
             let view = std::mem::take(&mut self.model.resume.view);
@@ -526,7 +585,9 @@ impl App {
         self.go(Page::Chats);
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
+        chats::moderation::cancel(&mut self.model);
         self.model.text_selection.revoke();
+        crate::chats::reaction_picker::close_model(&mut self.model);
         if !self.settings.slots.contains(&slot) || self.job.is_some() || self.wizard.busy() {
             return;
         }
@@ -541,12 +602,14 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        crate::chats::moderation::cancel(&mut self.model);
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
             chats::forum_topics::close(&mut self.model);
             self.model.shared_history_cancel();
             self.model.text_selection.revoke();
+            crate::chats::reaction_picker::close_model(&mut self.model);
             self.photo_viewer_revoke = true;
             crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.change = None;
@@ -752,6 +815,9 @@ impl App {
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
         self.model.text_selection.revoke();
+        crate::chats::reaction_picker::close_model(&mut self.model);
+        chats::moderation::cancel(&mut self.model);
+        self.publish_modal_foregrounds();
         self.photo_viewer_revoke = true;
         if self.joining || self.pending == Some(AfterSave::Close) {
             return;
@@ -849,6 +915,11 @@ impl App {
         &mut self,
         ctx: &egui::Context,
     ) -> ([Option<tg::PeerId>; 2], Vec<tg::WantedPicture>) {
+        // The opening frame may still contain measurements from its chat.
+        // Never publish them underneath the picker or its closing fence.
+        if self.model.reaction_picker.blocking() || chats::moderation::blocking(&self.model) {
+            return Default::default();
+        }
         let mut pictures = if self.unseen(ctx) {
             Vec::new()
         } else {
@@ -878,13 +949,37 @@ impl App {
             client.show(self.model.scope, drawn);
             client.want(self.model.scope, pictures);
         }
+        self.publish_modal_foregrounds();
     }
     /// Whatever is on the screen, the account goes on. Nobody sees a chat which
     /// is `covered` by an open photograph, so nothing says that it is read.
-    fn end_frame(&mut self, ctx: &egui::Context, covered: bool) {
-        self.ask_about_chats(ctx);
-        self.tell_drawn(ctx);
-        if self.photo_viewer.is_open() {
+    fn end_frame(&mut self, ctx: &egui::Context, covered: bool, reaction_covered: bool) {
+        if covered {
+            chats::moderation::cancel(&mut self.model);
+            chats::reaction_picker::close_model(&mut self.model);
+        } else {
+            self.revoke_moderation(ctx);
+        }
+        let moderation_covered = chats::moderation::blocking(&self.model);
+        let modal_covered =
+            moderation_covered || reaction_covered || self.model.reaction_picker.blocking();
+        if modal_covered {
+            self.model.discard_hidden_chat_reads();
+            self.model.text_selection.cover();
+            self.model.shared_history_cancel();
+            chats::forum_topics::close(&mut self.model);
+            chats::pinned_bar::close_all(&mut self.model);
+            chats::revoke_inline_copy(ctx);
+            if let Some(client) = &self.client {
+                client.show(self.model.scope, [None; 2]);
+                client.want(self.model.scope, Vec::new());
+            }
+            self.publish_modal_foregrounds();
+        } else {
+            self.ask_about_chats(ctx);
+            self.tell_drawn(ctx);
+        }
+        if self.photo_viewer.is_open() || modal_covered {
             chats::forum_topics::close(&mut self.model);
         } else {
             chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
@@ -901,10 +996,26 @@ impl App {
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             match command {
-                Command::Typing(_) if covered => (),
+                Command::Typing(_) if covered || modal_covered => (),
                 Command::Read { .. } if covered => self.model.commands.push(command),
+                // A background pane may have queued paging before the
+                // foreground action in the other pane was recognized.
+                // Keep its exact request/renewal bookkeeping, never dispatch
+                // it until the ordinary chat frame returns.
+                Command::History { .. } | Command::Answered { .. } if modal_covered => {
+                    self.model.commands.push(command)
+                }
                 command => self.submit(command),
             }
+        }
+        if reaction_covered && chats::moderation::modal_input_allowed(ctx) {
+            self.model.reaction_picker.fence_frame(ctx);
+        }
+        if moderation_covered && self.model.moderation.is_none() {
+            self.model.moderation_covered = false;
+            ctx.request_repaint();
+        } else if reaction_covered && !self.model.reaction_picker.blocking() {
+            ctx.request_repaint();
         }
         if self.local.is_some() {
             self.model.capture_view();
@@ -988,14 +1099,53 @@ impl App {
         self.model
             .shared_history_streamer(self.settings.theme.streamer);
         if !self.shared_history_route_allowed()
+            || self.chat_modal_blocking()
             || self.unseen(ctx)
             || !ctx.input(crate::chats::shared_history_input_allowed)
         {
             self.model.shared_history_cancel();
         }
     }
+    fn revoke_moderation(&mut self, ctx: &egui::Context) {
+        if !self.shared_history_route_allowed()
+            || self.model.reaction_picker.blocking()
+            || self.unseen(ctx)
+            || !self.model.shows_chats()
+        {
+            chats::moderation::cancel(&mut self.model);
+        } else {
+            chats::moderation::sync(ctx, &mut self.model, self.settings.theme.streamer);
+        }
+        // Revoke foreground publication even in a logic-only frame.
+        if let Some(client) = &self.client
+            && chats::moderation::blocking(&self.model)
+        {
+            client.show(self.model.scope, [None; 2]);
+            client.want(self.model.scope, Vec::new());
+        }
+        self.publish_modal_foregrounds();
+    }
     fn submit(&mut self, command: Command) {
-        if self.photo_viewer.is_open()
+        if matches!(
+            &command,
+            Command::OpenModeration { .. } | Command::RemoveBasicMember { .. }
+        ) && (!self.shared_history_route_allowed()
+            || !chats::moderation::admits_command(
+                &self.model,
+                &command,
+                self.settings.theme.streamer,
+            ))
+        {
+            return;
+        }
+        if matches!(
+            &command,
+            Command::InspectReaction { .. } | Command::React { .. }
+        ) && (!self.model.reaction_picker.is_open() || chats::moderation::blocking(&self.model))
+        {
+            return;
+        }
+        if (self.photo_viewer.is_open() || self.chat_modal_blocking())
             && matches!(
                 &command,
                 Command::ForumTopics { .. } | Command::ForumHistory { .. }
@@ -1010,7 +1160,7 @@ impl App {
         ) {
             self.model
                 .shared_history_streamer(self.settings.theme.streamer);
-            if !self.shared_history_route_allowed() {
+            if !self.shared_history_route_allowed() || self.chat_modal_blocking() {
                 self.model.shared_history_cancel();
                 return;
             }
@@ -1143,6 +1293,27 @@ impl App {
                         owner: Some(tg::PeerId(900_000)),
                     }),
                 ),
+                Command::OpenModeration {
+                    request, target, ..
+                } => {
+                    let result = if cfg!(test) && !self.model.offline_fixture {
+                        Ok(tg::moderation::ModerationView::lab_fixture(
+                            scope,
+                            target.peer,
+                        ))
+                    } else {
+                        Err(tg::Failure::Unsupported)
+                    };
+                    self.model
+                        .ingest(scope, tg::Event::ModerationViewed { request, result })
+                }
+                Command::RemoveBasicMember { ref intent } => self.model.ingest(
+                    scope,
+                    tg::Event::ModerationRemoved {
+                        request: intent.request(),
+                        result: Err(tg::Failure::Unsupported),
+                    },
+                ),
                 Command::Contacts { request } => {
                     let contacts = crate::contacts::lab::contacts(&self.model);
                     self.model
@@ -1220,6 +1391,32 @@ impl App {
                         through,
                     },
                 ),
+                Command::InspectReaction {
+                    request, peer, id, ..
+                } => {
+                    self.model.ingest(
+                        scope,
+                        tg::Event::ReactionOpened {
+                            request,
+                            peer,
+                            id,
+                            result: Err(tg::Failure::Unsupported),
+                        },
+                    );
+                }
+                Command::React {
+                    request, peer, id, ..
+                } => {
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Reacted {
+                            request,
+                            peer,
+                            id,
+                            result: Err(tg::Failure::Unsupported),
+                        },
+                    );
+                }
                 Command::SendQuote { request, peer, .. } => {
                     // This demonstration has no authoritative Telegram quote
                     // preflight. Never fabricate a sent quote in a live window.
@@ -1583,6 +1780,8 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.sync_reaction_picker(ctx);
+        self.revoke_moderation(ctx);
         chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         // Raw Escape/focus/close revokes history before worker ingress, even
         // if another widget consumes Escape later this frame.
@@ -1597,6 +1796,7 @@ impl App {
             || self.shield.is_some()
             || self.joining
             || self.photo_viewer.is_open()
+            || self.chat_modal_blocking()
             || !ctx.input(chats::forum_topics::active_frame)
         {
             chats::forum_topics::close(&mut self.model);
@@ -1745,7 +1945,11 @@ impl App {
                 }
             };
             self.diagnostics.received(event_number == 63);
+            self.sync_reaction_picker(ctx);
+            self.revoke_moderation(ctx);
             self.receive(ctx, event);
+            self.sync_reaction_picker(ctx);
+            self.revoke_moderation(ctx);
             if event_number == 63 {
                 ctx.request_repaint();
             }
@@ -2624,6 +2828,7 @@ impl eframe::App for App {
         self.follow_signals(ctx);
         self.photo_viewer_revoke |= self.desk.screen_locked || self.unseen(ctx);
         self.sync_text_selection(ctx);
+        self.sync_reaction_picker(ctx);
         self.model.away = self.desk.screen_locked || !self.idle.attended();
         // A prepared selection may already be waiting. Record protection
         // before polling so this frame cannot start publishing it first.
@@ -2676,7 +2881,7 @@ impl eframe::App for App {
             self.model.global_search.close();
         }
         crate::chats::global_search::tidy(ctx, &self.model);
-        let account = if self.photo_viewer.is_open() {
+        let account = if self.photo_viewer.is_open() || self.chat_modal_blocking() {
             None
         } else {
             self.account_key(ctx)
@@ -2689,6 +2894,7 @@ impl eframe::App for App {
         }
         self.sync_inline_copy(ctx);
         self.sync_text_selection(ctx);
+        self.sync_reaction_picker(ctx);
         self.model.previews.tidy();
         if self.model.stale_passes > 0 {
             // egui forgets the text of a row at the start of the second pass
@@ -2718,8 +2924,10 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.sync_inline_copy(&ctx);
         self.sync_text_selection(&ctx);
+        self.sync_reaction_picker(&ctx);
         crate::chats::global_search::tidy(&ctx, &self.model);
         crate::streamer::Streamer::cover(&ctx);
+        self.model.moderation_wanted = None;
         self.model.drawn = [None; 2];
         self.model.loads.begin(&ctx);
         let revoked = std::mem::take(&mut self.photo_viewer_revoke);
@@ -2731,10 +2939,11 @@ impl eframe::App for App {
             chats::forum_topics::close(&mut self.model);
             self.model.shared_history_cancel();
             self.model.text_selection.cover();
+            crate::chats::reaction_picker::close_model(&mut self.model);
             crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.typing.clear();
             match outcome {
-                crate::photo_viewer_egui::Outcome::Showing => self.end_frame(&ctx, true),
+                crate::photo_viewer_egui::Outcome::Showing => self.end_frame(&ctx, true, false),
                 // Nobody needs its larger file any more. The chats say in the
                 // next frame what they need.
                 crate::photo_viewer_egui::Outcome::Dismissed => ctx.request_repaint(),
@@ -2767,6 +2976,42 @@ impl eframe::App for App {
         if self.skip_picture(&ctx) {
             chats::forum_topics::close(&mut self.model);
             self.model.shared_history_cancel();
+            return;
+        }
+        if self.model.reaction_picker.blocking() && self.page == Page::Chats {
+            // Modal owns the entire frame; no background chat read, typing,
+            // shortcuts or old popup release may reach an underlying row.
+            self.model.text_selection.cover();
+            self.model.shared_history_cancel();
+            chats::forum_topics::close(&mut self.model);
+            crate::chats::pinned_bar::close_all(&mut self.model);
+            crate::chats::revoke_inline_copy(&ctx);
+            self.model.typing.clear();
+            let p = self
+                .settings
+                .theme
+                .palette(ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark));
+            p.apply(ui);
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.surface))
+                .show(ui, |_| {});
+            let command = crate::chats::reaction_picker::show_model(&mut self.model, &ctx);
+            // Refresh rotates the lease. The shared end-frame publishes that
+            // witness before dispatch, while the closing frame stays blank.
+            if let Some(command) = command {
+                self.model.commands.push(command);
+            }
+            self.end_frame(&ctx, false, true);
+            return;
+        }
+        if chats::moderation::blocking(&self.model) && self.page == Page::Chats {
+            chats::forum_topics::close(&mut self.model);
+            self.model.shared_history_cancel();
+            chats::pinned_bar::close_all(&mut self.model);
+            self.model.typing.clear();
+            egui::CentralPanel::default().show(ui, |_| {});
+            chats::moderation::present(&ctx, &mut self.model, self.settings.theme.streamer);
+            self.end_frame(&ctx, false, false);
             return;
         }
         #[cfg(feature = "lab")]
@@ -3005,7 +3250,7 @@ impl eframe::App for App {
                 Some(chats::Route::Save) => self.dirty(&ctx),
                 None => (),
             }
-            let allowed = self.photo_can_show(&ctx);
+            let allowed = self.photo_can_show(&ctx) && !self.chat_modal_blocking();
             if self
                 .photo_viewer
                 .begin(&ctx, &mut self.model, self.settings.theme.streamer, allowed)
@@ -3015,6 +3260,7 @@ impl eframe::App for App {
                 self.model.shared_history_cancel();
                 // The photo covers selection; the search remains behind the modal.
                 self.model.text_selection.cover();
+                crate::chats::reaction_picker::close_model(&mut self.model);
                 crate::chats::pinned_bar::close_all(&mut self.model);
                 crate::chats::revoke_inline_copy(&ctx);
             } else {
@@ -3072,7 +3318,10 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.sync_inline_copy(&ctx);
-        let pin_visible = self.photo_can_show(&ctx) && !self.photo_viewer.is_open();
+        let pin_visible = self.photo_can_show(&ctx)
+            && !self.photo_viewer.is_open()
+            && !self.model.reaction_picker.blocking()
+            && !chats::moderation::blocking(&self.model);
         crate::chats::pinned_bar::auto_load_drawn(
             &ctx,
             &mut self.model,
@@ -3080,13 +3329,26 @@ impl eframe::App for App {
             pin_visible,
         );
         self.sync_text_selection(&ctx);
-        self.end_frame(&ctx, false);
+        self.sync_reaction_picker(&ctx);
+        if self.model.reaction_picker.is_open() {
+            crate::chats::pinned_bar::close_all(&mut self.model);
+            crate::chats::revoke_inline_copy(&ctx);
+            self.model.typing.clear();
+        }
+        let reaction_covered = self.model.reaction_picker.blocking();
+        self.end_frame(&ctx, false, reaction_covered);
     }
     fn output_hook(&mut self, _: &egui::Context, _: &mut egui::FullOutput) {
         self.diagnostics.end_frame();
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        chats::reaction_picker::close_model(&mut self.model);
+        chats::moderation::cancel(&mut self.model);
+        if let Some(client) = &self.client {
+            client.show_reaction(self.model.scope, None);
+            client.show_moderation(self.model.scope, None);
+        }
         self.wallpaper.on_exit(gl);
         self.player = Default::default();
         if let Some(c) = self.client.take() {
@@ -3123,6 +3385,7 @@ mod tests {
     mod invite;
     mod login;
     mod migration_layout;
+    mod moderation_foreground;
     mod network;
     mod new_channel;
     mod new_forms;
@@ -3131,6 +3394,7 @@ mod tests {
     mod notify_defaults;
     mod photo_viewer;
     mod pinned_bar;
+    mod reaction_foreground;
     mod start;
     mod streamer;
     mod unlock;
