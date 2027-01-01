@@ -891,17 +891,22 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
                     {
                         mutes.paint(ui, &response, end, p.muted, until, &mut painter);
                     }
-                    if let Some(label) =
-                        crate::model::unread_label(d, s.theme.disable_number_rounding)
-                    {
-                        let right = unread_mark::paint(ui, &response, &p, label);
-                        preview_clip.max.x = preview_clip.max.x.min(right);
-                    } else if pinned {
-                        // The number of new messages takes this place.
-                        let pin = pos2(r.right() - 16., center.y + 12.);
-                        ui.painter().circle_filled(pin, 3., p.primary);
-                        preview_clip.max.x = preview_clip.max.x.min(pin.x - 9.);
-                    }
+                    let mention = m
+                        .folders
+                        .current_mention(d, !m.sync_delayed && m.waits(d.peer).is_none());
+                    let right = unread_mark::mention::paint(
+                        ui,
+                        &response,
+                        &p,
+                        preview_clip.min.x,
+                        unread_mark::mention::Badges {
+                            unread: crate::model::unread_label(d, s.theme.disable_number_rounding),
+                            pinned,
+                            mention,
+                            archived: d.archived,
+                        },
+                    );
+                    preview_clip.max.x = preview_clip.max.x.min(right);
                     if hide.name {
                         streamer::line(&painter, pos2(x, center.y - 10.), 0.6, p.muted);
                     } else {
