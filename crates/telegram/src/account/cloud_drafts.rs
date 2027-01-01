@@ -7,6 +7,7 @@ use super::Connected;
 use crate::{
     Auth, Failure, Scope, chats,
     cloud_drafts::{Current, Error, Live, Outcome, Remote, Upload, wire as draft},
+    session::AccountSession,
     wire::CheckedReadError,
 };
 use grammers_client::tl::{enums as e, functions as f};
@@ -32,7 +33,7 @@ pub struct Request {
 /// admitted a second time, even when the previous operation was refused.
 #[derive(Default)]
 pub(super) struct Sequence {
-    scope: Option<Scope>,
+    identity: Option<(Scope, i64)>,
     last: u64,
     active: Option<Arc<()>>,
 }
@@ -47,11 +48,31 @@ impl Sequence {
     pub(super) fn issue(
         &mut self,
         scope: Scope,
+        session: &AccountSession,
         request: Request,
         ticket: &Weak<()>,
     ) -> Result<Claim, Failure> {
-        if self.scope.is_some_and(|known| known != scope)
-            || request.current.key.scope != scope
+        let verified_owner = match session.owner() {
+            Ok(Some(owner)) => owner,
+            Ok(None) => {
+                drop(self.active.take());
+                return Err(Failure::Stale);
+            }
+            Err(error) => {
+                drop(self.active.take());
+                return Err(error.into());
+            }
+        };
+        let identity = (scope, verified_owner);
+        // If the actor unexpectedly changes owner or scope without a fresh
+        // generation, its previously admitted receipts/claims expire too.
+        if self.identity.is_some_and(|known| known != identity) {
+            drop(self.active.take());
+            return Err(Failure::Stale);
+        }
+        if request.current.key.scope != scope
+            || request.current.key.owner != verified_owner
+            || TelegramPeer::user(verified_owner).is_none()
             || !request.current.key.valid()
             || !request.current.ordinary
             || request.current.revision == 0
@@ -60,7 +81,7 @@ impl Sequence {
         {
             return Err(Failure::Stale);
         }
-        self.scope = Some(scope);
+        self.identity = Some(identity);
         self.last = request.serial;
         let active = Arc::new(());
         let admitted = Arc::downgrade(&active);
@@ -140,6 +161,8 @@ impl Connected<'_> {
             generation: self.account.generation.ok_or(Failure::Stale)?,
         };
         if actual != current.key.scope
+            || !current.key.valid()
+            || owner != current.key.owner
             || self.auth != Auth::Authorized
             || self.wire.session.owner()? != Some(owner)
             || self.search_sync_uncertain()
@@ -177,7 +200,9 @@ impl Connected<'_> {
     }
 
     async fn draft_proof(&self, claim: &Claim) -> Result<Fresh, Failure> {
-        let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+        // The owner is the one admitted with the original user choice, not
+        // a new identity discovered when an old upload is dispatched.
+        let owner = claim.request.current.key.owner;
         self.draft_live(claim, owner)?;
         let key = claim.request.current.key;
         let reads = async {

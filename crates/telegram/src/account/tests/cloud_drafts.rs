@@ -12,6 +12,8 @@ use std::cell::Cell;
 const USER: u32 = f::users::GetFullUser::CONSTRUCTOR_ID;
 const DIALOG: u32 = f::messages::GetPeerDialogs::CONSTRUCTOR_ID;
 const SAVE: u32 = f::messages::SaveDraft::CONSTRUCTOR_ID;
+const OWNER: i64 = 5;
+const OTHER_OWNER: i64 = 17;
 const SCOPE: Scope = Scope {
     account: AccountId(2),
     generation: 1,
@@ -28,6 +30,7 @@ fn current() -> Current {
         key: Key {
             scope: SCOPE,
             peer: PeerId(6),
+            owner: OWNER,
         },
         revision: 1,
         ordinary: true,
@@ -56,8 +59,8 @@ fn request(serial: u64) -> Request {
     }
 }
 
-fn claim(seq: &mut Sequence, serial: u64, lease: &Arc<()>) -> Claim {
-    seq.issue(SCOPE, request(serial), &Arc::downgrade(lease))
+fn claim(seq: &mut Sequence, session: &AccountSession, serial: u64, lease: &Arc<()>) -> Claim {
+    seq.issue(SCOPE, session, request(serial), &Arc::downgrade(lease))
         .unwrap()
 }
 
@@ -159,7 +162,7 @@ async fn read_returns_only_the_exact_draft_without_a_write_or_cache_learning() {
     });
     let c = active_read_fixture(&a, rpc).await;
     let (asked, observed) = c
-        .cloud_draft_read(claim(&mut seq, 1, &lease))
+        .cloud_draft_read(claim(&mut seq, &c.wire.session, 1, &lease))
         .await
         .unwrap()
         .take(&c)
@@ -172,7 +175,7 @@ async fn read_returns_only_the_exact_draft_without_a_write_or_cache_learning() {
     ));
     assert!(c.outbox.pending().is_empty() && events.try_recv().is_err());
     assert!(matches!(
-        seq.issue(SCOPE, request(1), &Arc::downgrade(&lease)),
+        seq.issue(SCOPE, &c.wire.session, request(1), &Arc::downgrade(&lease)),
         Err(Failure::Stale)
     ));
 }
@@ -188,7 +191,9 @@ async fn no_dialog_when_preflight_rights_are_closed_or_payload_is_malformed() {
         let lease = Arc::new(());
         let mut seq = Sequence::default();
         let c = active_read_fixture(&a, scripted(vec![(USER, answer)])).await;
-        assert!(matches!(c.cloud_draft_read(claim(&mut seq,1,&lease)).await,Err(e) if e==error));
+        assert!(
+            matches!(c.cloud_draft_read(claim(&mut seq, &c.wire.session, 1,&lease)).await,Err(e) if e==error)
+        );
         assert!(events.try_recv().is_err());
     }
 }
@@ -223,7 +228,7 @@ async fn changed_foreign_hidden_or_late_closed_proof_never_authorizes_save() {
         )
         .await;
         assert!(
-            matches!(c.cloud_draft_write(claim(&mut seq,1,&lease),upload(remote(3,"cloud"),"local")).await, Err(e) if e==reason)
+            matches!(c.cloud_draft_write(claim(&mut seq, &c.wire.session, 1,&lease),upload(remote(3,"cloud"),"local")).await, Err(e) if e==reason)
         );
         assert!(c.outbox.pending().is_empty() && events.try_recv().is_err());
     }
@@ -264,7 +269,7 @@ async fn accepted_write_or_explicit_clear_is_once_with_the_same_fresh_readback()
         let c = active_read_fixture(&a, rpc).await;
         let receipt = c
             .cloud_draft_write(
-                claim(&mut seq, 1, &lease),
+                claim(&mut seq, &c.wire.session, 1, &lease),
                 upload(remote(3, "cloud"), local),
             )
             .await
@@ -274,13 +279,13 @@ async fn accepted_write_or_explicit_clear_is_once_with_the_same_fresh_readback()
         assert!(receipt.transport.is_none());
         assert_eq!(writes.get(), 1);
         assert!(matches!(
-            seq.issue(SCOPE, request(1), &Arc::downgrade(&lease)),
+            seq.issue(SCOPE, &c.wire.session, request(1), &Arc::downgrade(&lease)),
             Err(Failure::Stale)
         ));
         // A separate deliberate inspection is the only confirmation of newer
         // cloud state. Bool true does not make it equal forever.
         let (_, read) = c
-            .cloud_draft_read(claim(&mut seq, 2, &lease))
+            .cloud_draft_read(claim(&mut seq, &c.wire.session, 2, &lease))
             .await
             .unwrap()
             .take(&c)
@@ -313,7 +318,7 @@ async fn ambiguous_reply_and_real_transport_are_distinct_and_never_replayed() {
         let c = active_read_fixture(&a, scripted(steps)).await;
         let receipt = c
             .cloud_draft_write(
-                claim(&mut seq, 1, &lease),
+                claim(&mut seq, &c.wire.session, 1, &lease),
                 upload(remote(3, "cloud"), "local"),
             )
             .await
@@ -321,7 +326,7 @@ async fn ambiguous_reply_and_real_transport_are_distinct_and_never_replayed() {
         assert_eq!(receipt.outcome, Outcome::Unconfirmed);
         assert_eq!(receipt.transport, transport);
         assert!(matches!(
-            seq.issue(SCOPE, request(1), &Arc::downgrade(&lease)),
+            seq.issue(SCOPE, &c.wire.session, request(1), &Arc::downgrade(&lease)),
             Err(Failure::Stale)
         ));
         assert!(events.try_recv().is_err() && c.outbox.pending().is_empty());
@@ -366,7 +371,7 @@ async fn queued_draft_change_at_each_read_boundary_prevents_save_without_consumi
         c.wire = Wire::fixture_with(c.wire.session.clone(), rpc, rx);
         assert!(matches!(
             c.cloud_draft_write(
-                claim(&mut seq, 1, &lease),
+                claim(&mut seq, &c.wire.session, 1, &lease),
                 upload(remote(3, "cloud"), "local")
             )
             .await,
@@ -404,10 +409,10 @@ async fn pre_dispatch_and_pending_read_receipt_recheck_exact_scope_and_transport
         ..request(1)
     };
     assert!(matches!(
-        seq.issue(SCOPE, stale, &Arc::downgrade(&lease)),
+        seq.issue(SCOPE, &c.wire.session, stale, &Arc::downgrade(&lease)),
         Err(Failure::Stale)
     ));
-    let unconfirmed = claim(&mut seq, 1, &lease);
+    let unconfirmed = claim(&mut seq, &c.wire.session, 1, &lease);
     c.wire.doubt();
     assert!(matches!(
         c.cloud_draft_read(unconfirmed).await,
@@ -422,7 +427,7 @@ async fn pre_dispatch_and_pending_read_receipt_recheck_exact_scope_and_transport
         scripted(Vec::from(reads(3, "cloud"))),
     );
     let receipt = c
-        .cloud_draft_read(claim(&mut seq, 2, &lease))
+        .cloud_draft_read(claim(&mut seq, &c.wire.session, 2, &lease))
         .await
         .unwrap();
     c.wire.doubt();
@@ -441,7 +446,7 @@ async fn cancelled_readback_and_recovery_cannot_expose_a_draft() {
     let mut seq = Sequence::default();
     let mut c = active_read_fixture(&a, scripted(Vec::from(reads(3, "cloud")))).await;
     let read = c
-        .cloud_draft_read(claim(&mut seq, 1, &lease))
+        .cloud_draft_read(claim(&mut seq, &c.wire.session, 1, &lease))
         .await
         .unwrap();
     drop(lease);
@@ -449,7 +454,8 @@ async fn cancelled_readback_and_recovery_cannot_expose_a_draft() {
     c.recovery.missing_seq = true;
     let lease = Arc::new(());
     assert!(matches!(
-        c.cloud_draft_read(claim(&mut seq, 2, &lease)).await,
+        c.cloud_draft_read(claim(&mut seq, &c.wire.session, 2, &lease))
+            .await,
         Err(Failure::Stale)
     ));
     assert!(events.try_recv().is_err());
@@ -483,7 +489,7 @@ async fn the_last_turn_before_dispatch_does_not_jump_a_waiting_draft_update() {
         );
     c.wire = Wire::fixture_with(c.wire.session.clone(), rpc, rx);
     let send = c.cloud_draft_write(
-        claim(&mut seq, 1, &lease),
+        claim(&mut seq, &c.wire.session, 1, &lease),
         upload(remote(3, "cloud"), "local"),
     );
     let (result, ()) = tokio::join!(send, async {
@@ -503,7 +509,7 @@ async fn dropping_explicit_lease_cancels_the_bounded_preflight_read() {
     let mut seq = Sequence::default();
     let (started, waiting) = tokio::sync::oneshot::channel();
     c.wire = Wire::fixture_pending(c.wire.session.clone(), started);
-    let read = c.cloud_draft_read(claim(&mut seq, 1, &lease));
+    let read = c.cloud_draft_read(claim(&mut seq, &c.wire.session, 1, &lease));
     tokio::pin!(read);
     tokio::select! {
         _=&mut read=>panic!("pending read answered"),
@@ -530,7 +536,7 @@ async fn a_queued_draft_change_invalidates_an_unpublished_read_receipt() {
         rx,
     );
     let receipt = c
-        .cloud_draft_read(claim(&mut seq, 1, &lease))
+        .cloud_draft_read(claim(&mut seq, &c.wire.session, 1, &lease))
         .await
         .unwrap();
     tx.try_send(packet()).unwrap();
@@ -545,8 +551,8 @@ async fn newer_serial_revokes_old_claims_and_receipts_even_with_an_old_ui_lease(
     let mut c = active_read_fixture(&a, scripted(vec![])).await;
     let lease = Arc::new(());
     let mut seq = Sequence::default();
-    let obsolete = claim(&mut seq, 1, &lease);
-    let next = claim(&mut seq, 2, &lease);
+    let obsolete = claim(&mut seq, &c.wire.session, 1, &lease);
+    let next = claim(&mut seq, &c.wire.session, 2, &lease);
     assert!(matches!(
         c.cloud_draft_read(obsolete).await,
         Err(Failure::Stale)
@@ -556,7 +562,153 @@ async fn newer_serial_revokes_old_claims_and_receipts_even_with_an_old_ui_lease(
         scripted(Vec::from(reads(3, "cloud"))),
     );
     let receipt = c.cloud_draft_read(next).await.unwrap();
-    let _next = claim(&mut seq, 3, &lease);
+    let _next = claim(&mut seq, &c.wire.session, 3, &lease);
     assert!(matches!(receipt.take(&c), Err(Failure::Stale)));
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn old_owner_choice_or_read_receipt_never_crosses_same_scope_reauthorization() {
+    for observed in ["identical cloud", ""] {
+        let (a, mut events) = scoped_account();
+        let lease = Arc::new(());
+        let mut seq = Sequence::default();
+        let mut c = active_read_fixture(&a, scripted(Vec::from(reads(3, observed)))).await;
+        let (old_request, old_remote) = c
+            .cloud_draft_read(claim(&mut seq, &c.wire.session, 1, &lease))
+            .await
+            .unwrap()
+            .take(&c)
+            .unwrap();
+        assert_eq!(old_request.current.key.owner, OWNER);
+        let choice = Inspection::new(old_request.current, body("private local"), old_remote)
+            .unwrap()
+            .keep_local(old_request.current, &body("private local"))
+            .unwrap();
+        let already_admitted = claim(&mut seq, &c.wire.session, 2, &lease);
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        // Even if all new-owner responses match the old witness, there must
+        // be no new GetFullUser/GetPeerDialogs or SaveDraft RPC.
+        let rpc: Script = Box::new(move |bytes| {
+            seen.set(seen.get() + 1);
+            match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+                USER => Ok(full()),
+                DIALOG => Ok(dialog(3, observed)),
+                SAVE => Ok(true.to_bytes()),
+                _ => panic!("unexpected RPC"),
+            }
+        });
+        c.wire.session.replace_owner(OTHER_OWNER);
+        c.wire = Wire::fixture_active(c.wire.session.clone(), rpc);
+        assert!(matches!(
+            c.cloud_draft_write(already_admitted, choice).await,
+            Err(Failure::Stale)
+        ));
+        assert_eq!(calls.get(), 0);
+        let old_upload = upload(remote(3, observed), "private local");
+        let other = Request {
+            current: Current {
+                key: Key {
+                    owner: OTHER_OWNER,
+                    ..current().key
+                },
+                ..current()
+            },
+            ..request(3)
+        };
+        // This is a separate sequence for the changed owner. The old choice
+        // fails even if the request itself is correctly admitted for owner 17.
+        let mut new_seq = Sequence::default();
+        let new_claim = new_seq
+            .issue(SCOPE, &c.wire.session, other, &Arc::downgrade(&lease))
+            .unwrap();
+        assert!(matches!(
+            c.cloud_draft_write(new_claim, old_upload).await,
+            Err(Failure::Stale)
+        ));
+        assert!(matches!(
+            seq.issue(SCOPE, &c.wire.session, other, &Arc::downgrade(&lease)),
+            Err(Failure::Stale)
+        ));
+        assert!(matches!(
+            new_seq.issue(SCOPE, &c.wire.session, request(4), &Arc::downgrade(&lease)),
+            Err(Failure::Stale)
+        ));
+        assert_eq!(calls.get(), 0);
+        assert!(events.try_recv().is_err() && c.outbox.pending().is_empty());
+
+        // A receipt that was prepared before reauthorization is never exposed
+        // afterwards, even when its lease remains alive and serial is current.
+        c.wire.session.replace_owner(OWNER);
+        c.wire = Wire::fixture_active(
+            c.wire.session.clone(),
+            scripted(Vec::from(reads(3, observed))),
+        );
+        let mut read_seq = Sequence::default();
+        let receipt = c
+            .cloud_draft_read(claim(&mut read_seq, &c.wire.session, 1, &lease))
+            .await
+            .unwrap();
+        c.wire.session.replace_owner(OTHER_OWNER);
+        assert!(matches!(receipt.take(&c), Err(Failure::Stale)));
+        assert!(events.try_recv().is_err());
+
+        // The sequence itself reads the actual session owner when issuing.
+        // A conflict retires the earlier admitted proof even if the actor
+        // unexpectedly restores its old identity afterwards.
+        c.wire.session.replace_owner(OWNER);
+        c.wire = Wire::fixture_active(
+            c.wire.session.clone(),
+            scripted(Vec::from(reads(3, observed))),
+        );
+        let mut read_seq = Sequence::default();
+        let receipt = c
+            .cloud_draft_read(claim(&mut read_seq, &c.wire.session, 1, &lease))
+            .await
+            .unwrap();
+        c.wire.session.replace_owner(OTHER_OWNER);
+        assert!(matches!(
+            read_seq.issue(SCOPE, &c.wire.session, request(2), &Arc::downgrade(&lease)),
+            Err(Failure::Stale)
+        ));
+        c.wire.session.replace_owner(OWNER);
+        assert!(matches!(receipt.take(&c), Err(Failure::Stale)));
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn owner_change_during_each_read_boundary_prevents_save() {
+    for moment in 1..=3 {
+        let (a, mut events) = scoped_account();
+        let mut c = active_read_fixture(&a, scripted(vec![])).await;
+        let lease = Arc::new(());
+        let mut seq = Sequence::default();
+        let session = c.wire.session.clone();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        let rpc: Script = Box::new(move |bytes| {
+            seen.set(seen.get() + 1);
+            if seen.get() == moment {
+                session.replace_owner(OTHER_OWNER);
+            }
+            match u32::from_le_bytes(bytes[..4].try_into().unwrap()) {
+                USER => Ok(full()),
+                DIALOG => Ok(dialog(3, "same cloud")),
+                _ => panic!("mutated after owner changed"),
+            }
+        });
+        c.wire = Wire::fixture_active(c.wire.session.clone(), rpc);
+        assert!(matches!(
+            c.cloud_draft_write(
+                claim(&mut seq, &c.wire.session, 1, &lease),
+                upload(remote(3, "same cloud"), "private local")
+            )
+            .await,
+            Err(Failure::Stale)
+        ));
+        assert_eq!(calls.get(), moment);
+        assert!(events.try_recv().is_err() && c.outbox.pending().is_empty());
+    }
 }

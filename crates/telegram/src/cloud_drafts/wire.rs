@@ -30,6 +30,7 @@ fn direct_user(user: &t::User, owner: i64, peer: i64) -> Result<(), Error> {
 }
 
 pub(crate) fn rights(full: &e::users::UserFull, live: Live<'_>) -> Result<(), Error> {
+    live.check(live.current)?;
     let peer = live.current.key.peer.0;
     let e::users::UserFull::Full(full) = full;
     let e::UserFull::Full(info) = &full.full_user;
@@ -266,6 +267,7 @@ mod tests {
                     generation: 1,
                 },
                 peer: PeerId(6),
+                owner: 7,
             },
             revision: 1,
             ordinary: true,

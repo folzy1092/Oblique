@@ -16,10 +16,17 @@ const MAX_BYTES: usize = 4 * MAX_UTF16;
 pub struct Key {
     pub scope: Scope,
     pub peer: PeerId,
+    /// Expected verified Telegram owner, from the owning account session.
+    /// Do not reconstruct a choice or receipt under a newer owner.
+    pub owner: i64,
 }
 impl Key {
     pub fn valid(self) -> bool {
-        (1..=100).contains(&self.scope.account.0) && self.scope.generation > 0 && self.peer.0 > 0
+        (1..=100).contains(&self.scope.account.0)
+            && self.scope.generation > 0
+            && self.peer.0 > 0
+            && self.owner > 0
+            && self.owner != self.peer.0
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -209,8 +216,7 @@ impl Live<'_> {
     pub(crate) fn check(self, expected: Current) -> Result<(), Error> {
         if !self.current.valid()
             || self.current != expected
-            || self.owner <= 0
-            || self.owner == expected.key.peer.0
+            || self.owner != expected.key.owner
             || !self.ordered
             || self.ticket.strong_count() == 0
         {
@@ -267,6 +273,7 @@ mod tests {
                     generation: 1,
                 },
                 peer: PeerId(6),
+                owner: 7,
             },
             revision: 1,
             ordinary: true,
@@ -414,6 +421,78 @@ mod tests {
         drop(lease);
         assert!(matches!(prepared.take(live(&weak)), Err(Error::Stale)));
     }
+    #[test]
+    fn owner_is_part_of_each_inspection_and_upload_witness() {
+        let lease = Arc::new(());
+        let weak = Arc::downgrade(&lease);
+        let previous = current();
+        let other = Current {
+            key: Key {
+                owner: 17,
+                ..previous.key
+            },
+            ..previous
+        };
+        let local = body("private local");
+        let observed = || remote(3, "same cloud");
+        let inspection = || Inspection::new(previous, body(local.text()), observed()).unwrap();
+        assert!(matches!(
+            inspection().texts(other, &local),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            inspection().use_cloud(other, &local, &observed()),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            inspection().keep_local(other, &local),
+            Err(Error::Stale)
+        ));
+        let choice = || inspection().keep_local(previous, &local).unwrap();
+        assert!(matches!(
+            choice().prepare(
+                Live {
+                    owner: 17,
+                    ..live(&weak)
+                },
+                &observed()
+            ),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            choice().prepare(
+                Live {
+                    current: other,
+                    owner: 17,
+                    ..live(&weak)
+                },
+                &observed()
+            ),
+            Err(Error::Stale)
+        ));
+        let prepared = choice().prepare(live(&weak), &observed()).unwrap();
+        assert!(matches!(
+            prepared.take(Live {
+                owner: 17,
+                ..live(&weak)
+            }),
+            Err(Error::Stale)
+        ));
+        for owner in [0, -17, previous.key.peer.0] {
+            let invalid = Current {
+                key: Key {
+                    owner,
+                    ..previous.key
+                },
+                ..previous
+            };
+            assert!(matches!(
+                Inspection::new(invalid, body(local.text()), observed()),
+                Err(Error::Invalid)
+            ));
+        }
+    }
+
     #[test]
     fn explicit_remote_clear_and_uncertain_ack_are_distinct() {
         let lease = Arc::new(());
