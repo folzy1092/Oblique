@@ -5,6 +5,7 @@ mod chat_menu;
 pub(crate) mod connection;
 pub(crate) mod content;
 pub(crate) mod corner;
+pub(crate) mod deletion;
 mod details;
 pub(crate) use details::forget_filter;
 mod dialog_mute;
@@ -35,6 +36,8 @@ pub(crate) mod pinned_bar;
 pub(crate) mod poll;
 mod portraits;
 mod presence;
+pub(crate) use presence::plural;
+pub(crate) mod question;
 mod reaction_counts;
 pub(crate) mod removal;
 mod rich_text;
@@ -675,16 +678,15 @@ fn list(ui: &mut Ui, m: &mut Model, s: &Settings, p: Palette, reveal: Option<usi
     if global.shown {
         return;
     }
-    if let Some(action) =
-        crate::folder_view::show(ui, &m.folders.book, m.scope, m.folders.plan.refused())
-    {
+    if let Some(action) = crate::folder_view::show(ui, &m.folders, m.scope, &s.theme, p) {
         m.folder_action(action);
     }
     let custom = m.folders.custom(m.scope);
     // A folder also takes chats from the archive.
     let page = if custom { m.folder_page() } else { m.page() };
+    m.folders
+        .schedule_mute_refresh(ui.ctx(), m.scope, m.folder_time());
     if custom {
-        m.folders.schedule_mute_refresh(ui.ctx(), m.folder_time());
         let waits = m.folder_waits();
         crate::folder_view::hint(ui, m.folders.unknown, m.folder_limited(), waits);
     }
@@ -1114,8 +1116,13 @@ fn local_message_clock_tracks_offset_edit_marker_and_seconds() {
 
 pub(crate) fn may_copy(m: &Model, peer: PeerId) -> bool {
     // Copying in a group can have been forbidden while there was no connection.
+    !(peer.0 < 0 && m.untold.contains(&peer)) && could_copy(m, peer)
+}
+
+/// By the last word about the chat. It is enough for a look at what the chat
+/// shows anyway.
+pub(crate) fn could_copy(m: &Model, peer: PeerId) -> bool {
     m.shows_chats()
-        && !(peer.0 < 0 && m.untold.contains(&peer))
         && (m.primary == Some(peer) || m.secondary == Some(peer))
         && m.dialog(peer)
             .is_some_and(|d| d.peer == peer && markers::may_copy(peer, d.group.as_deref()))
@@ -1241,6 +1248,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
+    let rights = deletion::Rights::of(m, peer);
+    let deleting = m.deletion.is_some();
     let unread = dialog.filter(|d| d.unread > 0);
     let read = unread.map(|d| d.read_inbox_max_id);
     let count = unread.and_then(|d| crate::model::unread_label(d, theme.disable_number_rounding));
@@ -1338,6 +1347,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let mut save = None;
     let mut forward_id = None;
     let mut link_id = None;
+    let mut delete_id = None;
     let mut link_press = None;
     let links_seen = m.links.seen(ui.ctx());
     let mut uncover = None;
@@ -1639,16 +1649,10 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 row_id,
                 if quote_witness.is_some() { Sense::click_and_drag() } else { Sense::click() },
             );
-            let photo_ready = place.is_some_and(|rect| rect.intersect(visible).is_positive())
-                && state.viewer_ready
-                && state.action.is_none()
-                && !veiled
-                && can_copy
-                && !message.extra.protected
-                && message.extra.expires.is_none()
-                && !message.extra.scheduled
-                && message.document.is_none()
-                && matches!(message.extra.kind, oblique_telegram::Kind::Photo);
+            // The picture itself is only there if it is on the screen and
+            // neither a spoiler nor the streamer mode covers it.
+            let photo_ready =
+                sharp.is_some() && can_copy && crate::photo_viewer_integration::may_open(message);
             let keyboard_caption = (message.extra.marks.has_spoiler() && !open)
                 || (links_seen && links::has_links(message));
             // Preserve Enter on a caption's own interactive text. Shift+Enter
@@ -1759,7 +1763,8 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 && spot.is_none() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             }
-            if spot.is_some() {
+            let over = place.filter(|_| photo_ready).zip(response.hover_pos());
+            if spot.is_some() || over.is_some_and(|(rect, at)| rect.contains(at)) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             // What is pressed belongs to the link and not to its message.
@@ -1909,18 +1914,13 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 let act = |ui: &mut Ui, label: &str| {
                     Waits::over(waits, ui.add_enabled(ready, Button::new(label))).clicked()
                 };
-                if Change::eligible(message, Operation::Edit) && act(ui, "Изменить…") {
+                if Change::eligible(message) && act(ui, "Изменить…") {
                     let op = if can_copy {
                         Operation::Edit
                     } else {
                         Operation::Replace
                     };
                     m.change = Change::new(m.scope, message, op);
-                    ui.close();
-                }
-                if Change::eligible(message, Operation::Delete) && act(ui, "Удалить у меня…")
-                {
-                    m.change = Change::new(m.scope, message, Operation::Delete);
                     ui.close();
                 }
                 if can_copy && shot::sendable(message) && act(ui, "Переслать…") {
@@ -1953,14 +1953,20 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                     ui.ctx().copy_text(message.text.clone());
                     ui.close();
                 }
+                if rights.cover(message)
+                    && ui
+                        .add_enabled(ready && !deleting, Button::new("Удалить…"))
+                        .on_disabled_hover_text(waits.map_or(deletion::BUSY, Waits::words))
+                        .clicked()
+                {
+                    delete_id = Some(message.id);
+                    ui.close();
+                }
             });
             let pressed = response.interact_pointer_pos();
             let on_picture = place
                 .zip(pressed)
                 .is_none_or(|(rect, at)| rect.contains(at));
-            if photo_ready {
-                crate::photo_viewer_integration::note_opener(&response);
-            }
             if let Some(action) = state.action
                 && chosen(&response)
                 && on_picture
@@ -2078,7 +2084,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
             t.anchor = visible;
             let renews = t.renewal.is_some() && visible.is_some();
             let text = renews.then(|| rows.text_top(ui, t, first));
-            t.drew(text, resized && old_end);
+            t.drew(text, old_end, resized);
         }
     }
     let view = corner::View {
@@ -2186,6 +2192,9 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     }
     if let Some(id) = link_id {
         message_link::begin(ui.ctx(), m, peer, id);
+    }
+    if let Some(id) = delete_id {
+        deletion::ask(m, peer, id);
     }
     // After the receipts: what this renewal has covered counts as seen only
     // when it has been drawn.
@@ -2719,6 +2728,7 @@ pub fn render(
     let w = ui.available_width();
     let compact = w < 790.;
     m.apply_dialog_order();
+    m.folders.hide_all = s.theme.hide_all_chats;
     m.prepare_folder_frame();
     if compact && m.primary.is_some() {
         global_search::cancel(m);

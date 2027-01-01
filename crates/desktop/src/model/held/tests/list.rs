@@ -464,6 +464,8 @@ fn the_new_facts_of_a_group_close_copying_with_the_first_answer() {
             m.set_auth(Auth::Authorized);
             let ticket = back(&mut m);
             assert!(!may_copy(&m, group));
+            // A photograph which is open there need not close.
+            assert!(crate::chats::could_copy(&m, group));
             folders(&mut m, ticket);
             row.0.group = info(protected);
             if by_page {

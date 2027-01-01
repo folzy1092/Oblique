@@ -1,247 +1,148 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! State and geometry for large viewing of an already admitted chat photo.
-//!
-//! The native adapter must supply a fresh, currently authorized sharp texture
-//! from the same message on every call. This module owns no textures or bytes,
-//! makes no requests, and does not remember any other message or photo.
-//! SCOPE: NET-07, F-04. Native input, paint, focus and loader integration remain
-//! separate; a preview (including a blurred spoiler) is not sufficient.
+//! Where a photograph stands in the large view: its size, the zoom and the
+//! part which is looked at. Whether it may be shown is not decided here.
+//! SCOPE: NET-07, F-04.
 
-const MAX_VIEWPORT: f64 = 32_768.0;
-const MAX_IMAGE_SIDE: u32 = 1280; // Current oblique_telegram::MAX_PICTURE_SIDE.
 const MAX_ZOOM: f64 = 8.0;
 
-/// P and T are opaque, exact-equality photo and current texture identities.
-/// Generation and scene must never be reused after account/route replacement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Key<P, T> {
-    pub account: u64,
-    pub generation: u64,
-    pub scene: u64,
-    pub peer: i64,
-    pub message: i32,
-    pub photo: P,
-    pub texture: T,
-}
-
-impl<P, T> Key<P, T> {
-    fn valid(&self) -> bool {
-        (1..=100).contains(&self.account)
-            && self.generation != 0
-            && self.scene != 0
-            && self.peer != 0
-            && self.message > 0
-    }
-}
-
-/// A short-lived witness produced only after the actual access, streamer,
-/// spoiler, expiry/deletion and current-row checks. An adapter must not
-/// produce it from a cache alone. The handle is borrowed, never kept here.
-pub(crate) struct Current<'a, P, T, H> {
-    pub key: Key<P, T>,
-    pub pixels: [u32; 2],
-    pub handle: &'a H,
-}
-
-impl<P, T, H> Current<'_, P, T, H> {
-    fn valid(&self) -> bool {
-        self.key.valid()
-            && self
-                .pixels
-                .into_iter()
-                .all(|side| (1..=MAX_IMAGE_SIDE).contains(&side))
-    }
-}
-
-/// Local viewport points, relative to its upper left corner. The adapter
-/// clips painting to that viewport. All coordinates are finite and bounded.
+/// In points from the upper left corner of the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Bounds {
     pub min: [f64; 2],
     pub size: [f64; 2],
 }
 
-pub(crate) struct Frame<'a, H> {
-    pub handle: &'a H,
+#[derive(Clone, Copy)]
+pub(crate) struct Frame {
     pub image: Bounds,
     pub zoom: f64,
+    /// The zoom at which the photograph fills the view.
+    pub fill: f64,
+    /// The greatest one which is allowed.
+    pub limit: f64,
 }
 
 #[derive(Clone, Copy)]
-struct Open<P, T> {
-    key: Key<P, T>,
-    pixels: [u32; 2],
+struct Open {
+    /// Of the whole photograph and not of its texture, which can be replaced
+    /// by a better one at any time.
+    size: [f64; 2],
     zoom: f64,
+    /// The greatest zoom so far.
+    most: f64,
+    /// A small one was made to fill the view, and does so in any other view.
+    filled: bool,
     offset: [f64; 2],
 }
 
-pub(crate) struct Viewer<P, T> {
-    open: Option<Open<P, T>>,
+#[derive(Default)]
+pub(crate) struct Viewer {
+    open: Option<Open>,
 }
 
-impl<P, T> Default for Viewer<P, T> {
-    fn default() -> Self {
-        Self { open: None }
-    }
-}
-
-fn valid_viewport(view: [f64; 2]) -> bool {
-    view.into_iter()
-        .all(|side| side.is_finite() && (1.0..=MAX_VIEWPORT).contains(&side))
-}
-
-impl<P: Copy + Eq, T: Copy + Eq> Open<P, T> {
-    fn matches<H>(&self, current: &Current<'_, P, T, H>) -> bool {
-        current.valid() && self.key == current.key && self.pixels == current.pixels
-    }
-
-    fn image_size(&self, view: [f64; 2]) -> [f64; 2] {
-        let [w, h] = self.pixels.map(f64::from);
-        let scale = (view[0] / w).min(view[1] / h) * self.zoom;
+impl Open {
+    /// A small photograph is not enlarged by itself.
+    fn image_size(&self, view: [f64; 2], zoom: f64) -> [f64; 2] {
+        let [w, h] = self.size;
+        let scale = (view[0] / w).min(view[1] / h).min(1.0) * zoom;
         [w * scale, h * scale]
     }
 
+    /// Beyond one only for a small photograph.
+    fn fill(&self, view: [f64; 2]) -> f64 {
+        let [w, h] = self.size;
+        (view[0] / w).min(view[1] / h).max(1.0)
+    }
+
+    fn limit(&self, view: [f64; 2]) -> f64 {
+        MAX_ZOOM.max(self.fill(view))
+    }
+
     fn clamp(&mut self, view: [f64; 2]) {
-        let size = self.image_size(view);
+        if self.filled {
+            self.zoom = self.fill(view);
+            self.most = self.most.max(self.zoom);
+        }
+        let size = self.image_size(view, self.zoom);
         for i in 0..2 {
             let limit = ((size[i] - view[i]) / 2.0).max(0.0);
             self.offset[i] = self.offset[i].clamp(-limit, limit);
         }
     }
-
-    fn bounds(&self, view: [f64; 2]) -> Bounds {
-        let size = self.image_size(view);
-        Bounds {
-            min: std::array::from_fn(|i| (view[i] - size[i]) / 2.0 + self.offset[i]),
-            size,
-        }
-    }
 }
 
-impl<P: Copy + Eq, T: Copy + Eq> Viewer<P, T> {
-    /// Explicit second click on an admitted, already sharp row texture.
-    /// No implicit opening on a load result, navigation, or restored state.
-    /// An invalid open attempt never preserves the prior viewer state.
-    pub(crate) fn open<H>(&mut self, current: Option<&Current<'_, P, T, H>>) -> bool {
-        self.close();
-        let Some(current) = current.filter(|current| current.valid()) else {
-            return false;
-        };
+impl Viewer {
+    /// `size` in points, as in `Picture::size`.
+    pub(crate) fn open(&mut self, size: (u16, u16)) {
         self.open = Some(Open {
-            key: current.key,
-            pixels: current.pixels,
+            size: [size.0.max(1).into(), size.1.max(1).into()],
             zoom: 1.0,
+            most: 1.0,
+            filled: false,
             offset: [0.0; 2],
         });
-        true
     }
 
-    /// Whether a viewer needs its input fenced even if admission is revoked.
     pub(crate) fn is_open(&self) -> bool {
         self.open.is_some()
     }
 
-    /// The caller can consume Esc/background dismissal without forwarding
-    /// that same event into the history. Also invoke on lock/route change.
-    pub(crate) fn close(&mut self) -> bool {
-        self.open.take().is_some()
+    pub(crate) fn close(&mut self) {
+        self.open = None;
     }
 
-    /// Fail closed on ANY admission/identity loss, even a same-photo texture
-    /// from a different row or a replacement texture. No automatic reopen.
-    pub(crate) fn reconcile<H>(&mut self, current: Option<&Current<'_, P, T, H>>) -> bool {
-        let active = self
-            .open
-            .as_ref()
-            .zip(current)
-            .is_some_and(|(open, current)| open.matches(current));
-        if !active {
-            self.close();
-        }
-        active
-    }
-
-    fn checked<H>(
-        &mut self,
-        current: Option<&Current<'_, P, T, H>>,
-        view: [f64; 2],
-    ) -> Option<&mut Open<P, T>> {
-        if !self.reconcile(current) {
-            return None;
-        }
-        if !valid_viewport(view) {
-            self.close();
-            return None;
-        }
+    pub(crate) fn frame(&mut self, view: [f64; 2]) -> Option<Frame> {
         let open = self.open.as_mut()?;
         open.clamp(view);
-        Some(open)
-    }
-
-    /// Never return a frame or retain a reference after admission changes.
-    pub(crate) fn frame<'a, H>(
-        &mut self,
-        current: Option<&Current<'a, P, T, H>>,
-        view: [f64; 2],
-    ) -> Option<Frame<'a, H>> {
-        let open = self.checked(current, view)?;
+        let size = open.image_size(view, open.zoom);
         Some(Frame {
-            handle: current?.handle,
-            image: open.bounds(view),
+            image: Bounds {
+                min: std::array::from_fn(|i| (view[i] - size[i]) / 2.0 + open.offset[i]),
+                size,
+            },
             zoom: open.zoom,
+            fill: open.fill(view),
+            limit: open.limit(view),
         })
     }
 
-    /// Absolute zoom relative to the aspect-preserving fit. Preserve the
-    /// image point under the pointer when the pan clamp allows this.
-    pub(crate) fn zoom<H>(
-        &mut self,
-        current: Option<&Current<'_, P, T, H>>,
-        view: [f64; 2],
-        target: f64,
-        anchor: [f64; 2],
-    ) -> bool {
-        let Some(open) = self.checked(current, view) else {
-            return false;
+    /// The size for which the texture has to be good enough. It does not become
+    /// smaller with the zoom, so that a second look at a detail is sharp at once.
+    pub(crate) fn detail(&self, view: [f64; 2]) -> Option<[f64; 2]> {
+        let open = self.open.as_ref()?;
+        Some(open.image_size(view, open.most))
+    }
+
+    /// `target` is relative to the size at the opening. The point of the
+    /// photograph under `anchor` stays there if the edges allow it.
+    pub(crate) fn zoom(&mut self, view: [f64; 2], target: f64, anchor: [f64; 2]) {
+        let Some(open) = self.open.as_mut() else {
+            return;
         };
-        if !target.is_finite()
-            || !anchor
-                .into_iter()
-                .zip(view)
-                .all(|(point, max)| point.is_finite() && (0.0..=max).contains(&point))
-        {
-            return false;
+        if !target.is_finite() || !anchor.into_iter().all(f64::is_finite) {
+            return;
         }
-        let new_zoom = target.clamp(1.0, MAX_ZOOM);
-        let ratio = new_zoom / open.zoom;
+        open.clamp(view);
+        let zoom = target.clamp(1.0, open.limit(view));
+        let ratio = zoom / open.zoom;
         for i in 0..2 {
             let center = anchor[i] - view[i] / 2.0;
             open.offset[i] = center - (center - open.offset[i]) * ratio;
         }
-        open.zoom = new_zoom;
+        (open.zoom, open.most) = (zoom, open.most.max(zoom));
+        open.filled = zoom > 1.0 && zoom == open.fill(view);
         open.clamp(view);
-        true
     }
 
-    /// Panning never exposes an empty margin along an overflowing axis.
-    /// Nonoverflowing axes remain centered, even after resizing.
-    pub(crate) fn pan<H>(
-        &mut self,
-        current: Option<&Current<'_, P, T, H>>,
-        view: [f64; 2],
-        delta: [f64; 2],
-    ) -> bool {
-        let Some(open) = self.checked(current, view) else {
-            return false;
+    /// Never beyond an edge. An axis which fits stays in the middle.
+    pub(crate) fn pan(&mut self, view: [f64; 2], delta: [f64; 2]) {
+        let Some(open) = self.open.as_mut() else {
+            return;
         };
-        if !delta.into_iter().all(f64::is_finite) {
-            return false;
+        if delta.into_iter().all(f64::is_finite) {
+            open.offset = std::array::from_fn(|i| open.offset[i] + delta[i]);
+            open.clamp(view);
         }
-        for (offset, delta) in open.offset.iter_mut().zip(delta) {
-            *offset += delta.clamp(-MAX_VIEWPORT * MAX_ZOOM, MAX_VIEWPORT * MAX_ZOOM);
-        }
-        open.clamp(view);
-        true
     }
 }
 
@@ -249,145 +150,98 @@ impl<P: Copy + Eq, T: Copy + Eq> Viewer<P, T> {
 mod tests {
     use super::*;
 
-    const KEY: Key<u32, u32> = Key {
-        account: 1,
-        generation: 1,
-        scene: 1,
-        peer: -500,
-        message: 9,
-        photo: 22,
-        texture: 77,
-    };
     const VIEW: [f64; 2] = [800.0, 600.0];
 
-    fn current(key: Key<u32, u32>) -> Current<'static, u32, u32, &'static str> {
-        Current {
-            key,
-            pixels: [1280, 640],
-            handle: &"synthetic-image",
-        }
+    fn opened(size: (u16, u16)) -> Viewer {
+        let mut viewer = Viewer::default();
+        assert!(!viewer.is_open() && viewer.frame(VIEW).is_none());
+        viewer.open(size);
+        assert!(viewer.is_open());
+        viewer
     }
 
     #[test]
-    fn fit_uses_current_handle_and_keeps_proportions() {
-        let mut viewer = Viewer::default();
-        let c = current(KEY);
-        assert!(!viewer.is_open());
-        assert!(viewer.open(Some(&c)));
-        assert!(viewer.is_open());
-        let f = viewer.frame(Some(&c), VIEW).unwrap();
-        assert_eq!(*f.handle, "synthetic-image");
+    fn a_photograph_fits_the_view_and_keeps_its_proportions() {
+        let mut viewer = opened((1280, 640));
+        let f = viewer.frame(VIEW).unwrap();
         assert_eq!(f.image.min, [0.0, 100.0]);
         assert_eq!(f.image.size, [800.0, 400.0]);
         assert_eq!(f.zoom, 1.0);
+        viewer.close();
+        assert!(!viewer.is_open() && viewer.frame(VIEW).is_none());
+    }
+
+    #[test]
+    fn a_small_photograph_stays_at_its_own_size() {
+        let mut viewer = opened((160, 120));
+        let f = viewer.frame(VIEW).unwrap();
+        assert_eq!(f.image.min, [320.0, 240.0]);
+        assert_eq!(f.image.size, [160.0, 120.0]);
+        viewer.zoom(VIEW, 2.0, [400.0, 300.0]);
+        assert_eq!(viewer.frame(VIEW).unwrap().image.size, [320.0, 240.0]);
+    }
+
+    #[test]
+    fn a_small_photograph_can_fill_the_view() {
+        for size in [(400, 200), (20, 10)] {
+            let mut viewer = opened(size);
+            let fill = viewer.frame(VIEW).unwrap().fill;
+            viewer.zoom(VIEW, fill, [400.0, 300.0]);
+            assert_eq!(viewer.frame(VIEW).unwrap().image.size, [800.0, 400.0]);
+            // The window can change its size meanwhile.
+            let f = viewer.frame([1000.0, 600.0]).unwrap();
+            assert_eq!(f.image.size, [1000.0, 500.0]);
+            viewer.zoom(VIEW, 1.0, [400.0, 300.0]);
+            let f = viewer.frame([1000.0, 600.0]).unwrap();
+            assert_eq!(f.image.size, [f64::from(size.0), f64::from(size.1)]);
+        }
+        // A large one does so from the beginning.
+        assert_eq!(opened((1600, 800)).frame(VIEW).unwrap().fill, 1.0);
     }
 
     #[test]
     fn zoom_preserves_anchor_and_pan_is_bounded() {
-        let c = current(KEY);
-        let mut viewer = Viewer::default();
-        assert!(viewer.open(Some(&c)));
-        assert!(viewer.zoom(Some(&c), VIEW, 2.0, [100.0, 300.0]));
-        let f = viewer.frame(Some(&c), VIEW).unwrap();
+        let mut viewer = opened((1280, 640));
+        viewer.zoom(VIEW, 2.0, [100.0, 300.0]);
+        let f = viewer.frame(VIEW).unwrap();
         assert_eq!(f.image.min, [-100.0, -100.0]);
         assert_eq!(f.image.size, [1600.0, 800.0]);
-        assert!(viewer.pan(Some(&c), VIEW, [f64::MAX, -f64::MAX]));
-        assert_eq!(
-            viewer.frame(Some(&c), VIEW).unwrap().image.min,
-            [0.0, -200.0]
-        );
-        viewer.zoom(Some(&c), VIEW, 0.1, [400.0, 300.0]);
-        assert_eq!(
-            viewer.frame(Some(&c), VIEW).unwrap().image.min,
-            [0.0, 100.0]
-        );
+        viewer.pan(VIEW, [f64::MAX, -f64::MAX]);
+        assert_eq!(viewer.frame(VIEW).unwrap().image.min, [0.0, -200.0]);
+        viewer.zoom(VIEW, 0.1, [400.0, 300.0]);
+        assert_eq!(viewer.frame(VIEW).unwrap().image.min, [0.0, 100.0]);
+    }
+
+    #[test]
+    fn the_wanted_detail_grows_with_the_zoom_and_stays() {
+        let mut viewer = opened((1280, 640));
+        assert_eq!(viewer.detail(VIEW), Some([800.0, 400.0]));
+        viewer.zoom(VIEW, 1.5, [400.0, 300.0]);
+        viewer.zoom(VIEW, 1.0, [400.0, 300.0]);
+        assert_eq!(viewer.frame(VIEW).unwrap().image.size, [800.0, 400.0]);
+        assert_eq!(viewer.detail(VIEW), Some([1200.0, 600.0]));
+        // The next photograph begins anew.
+        viewer.open((1280, 640));
+        assert_eq!(viewer.detail(VIEW), Some([800.0, 400.0]));
     }
 
     #[test]
     fn resize_recenters_fitting_axis_and_caps_zoom() {
-        let c = current(KEY);
-        let mut viewer = Viewer::default();
-        viewer.open(Some(&c));
-        viewer.zoom(Some(&c), VIEW, 99.0, [400.0, 300.0]);
-        assert_eq!(viewer.frame(Some(&c), VIEW).unwrap().zoom, MAX_ZOOM);
-        let new_view = [2400.0, 100.0];
-        let f = viewer.frame(Some(&c), new_view).unwrap();
+        let mut viewer = opened((1280, 640));
+        viewer.zoom(VIEW, 99.0, [400.0, 300.0]);
+        assert_eq!(viewer.frame(VIEW).unwrap().zoom, MAX_ZOOM);
+        let f = viewer.frame([2400.0, 100.0]).unwrap();
         assert_eq!(f.image.min[0], 400.0);
         assert_eq!(f.image.size, [1600.0, 800.0]);
     }
 
     #[test]
-    fn any_identity_change_discards_the_viewer() {
-        let mut viewer = Viewer::default();
-        let c = current(KEY);
-        let alternate = [
-            Key { account: 2, ..KEY },
-            Key {
-                generation: 2,
-                ..KEY
-            },
-            Key { scene: 2, ..KEY },
-            Key { peer: -501, ..KEY },
-            Key { message: 10, ..KEY },
-            Key { photo: 23, ..KEY },
-            Key { texture: 78, ..KEY },
-        ];
-        for key in alternate {
-            assert!(viewer.open(Some(&c)));
-            assert!(viewer.frame(Some(&current(key)), VIEW).is_none());
-            assert!(viewer.frame(Some(&c), VIEW).is_none());
-        }
-        viewer.open(Some(&c));
-        let altered = Current {
-            pixels: [640, 640],
-            ..c
-        };
-        assert!(!viewer.reconcile(Some(&altered)));
-    }
-
-    #[test]
-    fn hidden_or_revoked_during_input_does_not_restore() {
-        let c = current(KEY);
-        let mut viewer = Viewer::default();
-        viewer.open(Some(&c));
-        assert!(!viewer.pan::<u32>(None, VIEW, [5.0, 5.0]));
-        assert!(viewer.frame(Some(&c), VIEW).is_none());
-        viewer.open(Some(&c));
-        assert!(!viewer.zoom::<u32>(None, VIEW, 2.0, [0.0, 0.0]));
-        assert!(viewer.frame(Some(&c), VIEW).is_none());
-        viewer.open(Some(&c));
-        assert!(viewer.close());
-        assert!(!viewer.close());
-        assert!(viewer.frame(Some(&c), VIEW).is_none());
-    }
-
-    #[test]
-    fn invalid_scope_dimensions_and_nonfinite_input_fail_safely() {
-        let c = current(KEY);
-        let mut viewer = Viewer::default();
-        for key in [
-            Key { account: 0, ..KEY },
-            Key {
-                generation: 0,
-                ..KEY
-            },
-            Key { scene: 0, ..KEY },
-            Key { peer: 0, ..KEY },
-            Key { message: -1, ..KEY },
-        ] {
-            assert!(!viewer.open(Some(&current(key))));
-        }
-        let bad = Current {
-            pixels: [1281, 0],
-            ..c
-        };
-        assert!(!viewer.open(Some(&bad)));
-        viewer.open(Some(&c));
-        assert!(!viewer.zoom(Some(&c), VIEW, f64::NAN, [10.0, 10.0]));
-        assert!(!viewer.zoom(Some(&c), VIEW, 2.0, [f64::INFINITY, 0.0]));
-        assert!(!viewer.pan(Some(&c), VIEW, [f64::NAN, 1.0]));
-        assert_eq!(viewer.frame(Some(&c), VIEW).unwrap().zoom, 1.0);
-        assert!(viewer.frame(Some(&c), [0.0, 600.0]).is_none());
-        assert!(viewer.frame(Some(&c), VIEW).is_none());
+    fn input_without_a_number_changes_nothing() {
+        let mut viewer = opened((1280, 640));
+        viewer.zoom(VIEW, f64::NAN, [10.0, 10.0]);
+        viewer.zoom(VIEW, 2.0, [f64::INFINITY, 0.0]);
+        viewer.pan(VIEW, [f64::NAN, 1.0]);
+        let f = viewer.frame(VIEW).unwrap();
+        assert_eq!((f.zoom, f.image.min), (1.0, [0.0, 100.0]));
     }
 }

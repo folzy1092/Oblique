@@ -75,6 +75,9 @@
   размытый предпросмотр. Затем загружается сама фотография, если она на экране
   и хранится в том же центре данных Telegram, что и аккаунт. Автоматическую
   загрузку можно отключить в настройках, тогда фотография загрузится по щелчку.
+* Щелчок по загруженной фотографии открывает её поверх чатов. Если окну нужно
+  больше точек, чем чату, загружается файл крупнее. Закрывают фотографию Esc,
+  кнопка «Закрыть» и щелчок рядом.
 * В списке чатов, в сведениях о чате и в контактах вместо букв видны фотографии
   людей, групп и каналов. В группах рядом с сообщениями стоит фотография автора.
 * Галочки у своих сообщений и в списке чатов показывают, получил ли сообщение
@@ -89,11 +92,22 @@
   а потом ведёт к новым сообщениям и в конец.
 * Если собеседник запретил копировать сообщения, Oblique узнаёт об этом сразу
   после открытия чата.
+* Готова запись на диск для сохранения любых файлов из сообщений. В самом
+  приложении пока ничего не изменилось: сохранить можно только небольшой
+  текстовый файл.
 * В списке чатов видно время последнего сообщения, а в группах и имя автора.
+* На вкладках папок видно число непрочитанных чатов. Если у всех этих
+  чатов отключены уведомления, вместо цветного фона у числа контур. Можно считать только чаты с уведомлениями.
+* Вкладку «Все чаты» можно скрыть.
+* Ctrl+Shift+↓ и Ctrl+Shift+↑ открывают следующую и предыдущую папку.
 * Над полем ввода видно, на какое сообщение вы отвечаете. Раньше там был
   только его номер.
 * Своё сообщение со ссылкой теперь можно изменить, а сообщение с оформлением
   переслать и удалить.
+* Удалить можно любое сообщение, на которое у вас есть право, и не только
+  у себя. Вопрос говорит, у кого оно исчезнет, а флажок выбирает, удалять ли
+  его у собеседника или у участников группы. Раньше удалялись только свои тексты
+  и только из своей истории.
 * Чат сразу открывается на последнем сообщении. Раньше окно несколько кадров
   подстраивалось под высоту строк.
 * По желанию можно включить переключение мест в сохранённом порядке
@@ -122,6 +136,8 @@ collection entries. The builds improve dialog search and the measured row index.
 Enter sends in new profiles and Shift+Enter starts a line. Existing profiles
 keep Ctrl+Enter until the choice is changed under **Ввод и правки**.
 The next message can be sent while the one before is still being prepared.
+Any message can be deleted if you have the right to, also for the other side.
+The question says who loses it.
 A click on a chat puts the cursor into the message field, and Enter unlocks.
 Older messages load while scrolling up, and tall rows no longer push the text away.
 An answer shows the name and a line of the message it answers, or the quoted part.
@@ -130,6 +146,7 @@ The line above the message field names the answered message instead of its numbe
 The profile can lock itself after 1 minute to 5 hours without input. This is
 off by default, because a locked Oblique is not connected and gets no messages.
 Drafts keep their replies, times and other choices over a lock.
+The folder tabs show how many of their chats are unread.
 The [benchmarks](BENCHMARKS.md) include regressions and device limitations.
 
 Oblique connects by itself after unlocking and after a switch of the account

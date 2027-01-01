@@ -57,6 +57,7 @@ enum Action {
     Search,
     List,
     Folder { archived: bool },
+    Tab { next: bool },
     Pinned(usize),
     Composer,
     Compose(PeerId, Compose),
@@ -133,6 +134,12 @@ fn binding(key: Key, mods: Modifiers, repeat: bool) -> Option<Action> {
         Key::Escape if mods.is_none() => Action::Dismiss,
         Key::PageUp if mods.matches_exact(command) => Action::Previous,
         Key::PageDown if mods.matches_exact(command) => Action::Next,
+        Key::ArrowUp if mods.matches_exact(command | Modifiers::SHIFT) => {
+            Action::Tab { next: false }
+        }
+        Key::ArrowDown if mods.matches_exact(command | Modifiers::SHIFT) => {
+            Action::Tab { next: true }
+        }
         Key::ArrowUp if mods == Modifiers::ALT => Action::Previous,
         Key::ArrowDown if mods == Modifiers::ALT => Action::Next,
         Key::Home if mods.matches_exact(command | Modifiers::ALT) => Action::First,
@@ -167,6 +174,7 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
         || m.change.is_some()
         || m.guard.pending.is_some()
         || m.removal.as_ref().is_some_and(|r| r.visible())
+        || m.deletion.as_ref().is_some_and(|d| d.visible())
         || ctx.memory(|mem| mem.top_modal_layer().is_some())
         || egui::Popup::is_any_open(ctx);
     // The platform may deliver preedit, a key and commit in separate frames.
@@ -293,7 +301,11 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
     };
     // In particular, Option+Up/Down moves by paragraph on macOS. Keep
     // folder navigation and selection chords out of every text editor,
-    // including the dialog filter and the message search.
+    // including the dialog filter and the message search. An empty filter has
+    // no text to select, and the keys which open the list put the focus there.
+    let idle = matches!(action, Action::Tab { .. })
+        && focus == Some(list_id(m.scope))
+        && m.filter.is_empty();
     if matches!(
         action,
         Action::Previous
@@ -301,9 +313,11 @@ fn take(ctx: &Context, m: &Model) -> Option<Action> {
             | Action::First
             | Action::Last
             | Action::Folder { .. }
+            | Action::Tab { .. }
             | Action::Pinned(_)
     ) && focus.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
         && m.lent_focus.is_none()
+        && !idle
     {
         return None;
     }
@@ -468,6 +482,12 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
             if m.details.is_none() {
                 m.select_folder(archived);
                 ctx.memory_mut(|mem| mem.request_focus(list));
+            }
+        }
+        Action::Tab { next } => {
+            // The tabs are on the screen only together with the list.
+            if m.details.is_none() && (!compact || m.primary.is_none()) {
+                m.near_folder(next);
             }
         }
         Action::Composer | Action::PickSecond | Action::Compose(..) | Action::Find(..) => {
@@ -665,6 +685,7 @@ mod tests {
                 (Key::F, command, &[left][..], Action::Search),
                 (Key::F, shift, &[Key::ShiftLeft, right], Action::List),
                 (Key::F6, shift, &[left, Key::ShiftRight], Action::PickSecond),
+                (Key::ArrowDown, shift, &[left], Action::Tab { next: true }),
                 (Key::PageUp, command, &[right], Action::Previous),
                 (Key::PageDown, command, &[left], Action::Next),
                 (

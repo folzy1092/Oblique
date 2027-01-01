@@ -1,6 +1,7 @@
 //! The update pane never contacts a feed. Official pins are compiled into
 //! the verifier only after owner provisioning. Native sheets are polled on
 //! the window thread. Only a worker can inspect, verify or stage files.
+use crate::chats::question::{meant, pressed};
 use crate::picker::Picker;
 use eframe::egui::Ui;
 use oblique_update::{Error, VerifiedUpdate, Verifier};
@@ -142,9 +143,9 @@ impl Updates {
                     info.bytes()
                 ));
                 ui.monospace(info.source_commit());
-                if ui.button("Отмена").clicked() {
+                if meant(&ui.button("Отмена")) {
                     self.status = Status::Idle;
-                } else if ui.button("Подготовить проверенный файл").clicked()
+                } else if meant(&ui.button("Подготовить проверенный файл"))
                     && let Status::Verified(file) = std::mem::take(&mut self.status)
                 {
                     self.run(ui, move || {
@@ -163,9 +164,9 @@ impl Updates {
             Status::Confirm(version) => {
                 let version = version.clone();
                 ui.label("Удалить подготовленную копию установщика? Оригинал останется на месте.");
-                if ui.button("Оставить").clicked() {
+                if meant(&ui.button("Оставить")) {
                     self.status = Status::Staged(version);
-                } else if ui.button("Удалить копию").clicked() {
+                } else if pressed(&ui.button("Удалить копию")) {
                     self.run(ui, move || {
                         verifier
                             .discard_staged(&dir, &version)

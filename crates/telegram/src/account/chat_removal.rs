@@ -17,7 +17,7 @@ use crate::{ChatRemoval, GroupInfo, GroupKind, GroupRole};
 const PARTS: usize = 100;
 
 /// The last moment at which the user can still take the action back.
-async fn confirmed(ticket: &Weak<()>) -> Result<(), Failure> {
+pub(super) async fn confirmed(ticket: &Weak<()>) -> Result<(), Failure> {
     tokio::task::yield_now().await;
     if ticket.strong_count() == 0 {
         return Err(Failure::Stale);
@@ -26,10 +26,17 @@ async fn confirmed(ticket: &Weak<()>) -> Result<(), Failure> {
 }
 
 /// The one object about this very chat in an answer, if there is exactly one.
-fn only(chats: &[e::Chat], id: Id) -> Option<GroupInfo> {
+pub(super) fn only(chats: &[e::Chat], id: Id) -> Option<GroupInfo> {
     let mut found = chats.iter().filter(|chat| PeerInfo::from(*chat).id() == id);
     let chat = found.next()?;
     found.next().is_none().then(|| GroupInfo::project(chat))
+}
+
+/// The number of an ordinary group. None for a channel.
+fn ordinary(target: PeerRef) -> Result<Option<i64>, Failure> {
+    (target.id.kind() == PeerKind::Chat)
+        .then(|| target.id.bare_id().ok_or(Failure::UnknownPeer))
+        .transpose()
 }
 
 impl Connected<'_> {
@@ -93,18 +100,9 @@ impl Connected<'_> {
         Ok(gone)
     }
 
-    async fn leave(
-        &mut self,
-        peer: PeerId,
-        target: PeerRef,
-        ticket: &Weak<()>,
-    ) -> Result<bool, Failure> {
-        let chat_id = (target.id.kind() == PeerKind::Chat)
-            .then(|| target.id.bare_id().ok_or(Failure::UnknownPeer))
-            .transpose()?;
-        // The list can be older than a transfer of ownership, and an owner who
-        // leaves loses the group to somebody else.
-        let answer = if let Some(id) = chat_id {
+    /// What the server says about one group or channel right now, if it does.
+    pub(super) async fn group_now(&self, target: PeerRef) -> Result<Option<GroupInfo>, Failure> {
+        let answer = if let Some(id) = ordinary(target)? {
             read(&self.wire, &f::messages::GetChats { id: vec![id] }).await?
         } else {
             let id = vec![target.into()];
@@ -114,7 +112,19 @@ impl Connected<'_> {
             e::messages::Chats::Chats(c) => c.chats,
             e::messages::Chats::Slice(c) => c.chats,
         };
-        let info = only(&chats, target.id).ok_or(Failure::Server)?;
+        Ok(only(&chats, target.id))
+    }
+
+    async fn leave(
+        &mut self,
+        peer: PeerId,
+        target: PeerRef,
+        ticket: &Weak<()>,
+    ) -> Result<bool, Failure> {
+        let chat_id = ordinary(target)?;
+        // The list can be older than a transfer of ownership, and an owner who
+        // leaves loses the group to somebody else.
+        let info = self.group_now(target).await?.ok_or(Failure::Server)?;
         let refused = match &info {
             GroupInfo::Active(d) if d.kind == GroupKind::Community || d.role.is_none() => {
                 return Err(Failure::Unsupported);

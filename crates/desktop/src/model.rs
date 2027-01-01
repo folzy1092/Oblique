@@ -153,6 +153,7 @@ pub struct Timeline {
     pub(crate) renewal: Option<renewal::Renewal>,
     holes: renewal::Holes,
     drawn: renewal::Drawn,
+    covered: renewal::Covered,
     /// The answers from which the person has gone up to other messages.
     pub(crate) returns: crate::chats::corner::Returns,
     pub end: bool,
@@ -181,6 +182,7 @@ impl Timeline {
 
     fn reindex(&mut self, previous: Option<usize>) {
         self.restore = true;
+        let old_end = self.at_old_end();
         let anchor = previous.and_then(|before| {
             let (id, _) = self.anchor?;
             match self.rows.binary_search_by_key(&id.0, |row| row.id.0) {
@@ -198,6 +200,9 @@ impl Timeline {
             }
         });
         self.heights.reindex(self.rows.len(), anchor);
+        if old_end {
+            self.keep_old_end();
+        }
     }
 
     fn confirm_before(&mut self, oldest: MessageId) {
@@ -413,6 +418,9 @@ pub struct Model {
     pub poll: Option<crate::chats::poll::Panel>,
     pub(crate) removal: Option<crate::chats::removal::Removal>,
     pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
+    pub(crate) deletion: Option<crate::chats::deletion::Deletion>,
+    /// The messages which `deletion::UNKNOWN` is about. None after a lock.
+    pub(crate) deletion_doubts: Vec<Option<(PeerId, MessageId)>>,
     pub auth: Auth,
     /// The chats are on the screen while the worker repairs the connection,
     /// since this moment. Only with `Auth::Offline`.
@@ -531,6 +539,8 @@ impl Model {
             poll: None,
             removal: None,
             removal_doubts: vec![],
+            deletion: None,
+            deletion_doubts: vec![],
             auth: Auth::Offline,
             held: None,
             line: Default::default(),
@@ -1121,7 +1131,17 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
-    const DOUBTS: [&str; 15] = [
+    /// Another attempt gets a notice of its own, so this one goes together with
+    /// its reason. What is still in doubt stays.
+    pub(crate) fn drop_notice(&mut self, text: &str) {
+        if self.notice.as_deref().is_some_and(|s| s.contains(text)) {
+            let rest = self.with_advice(String::new()).trim_start().to_owned();
+            self.error = Self::doubtful(&rest);
+            self.notice = (!rest.is_empty()).then_some(rest);
+            self.drop_advice(text);
+        }
+    }
+    const DOUBTS: [&str; 18] = [
         crate::chats::forward::UNCERTAIN,
         crate::chats::removal::LEAVE_UNKNOWN,
         crate::chats::removal::DELETE_UNKNOWN,
@@ -1129,6 +1149,9 @@ impl Model {
         crate::chats::removal::REST_UNKNOWN,
         crate::chats::removal::NOT_DELETED,
         crate::chats::removal::NOT_LEFT,
+        crate::chats::deletion::UNKNOWN,
+        crate::chats::deletion::COPY_LEFT,
+        crate::chats::deletion::NOT_DELETED,
         new_group::UNCERTAIN,
         new_group::NOT_CREATED,
         new_channel::UNCERTAIN,
@@ -1501,6 +1524,8 @@ impl Model {
             return;
         }
         let was_unread = has_unread(dialog);
+        // The menu and the view come here without an event.
+        self.folders.recount();
         dialog.read_inbox_max_id = through;
         if let Some(count) = unread {
             dialog.unread = count;
@@ -1730,6 +1755,7 @@ impl Model {
             return;
         }
         self.text_selection.before_event(&event);
+        self.folders.recount();
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
@@ -1757,7 +1783,7 @@ impl Model {
                     self.muting.clear();
                     self.marking.clear();
                     crate::chats::forward::cancel(self);
-                    crate::chats::removal::cancel(self);
+                    crate::chats::question::cancel(self);
                     crate::chats::poll::cancel(self);
                     crate::chats::message_link::cancel(self);
                     crate::chats::shot::cancel(self);
@@ -2008,7 +2034,9 @@ impl Model {
                 }
             }
             Event::Faces(news) => {
+                let named: Vec<_> = news.iter().filter_map(|(_, face)| face.clone()).collect();
                 self.faces.told(news);
+                named.iter().for_each(|face| self.loads.named(face));
             }
             Event::Seen(news) => {
                 for (peer, through) in news {
@@ -2318,6 +2346,16 @@ impl Model {
                 peer,
                 result,
             } => crate::chats::removal::finished(self, request, peer, result),
+            Event::DeletionOffer {
+                request,
+                peer,
+                result,
+            } => crate::chats::deletion::offered(self, request, peer, result),
+            Event::MessagesDeleted {
+                request,
+                peer,
+                result,
+            } => crate::chats::deletion::finished(self, request, peer, result),
             Event::Muted {
                 request,
                 peer,
@@ -2424,7 +2462,9 @@ impl Model {
                     t.renew_answered(&m);
                     t.renew_shown(&m);
                     t.remove_matches(|r| r.id == m.id && *r != m);
+                    let named = m.extra.picture.clone();
                     t.live(m);
+                    named.iter().for_each(|picture| self.loads.named(picture));
                 }
             }
             Event::ReactionCounts { peer, id, counts } => {
@@ -2565,7 +2605,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
-        crate::chats::removal::revoke(self);
+        crate::chats::question::revoke(self);
     }
 }
 

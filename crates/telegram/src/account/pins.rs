@@ -583,7 +583,7 @@ impl Connected<'_> {
         Ok(())
     }
 
-    /// The deletion hook is also used for a confirmed existing DeleteForMe.
+    /// Also after a deletion which this account has made itself.
     pub(super) async fn pins_deleted(
         &mut self,
         peer: Option<PeerId>,

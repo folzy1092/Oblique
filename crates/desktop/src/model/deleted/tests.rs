@@ -255,3 +255,22 @@ fn recently_counted_delivery_survives_eviction_but_not_its_deletion() {
         assert!(m.dialogs[i].preview.is_empty());
     }
 }
+
+/// A question about a deletion says so only if the chat shows the place.
+#[test]
+fn a_message_is_missing_only_in_the_loaded_part_of_a_chat() {
+    let mut m = setup();
+    for id in [8, 10] {
+        m.ingest(m.scope, Event::Message(incoming(id)));
+    }
+    let t = m.timelines.get_mut(&PEER).unwrap();
+    t.rows.retain(|row| row.id.0 >= 8);
+    (t.end, t.refreshing_head) = (false, false);
+    let lacks = [7, 8, 9, 10, 11].map(|id| t.lacks(MessageId(id)));
+    assert_eq!(lacks, [false, false, true, false, true]);
+    t.end = true;
+    assert!(t.lacks(MessageId(7)));
+    // The rest is still on its way.
+    t.refreshing_head = true;
+    assert!(!t.lacks(MessageId(7)) && !t.lacks(MessageId(9)));
+}

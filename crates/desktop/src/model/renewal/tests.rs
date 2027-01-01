@@ -251,6 +251,10 @@ impl Stand {
         self.m.ingest(self.m.scope, Reply::Auth(Auth::Authorized));
         self.frame(vec![]);
         assert_eq!(self.requests(), [], "the chat was not described yet");
+        self.described(missed);
+    }
+
+    fn described(&mut self, missed: i32) {
         let last = *self.server.last_key_value().unwrap().0;
         self.server
             .extend((last + 1..=last + missed).map(|id| (id, message(id))));
@@ -495,7 +499,6 @@ fn a_reply_waits_until_its_message_is_confirmed_by_the_new_connection() {
 
 #[test]
 fn an_old_row_offers_no_action_until_the_page_has_confirmed_it() {
-    use crate::actions::{Change, Operation};
     let mut s = stand(300);
     s.climb(15);
     // Every fifth one is the person's own.
@@ -510,9 +513,9 @@ fn an_old_row_offers_no_action_until_the_page_has_confirmed_it() {
         let link = s.m.message_link.take().is_some();
         chats::shot::begin(&mut s.m, PEER, id);
         let shot = s.m.shot.take().is_some();
-        let row = s.t().rows.iter().find(|row| row.id == id).cloned();
-        let mut change = Change::new(s.m.scope, &row.unwrap(), Operation::Delete).unwrap();
-        [forward, link, shot, change.command(&mut s.m).is_some()]
+        chats::deletion::ask(&mut s.m, PEER, id);
+        let deletion = s.m.deletion.take().is_some();
+        [forward, link, shot, deletion]
     };
     assert_eq!(act(&mut s), [false; 4]);
     s.serve_all();

@@ -29,6 +29,7 @@ mod chat_removal;
 mod common_updates;
 mod global_search;
 mod login;
+mod message_delete;
 mod pins;
 mod recovery;
 pub(crate) use login::LoginControl;
@@ -130,6 +131,7 @@ struct Connected<'a> {
     restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
+    deletions: message_delete::Deletions,
     reads: ReadBarrier,
     last_sync: Instant,
     dirty: bool,
@@ -666,6 +668,7 @@ impl<'a> Connected<'a> {
             restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
+            deletions: Default::default(),
             reads: ReadBarrier::default(),
             last_sync: Instant::now(),
             dirty: false,
@@ -772,6 +775,7 @@ impl<'a> Connected<'a> {
             self.pin_search_denied.clear();
             self.reads = ReadBarrier::default();
             self.targets = Targets::default();
+            self.deletions = Default::default();
             self.cursors = Default::default();
             self.contacts = Default::default();
             self.groups = Default::default();
@@ -894,6 +898,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Mute(..)
                     | crate::FailureScope::UnreadMark(..)
                     | crate::FailureScope::Removal(..)
+                    | crate::FailureScope::DeletionOffer(..)
+                    | crate::FailureScope::Deletion(..)
                     | crate::FailureScope::PeerDialog(..)
                     | crate::FailureScope::GroupCreation(..)
                     | crate::FailureScope::ChannelCreation(..)
@@ -1707,25 +1713,26 @@ impl<'a> Connected<'a> {
                     .edit(&self.wire, peer, id, expected, text)
                     .await?,
             ),
-            Command::DeleteForMe {
+            Command::CheckDeletion {
+                request,
                 peer,
-                id,
-                ref expected,
-            } => {
-                self.targets
-                    .delete_for_me(&self.wire, peer, id, expected)
-                    .await?;
-                if let Some(row) = self.folder_metadata.deleted(peer, id.0)
-                    && self.folders_requested
-                {
-                    self.account.emit(Event::FolderMetadata(vec![row])).await?;
-                }
-                self.pins_deleted(Some(peer), &[id.0]).await?;
-                Event::Deleted {
-                    peer: Some(peer),
-                    ids: vec![id],
-                }
-            }
+                ref ids,
+                ref ticket,
+            } => Event::DeletionOffer {
+                request,
+                peer,
+                result: Ok(self.check_deletion(request, peer, ids, ticket).await?),
+            },
+            Command::DeleteMessages {
+                request,
+                peer,
+                others,
+                ref ticket,
+            } => Event::MessagesDeleted {
+                request,
+                peer,
+                result: Ok(self.delete_messages(request, peer, others, ticket).await?),
+            },
             Command::PinDialog { peer, pinned } => actions::pin(&self.wire, peer, pinned).await?,
             Command::Mute {
                 request,
@@ -1915,8 +1922,7 @@ impl<'a> Connected<'a> {
                     })
                     .await;
             }
-            let kind = crate::TextKind::Plain;
-            self.targets.remember((peer, id), &intent.text, kind);
+            self.targets.remember((peer, id), &intent.text);
             drop(intent);
             self.account
                 .emit(Event::Sent {
@@ -2083,6 +2089,7 @@ impl<'a> Connected<'a> {
         recovered: Option<i64>,
         incoming: common_updates::NewIncoming,
     ) -> Result<(), Failure> {
+        self.deletions.drop_late_edits(&mut batch.0);
         let (updates, users, chats) = &batch;
         if updates.len() > 10_000 || users.len() > 10_000 {
             return Err(Failure::Protocol);

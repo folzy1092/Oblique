@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Query free space on the destination volume without resolving another path.
+//! Ask the destination volume for its free space and its abilities without
+//! resolving another path.
 
 use std::{
     io,
     os::windows::io::{AsHandle, AsRawHandle},
+    ptr::null_mut,
 };
 use windows_sys::{
     Wdk::{
@@ -12,7 +14,8 @@ use windows_sys::{
     },
     Win32::{
         Foundation::{RtlNtStatusToDosError, STATUS_SUCCESS},
-        System::IO::IO_STATUS_BLOCK,
+        Storage::FileSystem::GetVolumeInformationByHandleW,
+        System::{IO::IO_STATUS_BLOCK, SystemServices::FILE_NAMED_STREAMS},
     },
 };
 
@@ -52,6 +55,18 @@ pub fn available_space(dir: &impl AsHandle) -> io::Result<u64> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     available_bytes(&info)
+}
+
+/// Whether a file on this volume can have a second stream. Linux folders of
+/// WSL make an ordinary file of its name instead. Yes if there is no answer.
+pub fn has_streams(file: &impl AsHandle) -> bool {
+    let (file, mut flags) = (file.as_handle().as_raw_handle(), 0);
+    let none = null_mut();
+    // SAFETY: borrow a live handle, requesting only the volume flags.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(file, none, 0, none.cast(), none.cast(), &mut flags, none, 0)
+    };
+    ok == 0 || flags & FILE_NAMED_STREAMS != 0
 }
 
 fn available_bytes(info: &FILE_FS_FULL_SIZE_INFORMATION) -> io::Result<u64> {
@@ -111,6 +126,8 @@ mod tests {
         // A live thread handle cannot describe a filesystem volume.
         let thread = std::thread::spawn(|| ());
         let result = available_space(&thread);
+        // Better one try too many than a file without a mark.
+        assert!(has_streams(&thread));
         thread.join().unwrap();
         assert!(result.is_err());
     }

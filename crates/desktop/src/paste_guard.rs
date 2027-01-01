@@ -4,7 +4,7 @@
 //! A warning owns a single revision of one chat, never a reusable permission.
 mod detect;
 
-use crate::{chat_keys, model::Model, theme::Palette};
+use crate::{chat_keys, chats::question::meant, model::Model, theme::Palette};
 pub(crate) use detect::looks_like_secret;
 use eframe::egui::{self, Context, Ui};
 use oblique_telegram::{Auth, MessageId, PeerId, Scope};
@@ -312,11 +312,10 @@ pub fn warning(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette) {
                         });
                 }
                 ui.label("Нужны оба? Скопируйте текст до удаления.");
-                if ui.button("Удалить второй и вернуть первый").clicked()
-                {
+                if meant(&ui.button("Удалить второй и вернуть первый")) {
                     keep = Some(true);
                 }
-                if ui.button("Удалить первый и оставить второй").clicked()
+                if meant(&ui.button("Удалить первый и оставить второй"))
                 {
                     keep = Some(false);
                 }
@@ -412,10 +411,9 @@ pub fn confirm(ctx: &Context, m: &mut Model, split: bool, p: Palette) {
             "Все участники чата смогут его использовать."
         ));
         ui.horizontal_wrapped(|ui| {
-            cancel = ui.button("Отмена").clicked();
-            accept = ui
-                .button(egui::RichText::new("Всё равно отправить").color(p.danger))
-                .clicked();
+            cancel = meant(&ui.button("Отмена"));
+            let send = egui::RichText::new("Всё равно отправить").color(p.danger);
+            accept = meant(&ui.button(send));
         });
     });
     if cancel || dialog.should_close() {
