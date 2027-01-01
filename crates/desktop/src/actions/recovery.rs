@@ -575,3 +575,76 @@ fn a_typed_correction_survives_the_break() {
         assert_eq!(matches!(m.commands[0], Command::CheckEdit { .. }), saving);
     }
 }
+
+/// Only a button or Escape gives up what was typed. The rest is a slip, or a
+/// click which egui gives to the place where the pointer has gone since.
+#[test]
+fn a_click_beside_the_window_keeps_a_changed_text() {
+    let part = |pos, pressed| Input::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let goes = Input::PointerMoved;
+    let out = egui::pos2(6., 6.);
+    let start = || {
+        let ctx = Context::default();
+        let mut m = editing();
+        draw(&ctx, &mut m, vec![], "");
+        draw(&ctx, &mut m, vec![], "");
+        (ctx, m)
+    };
+    for label in [Some(SAVE), Some("Новый текст"), None] {
+        let (ctx, mut m) = start();
+        let pos = label.map_or(out, |label| draw(&ctx, &mut m, vec![], label).unwrap());
+        let events = vec![goes(pos), part(pos, true), part(pos, false), goes(out)];
+        draw(&ctx, &mut m, events, "");
+        draw(&ctx, &mut m, vec![], "");
+        let change = m.change.as_ref().expect("the window is still open");
+        assert!(change.replacement == "Новый текст" && m.commands.is_empty());
+        let escape = Input::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&ctx, &mut m, vec![escape], "");
+        assert!(m.change.is_none());
+    }
+    // Nothing is lost with a text which is as it was.
+    let (ctx, mut m) = start();
+    let change = m.change.as_mut().unwrap();
+    change.replacement = format!("{} ", change.expected);
+    draw(&ctx, &mut m, vec![goes(out), part(out, true)], "");
+    draw(&ctx, &mut m, vec![part(out, false)], "");
+    assert!(m.change.is_none());
+}
+
+/// The text goes with the window here, too.
+#[test]
+fn a_click_on_something_else_does_not_close_the_window_during_a_check() {
+    const CLOSE: &str = "Закрыть";
+    let ctx = Context::default();
+    let mut m = editing();
+    m.change.as_mut().unwrap().state = EditState::Checking {
+        request: 1,
+        _ticket: Default::default(),
+    };
+    draw(&ctx, &mut m, vec![], "");
+    let head = draw(&ctx, &mut m, vec![], "Изменить сообщение").unwrap();
+    let end = draw(&ctx, &mut m, vec![], CLOSE).unwrap();
+    let part = |pressed| Input::PointerButton {
+        pos: head,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let goes = Input::PointerMoved;
+    let events = vec![goes(head), part(true), part(false), goes(end)];
+    draw(&ctx, &mut m, events, "");
+    assert!(m.change.is_some());
+    click(&ctx, &mut m, CLOSE);
+    assert!(m.change.is_none());
+}
