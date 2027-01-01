@@ -279,6 +279,46 @@ async fn a_channel_which_hides_its_authors_now_is_told_with_the_check() {
     }
 }
 
+/// The answer about a message which is gone already is not asked for again.
+#[tokio::test]
+async fn the_authors_are_hidden_even_if_the_message_is_gone() {
+    let answer = |shows, message: Option<e::Message>| {
+        let news = channel(|c| {
+            (c.megagroup, c.broadcast, c.creator) = (false, true, true);
+            (c.signatures, c.signature_profiles) = (shows, shows);
+        });
+        let gone = t::MessageEmpty {
+            id: 43,
+            peer_id: Some(peer_of(CHANNEL)),
+        };
+        let row = message.unwrap_or(gone.into());
+        described(CHANNEL, vec![row], vec![], vec![news])
+    };
+    let mut post = own(CHANNEL, 43);
+    (post.out, post.post) = (false, true);
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let script = vec![
+        config(),
+        answer(true, Some(post.into())),
+        answer(false, None),
+    ];
+    let (script, _, ticket) = recorded(script, usize::MAX);
+    let mut c = connected(&a, script).await;
+    let ask = || check(CHANNEL, &[43], &ticket);
+    c.command(ask()).await.unwrap();
+    offered(&mut drain(&mut events), CHANNEL);
+    c.command(ask()).await.unwrap_err();
+    let told = drain(&mut events);
+    assert!(
+        told.iter()
+            .any(|event| matches!(event, Event::Deleted { .. }))
+    );
+    let Some(Event::Unsigned(news)) = told.last() else {
+        panic!("the other posts keep their authors")
+    };
+    assert_eq!((news.len(), news[0].0), (1, CHANNEL));
+}
+
 /// Nobody could say what the question would be about.
 #[tokio::test]
 async fn an_edited_message_without_a_row_is_not_offered() {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::question::meant;
 use crate::{
     model::{Model, held::Waits, short_line},
     theme::Palette,
@@ -126,13 +127,13 @@ pub(super) fn show(ui: &mut Ui, m: &mut Model, peer: PeerId, unavailable: bool, 
                                 let retry = Button::new("Повторить").small();
                                 let ready = waits.is_none() && !unavailable && can_retry;
                                 let retry = ui.add_enabled(ready, retry);
-                                if Waits::over(waits, retry).clicked() {
+                                if meant(&Waits::over(waits, retry)) {
                                     command = Some(Command::Retry(item.id));
                                 }
                                 let abort = Button::new("Отменить повтор").small();
-                                if Waits::over(waits, ui.add_enabled(waits.is_none(), abort))
-                                    .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.")
-                                    .clicked() {
+                                let abort = Waits::over(waits, ui.add_enabled(waits.is_none(), abort))
+                                    .on_hover_text("Убрать из локальной очереди. Это не отменяет отправку, уже принятую Telegram.");
+                                if meant(&abort) {
                                     command = Some(Command::Abort(item.id));
                                 }
                             });
@@ -251,6 +252,48 @@ mod tests {
             })
             .next_back()
             .expect("fully visible button")
+    }
+
+    /// The window was busy, and egui gives the click to the place where the
+    /// pointer has gone in the meantime.
+    #[test]
+    fn a_click_on_one_button_never_counts_for_the_other() {
+        use oblique_telegram::Command::{Abort, Retry};
+        const BOTH: [&str; 2] = ["Повторить", "Отменить повтор"];
+        for (n, label) in BOTH.into_iter().enumerate() {
+            let ctx = Context::default();
+            let mut m = queue(1);
+            for _ in 0..4 {
+                render(&ctx, &mut m, vec![]).drop_without_applying_deltas();
+            }
+            let frame = render(&ctx, &mut m, vec![]);
+            let (pos, end) = (hit(&frame, label), hit(&frame, BOTH[1 - n]));
+            frame.drop_without_applying_deltas();
+            m.commands.clear();
+            let part = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            let whole = vec![egui::Event::PointerMoved(pos), part(true), part(false)];
+            let answers = |m: &Model| {
+                let commands = m.commands.iter();
+                commands
+                    .filter(|c| matches!(c, Abort(_) | Retry(_)))
+                    .count()
+            };
+            let mut events = whole.clone();
+            events.push(egui::Event::PointerMoved(end));
+            render(&ctx, &mut m, events).drop_without_applying_deltas();
+            assert_eq!(answers(&m), 0, "{label}");
+            // Later than a double click would come.
+            for _ in 0..30 {
+                render(&ctx, &mut m, vec![]).drop_without_applying_deltas();
+            }
+            render(&ctx, &mut m, whole).drop_without_applying_deltas();
+            assert_eq!(answers(&m), 1, "{label}");
+        }
     }
 
     fn prepare(ctx: &Context, model: &mut Model, text: &str) -> oblique_telegram::Command {

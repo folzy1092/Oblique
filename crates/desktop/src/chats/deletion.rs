@@ -2,7 +2,7 @@
 //! The question before one message is deleted (OB-DELETE-BOTH-01). MawGram
 //! 005e8da8, boxes/delete_messages_box.cpp. Telegram first says who can lose
 //! it. One answer belongs to one message of one connection and is used once.
-use super::question::{Click, Pause, Reply, Sent, buttons, dialog, name, tick, waiting};
+use super::question::{Click, Pause, Reply, Sent, buttons, dialog, left, name, tick, waiting};
 use super::{content, global_search::privacy_lost};
 use crate::{
     errors::network,
@@ -10,7 +10,7 @@ use crate::{
     streamer::Hide,
     theme::Palette,
 };
-use eframe::egui::{Context, Id, Key};
+use eframe::egui::{Context, Id};
 #[cfg(feature = "lab")]
 use oblique_telegram::Event;
 use oblique_telegram::{
@@ -510,11 +510,9 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
             }
         }
     });
-    let escape = ctx.input(|i| i.key_pressed(Key::Escape));
     match &mut d.state {
         State::Sent(sent) => sent.hidden = reply == Reply::Cancels || dialog.should_close(),
-        // The same early click may land outside of the question.
-        _ if reply == Reply::Cancels || dialog.should_close() && (ready || escape) => return,
+        _ if reply == Reply::Cancels || left(&dialog, ready, reply) => return,
         State::Checking { pause, .. } | State::Asking { pause, .. } => {
             if reply == Reply::Unclear {
                 pause.again();

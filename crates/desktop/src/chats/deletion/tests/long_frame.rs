@@ -130,6 +130,31 @@ fn a_click_never_counts_for_the_button_where_the_pointer_ends() {
     assert!(x.asking() && x.m.commands.is_empty());
 }
 
+/// The question would be gone, and nobody could say whether it has deleted.
+#[test]
+fn a_pointer_which_has_left_after_a_click_does_not_close_the_question() {
+    let outside = pos2(5., 690.);
+    for (label, on) in [(DELETE, true), (ALSO, false)] {
+        for gone in [false, true] {
+            let mut x = asked();
+            let mut events = click(x.area(label).center());
+            events.push(Input::PointerMoved(outside));
+            if gone {
+                events.push(Input::PointerGone);
+            }
+            x.draw(events.clone());
+            x.waits_anew(label);
+            assert_eq!(x.others(), on, "{label}");
+            // Escape is always meant.
+            let mut x = asked();
+            events.extend(keys(&[(Key::Escape, Modifiers::NONE)]));
+            x.draw(events);
+            x.settle();
+            assert!(!x.asking() && x.m.commands.is_empty(), "{label}");
+        }
+    }
+}
+
 /// Nothing can be lost by it, whatever else waits for the same frame.
 #[test]
 fn a_click_on_cancel_always_closes_the_question() {
@@ -537,6 +562,40 @@ fn a_held_key_does_not_play_with_the_box() {
     assert!(!x.others());
 }
 
+/// For egui it is a click on the button which has the focus.
+#[test]
+fn a_shortcut_is_no_answer() {
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    for key in [Key::Enter, Key::Space] {
+        for held in [
+            ctrl,
+            Modifiers::ALT,
+            Modifiers::MAC_CMD | Modifiers::COMMAND,
+        ] {
+            for (steps, label) in [CANCEL, DELETE, ALSO].into_iter().enumerate() {
+                let mut x = asked();
+                for _ in 0..steps {
+                    x.tap(Key::Tab);
+                }
+                assert_eq!(x.focus(), Some(x.area(label).center()));
+                x.draw(keys(&[(key, held)]));
+                x.settle();
+                let name = format!("{key:?} {held:?} {label}");
+                assert!(x.asking() && x.m.commands.is_empty(), "{name}");
+                assert!(x.on(), "{name}");
+                // The key alone answers at once.
+                x.draw(keys(&[(key, Modifiers::NONE)]));
+                x.settle();
+                match label {
+                    CANCEL => assert!(!x.asking() && x.m.commands.is_empty(), "{name}"),
+                    DELETE => assert!(x.sent().1, "{name}"),
+                    _ => assert!(x.asking() && !x.on(), "{name}"),
+                }
+            }
+        }
+    }
+}
+
 /// The window stands still from the first look at the question.
 #[test]
 fn a_click_from_before_the_button_was_ready_answers_nothing() {
@@ -550,8 +609,13 @@ fn a_click_from_before_the_button_was_ready_answers_nothing() {
     };
     let mut x = appeared();
     x.at(x.time + 0.7, click(danger));
-    x.settle();
+    // It does not have to wait once more. In a slow window the next click could
+    // meet the same again and again.
+    x.draw(vec![]);
     assert!(x.asking() && x.m.commands.is_empty());
+    assert_eq!(x.enabled(DELETE), Some(true));
+    x.at(x.time + 0.7, click(danger));
+    assert!(x.sent().1);
 
     let mut x = appeared();
     x.at(x.time + 0.3, vec![]);
