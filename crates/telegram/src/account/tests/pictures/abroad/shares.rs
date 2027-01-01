@@ -162,45 +162,65 @@ async fn a_renewal_takes_the_room_of_a_part() {
     visit_with(&Default::default(), &town, home, ui).await;
 }
 
-/// Home answers after 25 seconds, and so does everybody else.
-async fn slow_visit(ui: impl AsyncFnOnce(&mut Window, &Town) + 'static) {
-    let town = town(25_000);
+/// Home answers after 25 seconds, and so does everybody else from now on. Only
+/// a `fast` line has shown before that it is one.
+async fn slow_visit(fast: bool, ui: impl AsyncFnOnce(&mut Window, &Town) + 'static) {
+    let town = town(200);
     let seen = town.clone();
     let home = |call: &[u8]| (method(call) == FILE).then(|| (25_000, good(call, 1000)));
-    let ui = async move |w: &mut Window| ui(w, &seen).await;
+    let ui = async move |w: &mut Window| {
+        if fast {
+            arrivals(w, &[ten_parts(90, 1)]).await;
+        }
+        *seen.slow.lock().unwrap() = Some((File, 24_990));
+        ui(w, &seen).await;
+    };
     visit_with(&Default::default(), &town, home, ui).await;
 }
 
 /// `Town::part` counts all of them.
 #[tokio::test(start_paused = true)]
 async fn home_gives_fewer_places_away_beside_a_part_from_elsewhere() {
-    slow_visit(async |w, town| {
-        w.want(&[want(1, 1000), want(2, 1000), ten_parts(3, 4)]);
-        w.rest(1).await;
-        assert_eq!((w.count(FILE), town.count(4, File)), (2, 1));
-        w.want(&[ten_parts(3, 4), want(4, 1000), want(5, 1000)]);
-        w.rest(12).await;
-        assert_eq!(w.count(FILE), 3);
-        // Until an answer has come.
-        w.rest(13).await;
-        assert_eq!(w.count(FILE), 4);
-    })
-    .await;
+    for (fast, soon) in [(false, 2), (true, 3)] {
+        slow_visit(fast, async move |w, town| {
+            w.want(&[want(1, 1000), want(2, 1000), ten_parts(3, 4)]);
+            w.rest(1).await;
+            assert_eq!((w.count(FILE), town.count(4, File)), (2, 1));
+            w.want(&[ten_parts(3, 4), want(4, 1000), want(5, 1000)]);
+            w.rest(12).await;
+            assert_eq!(w.count(FILE), soon, "{fast}");
+            // Until an answer has come.
+            w.rest(13).await;
+            assert_eq!(w.count(FILE), 4);
+        })
+        .await;
+    }
 }
 
+/// Home owes answers for pictures which have left the screen.
 #[tokio::test(start_paused = true)]
-async fn nothing_comes_from_elsewhere_while_home_owes_two_answers() {
-    slow_visit(async |w, town| {
-        w.want(&[want(1, 1000), want(2, 1000)]);
-        w.rest(1).await;
-        w.want(&[want(3, 1000), want(4, 1000)]);
-        w.rest(12).await;
-        assert_eq!(w.count(FILE), 4);
-        w.want(&[want(3, 1000), want(4, 1000), ten_parts(5, 4)]);
-        w.rest(10).await;
-        assert_eq!((town.count(4, Import), town.count(4, File)), (1, 0));
-        w.rest(3).await;
-        assert_eq!(town.count(4, File), 1);
-    })
-    .await;
+async fn nothing_comes_from_elsewhere_while_home_owes_answers() {
+    for (fast, owed, comes) in [
+        (false, 1, false),
+        (false, 2, false),
+        (true, 1, true),
+        (true, 2, false),
+    ] {
+        slow_visit(fast, async move |w, town| {
+            w.want(&[want(1, 1000), want(2, 1000)]);
+            w.rest(1).await;
+            let mut list = vec![want(1 + owed, 1000), want(2 + owed, 1000)];
+            w.want(&list);
+            w.rest(12).await;
+            assert_eq!(w.count(FILE), 2 + owed as usize);
+            list.push(ten_parts(5, 4));
+            w.want(&list);
+            w.rest(10).await;
+            let came = (town.count(4, Import), town.count(4, File));
+            assert_eq!(came, (1, usize::from(comes)), "{fast}, {owed}");
+            w.rest(3).await;
+            assert_eq!(town.count(4, File), 1);
+        })
+        .await;
+    }
 }

@@ -23,7 +23,7 @@ pub(super) struct Shares {
     /// When each of them was sent.
     parts: RefCell<Vec<Rc<Instant>>>,
     waiting: RefCell<Vec<(Key, oneshot::Sender<Share>)>>,
-    /// Two at a time from all of them together, and not one.
+    /// The line has shown that it is fast. See `weight`.
     fast: Cell<bool>,
     /// When the last part was sent whose answer came soon, from anywhere.
     alive: Cell<Option<Instant>>,
@@ -92,7 +92,13 @@ impl Shares {
 
     /// How many pictures of home may be without a place.
     pub fn left(&self) -> usize {
-        LOADING.saturating_sub(self.parts())
+        LOADING.saturating_sub(self.parts() * self.weight())
+    }
+
+    /// How many of the two a part from elsewhere takes. On a line which may be
+    /// slow it takes both, because home has two more on their way.
+    fn weight(&self) -> usize {
+        if self.fast.get() { 1 } else { LOADING }
     }
 
     /// The first picture in the list of the window goes first.
@@ -100,8 +106,7 @@ impl Shares {
         let mut waiting = self.waiting.borrow_mut();
         waiting.retain(|(picture, sender)| index(picture).is_some() && !sender.is_closed());
         waiting.sort_by_key(|(picture, _)| index(picture));
-        let limit = if self.fast.get() { 2 } else { 1 };
-        while !waiting.is_empty() && self.parts() < limit && lost < self.left() {
+        while !waiting.is_empty() && lost + self.weight() <= self.left() {
             let sent = Rc::new(Instant::now());
             self.parts.borrow_mut().push(sent.clone());
             let shares = self.clone();
