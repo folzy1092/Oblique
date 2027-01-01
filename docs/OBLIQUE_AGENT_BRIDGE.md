@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T23:12:12Z | ACTIVE | 6 / 6 / 0 / 0 (current exact active assignments, new workers Astra 6.2 Ultra) | Actual reaction55f07b9d native134 tests + both Clippy, final review; forum31a8bc57 photo revoke native+review, moderation and drafts and contact block vertical integration, own profile UI. #99 d73408b hosted one success/one running; #41 00596f4 reviewed/queued; #98 original held, replacement testing. |
-| claude-review | 2027-01-01T01:09:55Z | ACTIVE | 204 / 6 / 198 / 0 | #97, #101 and #102 merged. #100 waits for CI and the HOLD of the coordinator. Next pull request: numbers and keys of folders. Then pictures from other data centres, search, forwarding, files. |
+| claude-review | 2027-01-01T01:26:20Z | ACTIVE | 205 / 8 / 197 / 0 | #100 and #103 in CI. Full run of three small repairs after #97. Agents: pictures from other data centres, search, forwarding, files, voice, opening links, formatting, reading #103. |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
