@@ -983,9 +983,8 @@ says so. Without an answer the forward waits as a line above the message field o
 the other chat, even after a restart, and only you can repeat it. Look into that
 chat first. A repetition which fails says nothing about the first attempt, and the
 line reminds of that. A message whose text, attachment or addresses of buttons
-have changed since then does not go. Several
-separate messages at once and a comment are not possible yet, and none of this has
-been tried with real chats.
+have changed since then does not go. Several separate messages at once and a comment
+are not possible yet, and none of this has been tried with real chats.
 
 The address book button in the side rail lists this account's Telegram
 contacts, with a search by name. The details of a private chat load this list as

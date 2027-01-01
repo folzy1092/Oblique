@@ -534,3 +534,107 @@ fn the_button_passes_only_what_was_missing_then() {
     assert!(s.top().0 > 1_200, "{:?}", s.top());
     assert_eq!(s.receipts(), 0);
 }
+
+/// Four messages in a row are from one person. In a group the first of them
+/// has a name.
+fn by_people(s: &mut Stand, names: bool) {
+    let by = |row: &mut Message| {
+        let person = row.id.0 as u64 / 4 % 3 + 1;
+        let name = format!("Имя {person}").into();
+        row.outgoing = false;
+        row.byline.group = person;
+        row.byline.author = names.then_some(oblique_telegram::Author { name, color: 1 });
+    };
+    s.server.values_mut().for_each(by);
+    let t = s.t();
+    t.rows.iter_mut().for_each(by);
+    (t.heights, t.restore) = (Default::default(), true);
+}
+
+/// The first visible row gets the name, or a gap, when those before it go.
+#[test]
+fn a_row_which_becomes_the_first_of_its_person_leaves_the_old_end() {
+    for (names, heights) in [(true, [480., 526., 871.]), (false, [480., 526., 848.])] {
+        for height in heights {
+            let mut s = stand(300);
+            s.t().passive = false;
+            by_people(&mut s, names);
+            s.size.y = height;
+            s.rest();
+            s.cut();
+            s.back(120);
+            s.frame(vec![]);
+            let (id, from) = s.t().anchor.unwrap();
+            assert!(id.0 % 4 != 0, "{names} {height}: {id:?} is the first one");
+            for id in id.0 / 4 * 4..id.0 {
+                gone(&mut s, id);
+            }
+            s.frame(vec![]);
+            let gap = s.t().anchor.unwrap().1 - from;
+            assert!(if names { gap > 20. } else { gap == 6. }, "{gap}");
+            s.serve_all();
+            assert_eq!(s.top().0, 301, "{names} {height}");
+            assert!(!s.t().at_bottom);
+        }
+    }
+}
+
+/// The hole is on the screen, and so is the live message below it.
+#[test]
+fn a_photograph_which_closes_over_an_open_hole_begins_with_it() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Came {
+        LiveMessages,
+        FirstPage,
+        FirstPageOfTheNextBreak,
+    }
+    use Came::*;
+    for came in [LiveMessages, FirstPage, FirstPageOfTheNextBreak] {
+        let mut s = stand(300);
+        s.t().passive = false;
+        s.cut();
+        s.back(120);
+        live(&mut s, 421);
+        s.rest();
+        down(&mut s, 3);
+        assert!(s.t().at_bottom && s.t().anchor.unwrap().0.0 <= 300);
+        if came == FirstPageOfTheNextBreak {
+            s.requests();
+            s.cut();
+        }
+        s.t().cover(None);
+        match came {
+            LiveMessages => (422..=445).for_each(|id| live(&mut s, id)),
+            FirstPage => assert_eq!(s.serve(), 1),
+            FirstPageOfTheNextBreak => {
+                return_with(&mut s, 120);
+                assert_eq!(s.serve(), 1);
+            }
+        }
+        s.t().uncover();
+        s.rest();
+        assert_eq!(s.t().anchor.unwrap().0.0, 300, "{came:?}");
+        assert_eq!(s.receipts(), 0);
+        s.serve_all();
+        assert_eq!(s.top().0, 301, "{came:?}");
+        assert!(!s.t().at_bottom && whole(&mut s));
+    }
+}
+
+/// The chat shows its end meanwhile, and the person stays there.
+#[test]
+fn a_click_which_gives_up_the_saved_place_hides_nothing_that_was_missed() {
+    let mut s = stand(300);
+    s.t().restore_anchor(Some((MessageId(120), 0.)));
+    s.rest();
+    s.cut();
+    s.back(120);
+    s.rest();
+    assert!(s.t().restoring_saved && s.find("text 300 ").is_some());
+    s.press(HAND);
+    s.rest();
+    assert!(!s.t().restoring_saved && s.t().at_bottom);
+    s.serve_all();
+    assert_eq!(s.top().0, 301);
+    assert!(!s.t().at_bottom);
+}
