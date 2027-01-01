@@ -233,9 +233,13 @@ pub(super) fn loaded(m: &Model, peer: PeerId, id: MessageId) -> Option<(usize, &
 }
 
 pub(super) fn available(m: &Model, peer: PeerId) -> bool {
+    ready(m, peer) && m.dialog(peer).is_some_and(|d| d.group.is_none())
+}
+
+/// The chat lets its messages go, and no other question is open.
+pub(super) fn ready(m: &Model, peer: PeerId) -> bool {
     m.online()
         && may_copy(m, peer)
-        && m.dialog(peer).is_some_and(|d| d.group.is_none())
         && m.change.is_none()
         && m.guard.pending.is_none()
         && m.details.is_none()

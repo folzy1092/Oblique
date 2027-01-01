@@ -77,7 +77,7 @@ def progress(features, project):
     record("CFG.hide_all_chats", "crates/desktop/src/model/folders.rs",
            "the first folder opens instead, the archive stays reachable, synthetic frames")
     record("CFG.double_click_incoming CFG.double_click_outgoing", "crates/desktop/src/chats/double_click.rs",
-           "direct text forwarding requires confirmation, reactions unavailable")
+           "forwarding of any kind requires confirmation, reactions unavailable")
     record("CFG.maw_glass_unified_bg", "crates/desktop/src/chats.rs",
            "mode and unified-background gating of Studio wallpaper, paired GPU measurements pending")
     record("MOD.exd_md3 MOD.maw_glass PAGE.Appearance", "crates/desktop/src/theme.rs",
@@ -153,7 +153,9 @@ def progress(features, project):
     record("RPC.api.messages.addChatUser RPC.api.channels.inviteToChannel", "crates/telegram/src/group_invite.rs",
            "contacts added to a group after a confirmation, no invitation links, scripted replies, no live acceptance")
     record("RPC.api.messages.forwardMessages", "crates/telegram/src/forward.rs",
-           "one attributed plain text forward after rechecking both direct chats, scripted replies only")
+           "up to 100 messages of one chat after a fresh check of the messages and both chats, "
+           "stored until Telegram confirms each one, the window offers one message of any kind "
+           "or one album for every loaded chat, scripted replies only")
     record("RPC.api.channels.exportMessageLink", "crates/telegram/src/message_link.rs",
            "one request for one press, checked before the clipboard, no threads or comments, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
@@ -164,7 +166,8 @@ def progress(features, project):
            "direct chat protection checks for documents, message snapshots and forwarding, contact changes, synthetic replies, "
            "read-only details of the open chat in crates/telegram/src/profile.rs")
     record("RPC.api.messages.getFullChat RPC.api.channels.getFullChannel", "crates/telegram/src/profile.rs",
-           "read-only details of the open chat, one request once they stay open, scripted replies, no live acceptance")
+           "read-only details of the open chat, one request once they stay open, rights before a forward, scripted replies, "
+           "no live acceptance")
     record("RPC.api.updates.getDifference RPC.api.updates.getChannelDifference",
            "crates/telegram/src/account.rs", "gap recovery requests, live synchronization unverified")
     record("RPC.api.auth.logOut", "crates/telegram/src/account.rs",

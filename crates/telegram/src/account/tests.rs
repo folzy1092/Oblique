@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use grammers_client::tl::{Deserializable, Identifiable, Serializable, types as t};
 use grammers_session::types::PeerInfo;
@@ -29,6 +29,7 @@ struct TestVault {
     reject: AtomicBool,
     /// It cannot be erased.
     stuck: Mutex<Option<Record>>,
+    commits: AtomicUsize,
 }
 
 fn check_binding(
@@ -112,6 +113,7 @@ impl Vault for TestVault {
         if self.reject.load(Ordering::Relaxed) {
             return Err(VaultError::Unavailable);
         }
+        self.commits.fetch_add(1, Ordering::Relaxed);
         self.records
             .lock()
             .unwrap()

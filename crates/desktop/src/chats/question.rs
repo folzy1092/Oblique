@@ -132,8 +132,18 @@ pub(super) enum Click {
     Unclear,
 }
 
+impl Click {
+    /// Two answers in one frame are none.
+    pub(super) fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::No, click) | (click, Self::No) => click,
+            _ => Self::Unclear,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Control {
+pub(super) enum Control {
     /// Nothing can be lost here, so whoever wants out gets out.
     Cancel,
     Accept,
@@ -145,7 +155,7 @@ enum Control {
 /// end, and every key to whatever has the focus then. When the window is busy
 /// for a moment, one frame can hold a click and the way to another button, or
 /// the end of a click which egui then finds too long.
-fn click(response: &Response, control: Control) -> Click {
+pub(super) fn click(response: &Response, control: Control) -> Click {
     // The person has seen the last frame, and this one can lie elsewhere.
     let (seen, enabled) = response.ctx.viewport(|v| {
         let seen = v.prev_pass.widgets.get(response.id);
@@ -242,6 +252,41 @@ fn repeated(response: &Response) -> bool {
     response.double_clicked() || response.triple_clicked()
 }
 
+/// For the button which cannot be taken back. The second click of a double one
+/// was meant for something else.
+pub(super) fn accepts(button: &Response) -> Click {
+    match click(button, Control::Accept) {
+        Click::Own if repeated(button) => Click::No,
+        click => click,
+    }
+}
+
+/// Whether the frame holds anything by which a control can be meant.
+pub(super) fn any_press(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| match event {
+            Event::PointerButton { .. } | Event::AccessKitActionRequest(_) => true,
+            Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                ..
+            } => matches!(
+                key,
+                Key::Enter
+                    | Key::Space
+                    | Key::Tab
+                    | Key::Escape
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+            ),
+            _ => false,
+        })
+    })
+}
+
 /// What the person does with the buttons of a question.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reply {
@@ -276,16 +321,12 @@ pub(super) fn buttons(
         if first {
             cancel.request_focus();
         }
-        let mut accepts = Click::No;
+        let mut confirms = Click::No;
         if let Some((word, ready)) = accept {
             let label = RichText::new(word).color(p.danger);
-            let accept = ui.add_enabled(ready, Button::new(label));
-            accepts = match click(&accept, Control::Accept) {
-                Click::Own if repeated(&accept) => Click::No,
-                click => click,
-            };
+            confirms = accepts(&ui.add_enabled(ready, Button::new(label)));
         }
-        match (click(&cancel, Control::Cancel), accepts) {
+        match (click(&cancel, Control::Cancel), confirms) {
             (Click::Own, _) => Reply::Cancels,
             (Click::Unclear, _) | (_, Click::Unclear) => Reply::Unclear,
             (_, Click::Own) => Reply::Accepts,

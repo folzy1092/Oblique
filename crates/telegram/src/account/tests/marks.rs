@@ -183,14 +183,15 @@ async fn a_forward_carries_only_the_look_that_was_shown() {
             let empty = e::Updates::TooLong.to_bytes();
             script.push((f::messages::ForwardMessages::CONSTRUCTOR_ID, Ok(empty)));
         }
-        let (a, _) = account(Arc::new(TestVault::default()));
+        let (a, _events) = account(Arc::new(TestVault::default()));
         let mut c = forward::live(&a, scripted(script)).await;
         let ticket = Arc::new(());
         let command = Command::Forward {
             request: 91,
-            source: Box::new(row(seen.clone())),
+            source: PeerId(6),
+            rows: vec![row(seen.clone()).seen()],
             destination: PeerId(7),
-            silent: false,
+            options: Default::default(),
             ticket: Arc::downgrade(&ticket),
         };
         let expected = if same {

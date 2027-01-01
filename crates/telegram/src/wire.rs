@@ -43,6 +43,8 @@ pub(crate) enum RpcFailure {
     Invite(crate::InviteRefusal),
     /// Why there is no new channel. Only for the request which creates one.
     Channel(crate::ChannelRefusal),
+    /// Why nothing was forwarded. Only for the request which forwards.
+    Forward(crate::ForwardRefusal),
     /// Only for the request which reads files.
     File(FileRefusal),
     NotModified,
@@ -70,7 +72,7 @@ impl From<RpcFailure> for Failure {
         match value {
             RpcFailure::Migrate(_) | RpcFailure::Password => Self::Protocol,
             RpcFailure::SlowMode(seconds) => Self::FloodWait(seconds),
-            RpcFailure::Invite(_) | RpcFailure::Channel(_) => Self::Denied,
+            RpcFailure::Invite(_) | RpcFailure::Channel(_) | RpcFailure::Forward(_) => Self::Denied,
             RpcFailure::NotModified => Self::Denied,
             RpcFailure::File(FileRefusal::Expired | FileRefusal::Invalid) => Self::Denied,
             RpcFailure::File(FileRefusal::Elsewhere) => Self::Server,
@@ -85,6 +87,8 @@ fn failure(err: InvocationError, proxy: bool, method: u32) -> RpcFailure {
         RpcFailure::Invite(reason)
     } else if let Some(reason) = crate::channel_create::refusal(method, &err) {
         RpcFailure::Channel(reason)
+    } else if let Some(reason) = crate::forward::refusal(method, &err) {
+        RpcFailure::Forward(reason)
     } else if let Some(reason) = file_refusal(method, &err) {
         RpcFailure::File(reason)
     } else {
@@ -709,16 +713,18 @@ impl Wire {
     /// usable. Silence during the last half of the limit counts as a broken
     /// one, even if the first requests went well.
     /// Only reads: the result of an interrupted change would be unknown.
-    pub(crate) async fn within<T>(
+    pub(crate) async fn within<T, E: From<Failure>>(
         &self,
         limit: Duration,
-        reads: impl Future<Output = Result<T, Failure>>,
-    ) -> Result<T, Failure> {
+        reads: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
         let half = Instant::now() + limit / 2;
         match timeout(limit, reads).await {
             Ok(result) => result,
-            Err(_) if self.shared.answered.get().is_some_and(|at| at >= half) => Err(Failure::Slow),
-            Err(_) => Err(Failure::Timeout),
+            Err(_) if self.shared.answered.get().is_some_and(|at| at >= half) => {
+                Err(Failure::Slow.into())
+            }
+            Err(_) => Err(Failure::Timeout.into()),
         }
     }
 
@@ -995,6 +1001,49 @@ mod tests {
             assert_eq!(Failure::from(answer), whole, "{name}");
             let other = refused(messages::GetHistory::CONSTRUCTOR_ID, code, name);
             assert!(matches!(other, RpcFailure::Other(_)), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_request_which_forwards_learns_why_nothing_was_forwarded() {
+        use crate::ForwardRefusal::*;
+        use tl::Identifiable;
+        use tl::functions::messages;
+        let refused = |method, code, name: &str, value| {
+            let error = RpcError {
+                code,
+                name: name.to_owned(),
+                value,
+                caused_by: None,
+            };
+            failure(InvocationError::Rpc(error), false, method)
+        };
+        let forward = messages::ForwardMessages::CONSTRUCTOR_ID;
+        for (code, name, value, reason) in [
+            (400, "CHAT_FORWARDS_RESTRICTED", None, Protected),
+            (400, "USER_BANNED_IN_CHANNEL", None, Banned),
+            (400, "PEER_FLOOD", None, Flood),
+            (403, "ALLOW_PAYMENT_REQUIRED", Some(5), Paid),
+            (400, "TOPIC_CLOSED", None, TopicClosed),
+            (400, "VOICE_MESSAGES_FORBIDDEN", None, Voice),
+        ] {
+            let result = refused(forward, code, name, value);
+            assert_eq!(result, RpcFailure::Forward(reason), "{name}");
+            assert_eq!(Failure::from(result), Failure::Denied);
+            let text = messages::SendMessage::CONSTRUCTOR_ID;
+            let expected = RpcFailure::Other(Failure::Denied);
+            assert_eq!(refused(text, code, name, value), expected, "{name}");
+            // An inner error does not tell that nothing was forwarded.
+            let expected = RpcFailure::Other(Failure::Server);
+            assert_eq!(refused(forward, 500, name, value), expected, "{name}");
+        }
+        for (code, name, expected) in [
+            (400, "SOMETHING_NEW", Failure::Denied),
+            (420, "FLOOD_WAIT", Failure::FloodWait(60)),
+            (500, "RANDOM_ID_DUPLICATE", Failure::Unconfirmed),
+        ] {
+            let result = refused(forward, code, name, None);
+            assert_eq!(result, RpcFailure::Other(expected), "{name}");
         }
     }
 

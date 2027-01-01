@@ -190,7 +190,11 @@ fn each_unfinished_action_ends_at_the_break_and_its_late_answer_changes_nothing(
         let told = m.notice.as_deref().unwrap();
         assert_eq!(
             told,
-            format!("{} {}", crate::model::MUTE_UNKNOWN, MARK_UNKNOWN)
+            format!(
+                "{} {MARK_UNKNOWN} {}",
+                crate::model::MUTE_UNKNOWN,
+                crate::chats::forward::CUT_OFF
+            )
         );
     };
     ended(&m);

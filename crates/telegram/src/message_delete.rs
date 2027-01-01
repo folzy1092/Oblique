@@ -2,7 +2,7 @@
 //! Which messages may be deleted, and for whom (OB-DELETE-BOTH-01). MawGram
 //! 005e8da8, `canDelete` and `canDeleteForEveryone` in history/history_item.cpp
 //! and `paidPostType` in boxes/delete_messages_box.cpp. Only rules, no requests.
-use grammers_client::tl::enums as e;
+use grammers_client::tl::{enums as e, types as t};
 
 use crate::{Failure, GroupAction, GroupInfo, GroupKind, GroupRole};
 
@@ -79,16 +79,21 @@ pub(crate) enum Place {
     },
 }
 
+/// The only and complete record of this person in an answer.
+pub(crate) fn person(id: i64, users: &[e::User]) -> Option<&t::User> {
+    let mut found = users.iter().filter_map(|user| match user {
+        e::User::User(user) if user.id == id => Some(user),
+        _ => None,
+    });
+    let user = found.next().filter(|user| !user.min)?;
+    found.next().is_none().then_some(user)
+}
+
 impl Place {
     /// None if the answer does not fully describe this person. A missing flag
     /// must never be read as "not a bot".
     pub(crate) fn private(id: i64, users: &[e::User]) -> Option<Self> {
-        let mut found = users.iter().filter_map(|user| match user {
-            e::User::User(user) if user.id == id => Some(user),
-            _ => None,
-        });
-        let user = found.next().filter(|user| !user.min)?;
-        found.next().is_none().then_some(Self::Private {
+        person(id, users).map(|user| Self::Private {
             // MawGram treats the support of Telegram as a person.
             bot: user.bot && !user.support,
             deleted: user.deleted,
