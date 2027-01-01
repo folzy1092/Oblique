@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2027-01-01T03:00:03Z | BLOCKED (subagent preview quota; root connector and cloud checks active) | 6 / 0 / 0 / 6 (last wave, preview limit until tool-stated Jan1 1:54PM) | #99 cfa2c348 exact both hosted CI SUCCESS; current main d874352 only journal changes since merge base; independent final review needed. #41 test-only0139ac5b, #98 photo fix31a8bc57 + event test HOLD. Other verticals isolated. |
-| claude-review | 2027-01-01T02:55:55Z | ACTIVE | 215 / 5 / 210 / 0 | Слияния по одному: #105 пересылка (жду CI), #106 фотографии из всех дата-центров (правка теста для Windows), #107 поиск. Агенты: отправка файлов, ссылки, два ревью, звук |
+| claude-review | 2027-01-01T03:14:48Z | ACTIVE | 217 / 6 / 211 / 0 | #105 пересылка влита. Дальше: правки для #99, затем #106 фото из всех дата-центров и #107 поиск, оба ждут последнего чтения. Отправка файлов соединена с пересылкой и читается, ссылки читаются, звук исправляется |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
