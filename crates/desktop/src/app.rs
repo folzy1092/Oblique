@@ -1117,11 +1117,11 @@ impl App {
             chats::moderation::sync(ctx, &mut self.model, self.settings.theme.streamer);
         }
         // Revoke foreground publication even in a logic-only frame.
-        if let Some(client) = &self.client {
-            if chats::moderation::blocking(&self.model) {
-                client.show(self.model.scope, [None; 2]);
-                client.want(self.model.scope, Vec::new());
-            }
+        if let Some(client) = &self.client
+            && chats::moderation::blocking(&self.model)
+        {
+            client.show(self.model.scope, [None; 2]);
+            client.want(self.model.scope, Vec::new());
         }
         self.publish_modal_foregrounds();
     }
