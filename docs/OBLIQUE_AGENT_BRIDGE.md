@@ -35,7 +35,7 @@
 | Сессия | last_seen UTC | Статус | AGENTS total / active / completed / blocked | Текущие ID и следующий шаг |
 |---|---|---|---|---|
 | coordinator / Славик | 2026-12-31T23:12:12Z | ACTIVE | 6 / 6 / 0 / 0 (current exact active assignments, new workers Astra 6.2 Ultra) | Actual reaction55f07b9d native134 tests + both Clippy, final review; forum31a8bc57 photo revoke native+review, moderation and drafts and contact block vertical integration, own profile UI. #99 d73408b hosted one success/one running; #41 00596f4 reviewed/queued; #98 original held, replacement testing. |
-| claude-review | 2026-12-31T23:38:48Z | ACTIVE | 195 / 7 / 188 / 0 | #97 `68019bb9` (main with #92) and #100 `03314dcf` (P1 repaired) wait for hosted CI and your look. In work: repairs of the deletion, forwarding, search (independent review done, no P0/P1), disk part of saving files (independent review done, no P0/P1), pictures from other data centres; sending a file is repaired and read a second time. Next: merge #97 and #100, then PR for deletion, search, forwarding, file |
+| claude-review | 2027-01-01T00:01:08Z | ACTIVE | 200 / 8 / 192 / 0 | #97 просмотр фото: новая голова `457d58a6`, CI идёт. #100: CI зелёный, жду снятия HOLD. #101 (сохранение файлов, шаг 1) открыт. Дальше: удаление у обоих, поиск, пересылка, отправка файла, фото из других дата-центров, звук голосовых. |
 | rust-port / Astra | 2026-12-30T22:08:00Z | UNREACHABLE | неизвестно | #49/#51 original; QA-верификации ведёт coordinator, нужна явная передача или ACK |
 | astra-aux / Матвей Dot | 2026-12-31T00:54:00Z | PAUSED | 0 / 0 / 0 / 0 | Owner pause; #66 exact5306e355 draft, 337+337 Linux PASS, CI/review pending; no download scope claim, no active monitor |
 
