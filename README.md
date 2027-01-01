@@ -408,7 +408,9 @@ Oblique хранит загруженные фотографии только в
 
 Запрос и результаты хранятся только в памяти. Oblique стирает их при
 блокировке, в режиме стримера, при сворачивании окна или уходе в трей, при
-переходе на другую страницу, смене аккаунта и отключении от сети. На Mac
+переходе на другую страницу, смене аккаунта и отключении от сети. Кнопки
+«Чаты» и «Архив» сбоку и сочетания **Ctrl+Shift+M** и **Ctrl+Shift+A**, на Mac
+с Command, открывают вместо поиска список чатов и тоже стирают его. На Mac
 Oblique не узнаёт, что окно свернули в Dock, поэтому там поиск остаётся, пока
 вы его не закроете. Если связь пропала сама, запрос и найденное в чатах списка
 остаются на экране, а искать снова можно после её возвращения.
@@ -1008,10 +1010,12 @@ before a group became a supergroup open in the old group. It is not in the
 list, and nobody can write there any more.
 The words and the results are kept in memory only. A lock, streamer mode, a
 minimised window, the tray, another page, another account and disconnecting
-erase them. On a Mac Oblique does not learn that its window was minimised, so
-the search stays there until you close it. If the connection breaks by itself,
-the words and the results in the listed chats stay on the screen, and a new
-search waits for its return.
+erase them. So do **Чаты** and **Архив** at the side and the keys Ctrl+Shift+M
+and Ctrl+Shift+A, with Command on a Mac, which bring back the list of chats in
+place of the search. On a Mac Oblique does not learn that its window was
+minimised, so the search stays there until you close it. If the connection
+breaks by itself, the words and the results in the listed chats stay on the
+screen, and a new search waits for its return.
 
 **Блокировать автоматически** in Settings locks the profile after 1 minute,
 5 minutes, 1 hour or 5 hours without input in this window. It is off until
