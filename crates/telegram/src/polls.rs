@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Ordinary direct/basic-group polls. Typed TL pattern reference: Oxigram
+//! Ordinary direct/basic-group polls and classic quizzes. TL pattern reference: Oxigram
 //! 4c0445b1, core/src/chats.rs get_poll/send_vote (MIT, Timon2306).
 //! Independent implementation; never expose voter identities or auto-retry.
 use crate::{
@@ -72,11 +72,17 @@ pub struct PollView {
     choices: Vec<Choice>,
     chosen: Option<Vec<usize>>,
     multiple: bool,
+    quiz: bool,
     public_votes: bool,
     revote: bool,
     closed: bool,
+    // A local timer can disable voting, but only the server can reveal a
+    // hidden result by authoritatively closing the poll.
+    server_closed: bool,
     hidden_results: bool,
     total: Option<i32>,
+    correct: Option<usize>,
+    explanation: Option<String>,
     uncertain: bool,
 }
 impl PollView {
@@ -103,6 +109,18 @@ impl PollView {
     }
     pub fn multiple(&self) -> bool {
         self.multiple
+    }
+    pub fn quiz(&self) -> bool {
+        self.quiz
+    }
+    pub fn correct_option(&self) -> Option<usize> {
+        self.correct
+    }
+    pub fn explanation(&self) -> Option<&str> {
+        self.explanation.as_deref()
+    }
+    pub fn can_retract(&self) -> bool {
+        !self.quiz && self.can_edit() && self.chosen.as_ref().is_some_and(|c| !c.is_empty())
     }
     pub fn public_votes(&self) -> bool {
         self.public_votes
@@ -132,9 +150,11 @@ impl PollView {
             && self.poll == other.poll
             && self.question == other.question
             && self.multiple == other.multiple
+            && self.quiz == other.quiz
             && self.public_votes == other.public_votes
             && self.revote == other.revote
             && self.closed == other.closed
+            && self.server_closed == other.server_closed
             && self.hidden_results == other.hidden_results
             && self.choices.len() == other.choices.len()
             && self
@@ -153,7 +173,11 @@ impl PollView {
                 poll: self.poll,
             },
             revision,
-            kind: PollKind::Ordinary,
+            kind: if self.quiz {
+                PollKind::Quiz
+            } else {
+                PollKind::Ordinary
+            },
             mode: if self.multiple {
                 Mode::Multiple
             } else {
@@ -186,23 +210,29 @@ impl PollView {
                 .iter()
                 .enumerate()
                 .all(|(i, v)| *v < self.choices.len() && !indices[..i].contains(v))
-            && (!indices.is_empty() || self.chosen.as_ref().is_some_and(|c| !c.is_empty()))
+            && (!indices.is_empty() || self.can_retract())
     }
 }
 
 fn plain(text: &e::TextWithEntities, max: usize) -> Option<String> {
     let e::TextWithEntities::Entities(text) = text;
-    if text.text.is_empty()
-        || text.text.len() > max
-        || !text.entities.is_empty()
-        || text.text.chars().any(|c| {
+    if !text.entities.is_empty() {
+        return None;
+    }
+    clean_text(&text.text, max)
+}
+
+fn clean_text(text: &str, max: usize) -> Option<String> {
+    if text.is_empty()
+        || text.len() > max
+        || text.chars().any(|c| {
             c.is_control() && c != '\n'
                 || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
     {
         return None;
     }
-    Some(text.text.clone())
+    Some(text.to_owned())
 }
 
 fn ordinary_peer(peer: PeerId) -> bool {
@@ -269,7 +299,7 @@ fn definition(
 ) -> Result<PollView, Failure> {
     let e::Poll::Poll(poll) = poll;
     if poll.id == 0
-        || poll.quiz
+        || poll.quiz && poll.multiple_choice
         || poll.open_answers
         || poll.subscribers_only
         || poll.countries_iso2.is_some()
@@ -315,11 +345,17 @@ fn definition(
         choices,
         chosen: None,
         multiple: poll.multiple_choice,
+        quiz: poll.quiz,
         public_votes: poll.public_voters,
-        revote: !poll.revoting_disabled,
+        // Classic quiz support is deliberately one answer, once. Never infer
+        // new quiz permissions from an absent older flag.
+        revote: !poll.quiz && !poll.revoting_disabled,
         closed,
+        server_closed: poll.closed,
         hidden_results: poll.hide_results_until_close,
         total: None,
+        correct: None,
+        explanation: None,
         uncertain: blocked((owner, poll.id)),
     })
 }
@@ -331,17 +367,21 @@ pub(crate) fn row_marker(row: &t::Message) -> bool {
         && chats::peer_id(&row.peer_id).is_ok_and(ordinary_peer)
         && matches!(&row.media, Some(e::MessageMedia::Poll(m))
             if m.attached_media.is_none() && matches!(&m.poll,e::Poll::Poll(p)
-                if !p.quiz && !p.open_answers && !p.subscribers_only && p.countries_iso2.is_none()))
+                if !(p.quiz && p.multiple_choice) && !p.open_answers && !p.subscribers_only && p.countries_iso2.is_none()))
 }
 
 fn results(view: &mut PollView, value: &e::PollResults) -> Result<(), Failure> {
     let e::PollResults::Results(r) = value;
     view.chosen = None;
     view.total = None;
+    view.correct = None;
+    view.explanation = None;
     for c in &mut view.choices {
         c.voters = None;
     }
-    if r.solution.is_some() || r.solution_entities.is_some() || r.solution_media.is_some() {
+    if !view.quiz
+        && (r.solution.is_some() || r.solution_entities.is_some() || r.solution_media.is_some())
+    {
         return Err(Failure::Unsupported);
     }
     let Some(rows) = &r.results else {
@@ -352,6 +392,7 @@ fn results(view: &mut PollView, value: &e::PollResults) -> Result<(), Failure> {
     }
     let mut seen = Vec::new();
     let mut chosen = Vec::new();
+    let mut correct = None;
     for row in rows {
         let e::PollAnswerVoters::Voters(row) = row;
         let Some(i) = view
@@ -362,7 +403,7 @@ fn results(view: &mut PollView, value: &e::PollResults) -> Result<(), Failure> {
             return Err(Failure::Protocol);
         };
         if seen.contains(&i)
-            || row.correct
+            || row.correct && (!view.quiz || correct.is_some())
             || row
                 .voters
                 .is_some_and(|n| n < 0 || r.total_voters.is_some_and(|total| n > total))
@@ -373,7 +414,13 @@ fn results(view: &mut PollView, value: &e::PollResults) -> Result<(), Failure> {
         if row.chosen {
             chosen.push(i);
         }
-        if !view.hidden_results || view.closed {
+        if row.correct {
+            correct = Some(i);
+        }
+        // Ordinary polls retain their existing count behavior. Quiz results,
+        // including aggregates which may hint at the answer, wait for the
+        // authenticated user's completed vote or an actual server closure.
+        if !view.quiz && (!view.hidden_results || view.closed) {
             view.choices[i].voters = row.voters;
         }
     }
@@ -384,15 +431,41 @@ fn results(view: &mut PollView, value: &e::PollResults) -> Result<(), Failure> {
         chosen.sort_unstable();
         view.chosen = Some(chosen);
     }
-    if !view.hidden_results || view.closed {
+    if !view.quiz {
+        if !view.hidden_results || view.closed {
+            view.total = r.total_voters;
+        }
+        return Ok(());
+    }
+    let complete = !r.min && view.chosen.is_some();
+    let answered = view.chosen.as_ref().is_some_and(|c| !c.is_empty());
+    let visible = complete && (view.server_closed || answered && !view.hidden_results);
+    if visible {
+        // Only a single explicit correct marker proves which answer was
+        // correct. Its absence is unknown, not proof that all answers are wrong.
+        view.correct = correct;
+        if correct.is_some()
+            && r.solution_media.is_none()
+            && r.solution_entities
+                .as_ref()
+                .is_none_or(|entities| entities.is_empty())
+        {
+            view.explanation = r.solution.as_deref().and_then(|s| clean_text(s, 1024));
+        }
+        for row in rows {
+            let e::PollAnswerVoters::Voters(row) = row;
+            if let Some(choice) = view.choices.iter_mut().find(|c| c.id.bytes() == row.option) {
+                choice.voters = row.voters;
+            }
+        }
         view.total = r.total_voters;
     }
     Ok(())
 }
 
-async fn active(ticket: &Weak<()>) -> Result<(), Failure> {
+async fn active(wire: &Wire, ticket: &Weak<()>) -> Result<(), Failure> {
     tokio::task::yield_now().await;
-    if ticket.strong_count() == 0 {
+    if ticket.strong_count() == 0 || !wire.mutation_clear() {
         Err(Failure::Stale)
     } else {
         Ok(())
@@ -400,7 +473,7 @@ async fn active(ticket: &Weak<()>) -> Result<(), Failure> {
 }
 
 async fn rights(wire: &Wire, peer: PeerId, owner: i64, ticket: &Weak<()>) -> Result<(), Failure> {
-    active(ticket).await?;
+    active(wire, ticket).await?;
     if wire.session.owner()? != Some(owner) || !ordinary_peer(peer) {
         return Err(Failure::Denied);
     }
@@ -450,7 +523,7 @@ async fn rights(wire: &Wire, peer: PeerId, owner: i64, ticket: &Weak<()>) -> Res
             return Err(Failure::Denied);
         }
     }
-    active(ticket).await?;
+    active(wire, ticket).await?;
     if wire.session.owner()? != Some(owner) {
         return Err(Failure::Stale);
     }
@@ -509,7 +582,7 @@ async fn load(
             id: vec![t::InputMessageId { id: id.0 }.into()],
         })
         .await?;
-    active(ticket).await?;
+    active(wire, ticket).await?;
     let rows = match raw {
         e::messages::Messages::Messages(m) => m.messages,
         e::messages::Messages::Slice(m) => m.messages,
@@ -519,9 +592,14 @@ async fn load(
         return Err(Failure::Changed);
     };
     let mut view = projected(scope, owner, peer, id, row)?;
-    if view.chosen.is_none() {
+    if view.chosen.is_none()
+        || view.quiz
+            && (view.server_closed || !view.hidden_results)
+            && view.correct.is_none()
+            && (view.server_closed || view.chosen.as_ref().is_some_and(|c| !c.is_empty()))
+    {
         let input = chats::resolve(wire, peer).await?;
-        active(ticket).await?;
+        active(wire, ticket).await?;
         let update = wire
             .checked(&f::messages::GetPollResults {
                 peer: input.into(),
@@ -529,7 +607,7 @@ async fn load(
                 poll_hash: 0,
             })
             .await?;
-        active(ticket).await?;
+        active(wire, ticket).await?;
         if let Some(u) = poll_update(&update, &view)? {
             results(&mut view, &u.results)?;
         }
@@ -618,6 +696,23 @@ pub(crate) async fn vote(
             return Err(error);
         }
     };
+    if fresh.quiz {
+        // A quiz has one explicit answer. A generic success or a deficient
+        // update cannot make another attempt safe. Re-read the exact message
+        // and any needed full poll data under fresh permissions. On ambiguous
+        // failure keep the existing process-wide dispatch fence.
+        let _ = poll_update(&response, &fresh)?;
+        let mut verified = load(wire, fresh.scope, fresh.peer, fresh.message, ticket).await?;
+        if !fresh.same_definition(&verified) || verified.chosen.as_deref() != Some(indices) {
+            return Err(Failure::Unconfirmed);
+        }
+        state
+            .acknowledge(&intent, verified.observation(2))
+            .map_err(|_| Failure::Unconfirmed)?;
+        lease.terminal();
+        verified.uncertain = blocked((verified.owner, verified.poll));
+        return Ok(verified);
+    }
     // A successful exact RPC is terminal, even if its own-choice result is
     // missing or inconsistent. No retry; display unknown until explicit refresh.
     lease.terminal();

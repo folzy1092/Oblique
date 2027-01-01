@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Explicit ordinary poll dialog. No automatic vote/retry or voter identities.
+//! Explicit ordinary poll and classic quiz dialog. No automatic vote/retry or voter identities.
 use super::{active_window, may_copy, question::meant, shot};
 use crate::model::Model;
 use eframe::egui;
@@ -54,7 +54,11 @@ impl Panel {
             let Some(view) = self.view.as_ref() else {
                 return;
             };
-            if self.stale || !view.can_edit() {
+            if self.stale
+                || !view.can_edit()
+                || self.selection.is_empty() && !view.can_retract()
+                || view.quiz() && self.selection.len() != 1
+            {
                 return;
             }
             Command::VotePoll {
@@ -194,6 +198,27 @@ pub(crate) fn finished(m: &mut Model, request: u64, result: Result<PollView, Fai
     }
 }
 
+fn option_text(
+    label: &str,
+    voters: Option<i32>,
+    index: usize,
+    confirmed: Option<&[usize]>,
+    correct: Option<usize>,
+) -> String {
+    let mut text = match voters {
+        Some(n) => format!("{label} · {n}"),
+        None => label.to_owned(),
+    };
+    if let Some(correct) = correct {
+        if correct == index {
+            text.push_str(" · Правильный ответ");
+        } else if confirmed.is_some_and(|choice| choice.contains(&index)) {
+            text.push_str(" · Твой ответ неверный");
+        }
+    }
+    text
+}
+
 pub(super) fn show(
     ctx: &egui::Context,
     m: &mut Model,
@@ -223,7 +248,11 @@ pub(super) fn show(
     )))
     .show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 70.).clamp(240., 460.));
-        ui.heading("Опрос");
+        ui.heading(if panel.view.as_ref().is_some_and(PollView::quiz) {
+            "Викторина"
+        } else {
+            "Опрос"
+        });
         if let Some(error) = panel.error {
             ui.label(error);
         }
@@ -240,6 +269,9 @@ pub(super) fn show(
             } else {
                 "Анонимный опрос"
             });
+            if view.quiz() && view.can_edit() {
+                ui.weak("В этой версии на вопрос можно ответить только один раз.");
+            }
             if view.closed() {
                 ui.weak("Опрос завершен");
             }
@@ -258,10 +290,8 @@ pub(super) fn show(
                 .show(ui, |ui| {
                     for (i, (label, voters)) in view.choices().enumerate() {
                         let chosen = panel.selection.contains(&i);
-                        let text = match voters {
-                            Some(n) => format!("{label} · {n}"),
-                            None => label.to_owned(),
-                        };
+                        let text =
+                            option_text(label, voters, i, view.chosen(), view.correct_option());
                         if ui
                             .add_enabled(enabled, egui::Button::selectable(chosen, text))
                             .clicked()
@@ -277,13 +307,21 @@ pub(super) fn show(
                         }
                     }
                 });
-            let has_vote = view.chosen().is_some_and(|v| !v.is_empty());
+            if let Some(explanation) = view.explanation() {
+                ui.add(egui::Label::new(explanation).wrap().selectable(false));
+            }
             let different = view.chosen().is_some_and(|v| v != panel.selection);
             let ready = enabled && different && !panel.selection.is_empty();
-            if meant(&ui.add_enabled(ready, egui::Button::new("Голосовать"))) {
+            let verb = if view.quiz() {
+                "Ответить"
+            } else {
+                "Голосовать"
+            };
+            if meant(&ui.add_enabled(ready, egui::Button::new(verb))) {
                 action = Some(true);
             }
-            if has_vote && meant(&ui.add_enabled(enabled, egui::Button::new("Отозвать голос")))
+            if view.can_retract()
+                && meant(&ui.add_enabled(enabled, egui::Button::new("Отозвать голос")))
             {
                 panel.selection.clear();
                 action = Some(true);
@@ -333,6 +371,20 @@ mod tests {
         row.text_kind = TextKind::Poll;
         row.text = "Опрос · Открыть".into();
         m
+    }
+
+    #[test]
+    fn quiz_labels_never_infer_wrong_or_correct_answers_from_local_selection() {
+        assert_eq!(option_text("A", None, 0, Some(&[0]), None), "A");
+        assert_eq!(
+            option_text("A", None, 0, Some(&[0]), Some(1)),
+            "A · Твой ответ неверный"
+        );
+        assert_eq!(
+            option_text("B", Some(3), 1, Some(&[0]), Some(1)),
+            "B · 3 · Правильный ответ"
+        );
+        assert_eq!(option_text("C", None, 2, Some(&[0]), Some(1)), "C");
     }
 
     #[test]

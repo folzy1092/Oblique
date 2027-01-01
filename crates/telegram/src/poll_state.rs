@@ -1,4 +1,4 @@
-//! Worker-local ordinary poll selection and vote intent. No RPC, persistence,
+//! Worker-local ordinary poll and single-answer quiz vote intent. No RPC, persistence,
 //! timer, payment, secret-chat, voter-identity or automatic retry operation.
 //! The adapter must supply fresh authenticated poll observations and derive
 //! eligibility from the current peer, message, permissions and poll flags.
@@ -140,6 +140,10 @@ fn same_options(a: &[OptionId], b: &[OptionId]) -> bool {
     a.len() == b.len() && a.iter().all(|id| b.contains(id))
 }
 
+fn supported(kind: PollKind, mode: Mode) -> bool {
+    kind == PollKind::Ordinary || kind == PollKind::Quiz && mode == Mode::Single
+}
+
 impl Observation {
     fn validated(mut self) -> Result<Self, Error> {
         if !self.key.valid() || self.revision == 0 {
@@ -156,11 +160,16 @@ impl Observation {
         }
         // Unsupported or inaccessible polls must not expose own-vote data,
         // even if the input incorrectly supplies it.
-        if self.kind != PollKind::Ordinary
+        if !supported(self.kind, self.mode)
             || !matches!(self.access, Access::Open | Access::Closed)
             || self.mode == Mode::Unknown
         {
             self.chosen = None;
+        }
+        // This client offers classic quiz answers exactly once, even when a
+        // newer server supports additional quiz variants.
+        if self.kind == PollKind::Quiz {
+            self.revoting = Revoting::Denied;
         }
         self.chosen = self
             .chosen
@@ -179,6 +188,8 @@ pub(crate) struct VoteIntent {
     serial: u64,
     key: PollKey,
     observed_revision: u64,
+    kind: PollKind,
+    mode: Mode,
     options: Vec<OptionId>,
 }
 impl VoteIntent {
@@ -271,7 +282,7 @@ impl PollState {
             Access::Unknown => return Err(Error::Unknown),
             Access::Open => {}
         }
-        if self.observation.kind != PollKind::Ordinary {
+        if !supported(self.observation.kind, self.observation.mode) {
             return Err(Error::Unsupported);
         }
         if self.observation.mode == Mode::Unknown {
@@ -327,6 +338,9 @@ impl PollState {
     /// Retraction has its own explicit action, never an empty accidental tap.
     pub(crate) fn request_retract(&mut self) -> Result<VoteIntent, Error> {
         self.editable()?;
+        if self.observation.kind == PollKind::Quiz {
+            return Err(Error::RevoteDenied);
+        }
         if self.confirmed().is_some_and(|s| s.is_empty()) {
             return Err(Error::Unchanged);
         }
@@ -342,6 +356,8 @@ impl PollState {
             serial: self.serial,
             key: self.observation.key,
             observed_revision: self.observation.revision,
+            kind: self.observation.kind,
+            mode: self.observation.mode,
             options,
         };
         self.pending = Some(intent.clone());
@@ -419,17 +435,19 @@ impl PollState {
             && self.observation.revoting == observation.revoting;
         let same_chosen = self.observation.chosen == observation.chosen;
         let desired = self.pending.as_ref().is_some_and(|p| {
-            observation
-                .chosen
-                .as_deref()
-                .is_some_and(|choices| same_options(choices, p.options()))
+            observation.kind == p.kind
+                && observation.mode == p.mode
+                && observation
+                    .chosen
+                    .as_deref()
+                    .is_some_and(|choices| same_options(choices, p.options()))
         });
         self.replace(
             observation,
             same_config && same_chosen && !self.uncertain && !desired,
         );
         let nonvotable = self.observation.access != Access::Open
-            || self.observation.kind != PollKind::Ordinary
+            || !supported(self.observation.kind, self.observation.mode)
             || self.observation.mode == Mode::Unknown
             || self.observation.chosen.is_none();
         if self.pending() && !self.dispatched {
@@ -473,7 +491,9 @@ impl PollState {
         let observation = self.fresh(observation)?;
         let result = match observation.chosen.as_deref() {
             Some(choices)
-                if observation.kind == PollKind::Ordinary
+                if supported(observation.kind, observation.mode)
+                    && observation.kind == intent.kind
+                    && observation.mode == intent.mode
                     && same_options(choices, intent.options()) =>
             {
                 Ok(())
