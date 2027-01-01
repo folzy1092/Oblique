@@ -465,6 +465,31 @@ fn by_hand_nothing_is_loaded_before_a_click() {
     assert!(s.states[0].action.is_none());
 }
 
+/// It had failed before the automatic loading was turned off.
+#[test]
+fn by_hand_a_picture_which_has_to_wait_can_be_clicked_for() {
+    for failure in [PictureFailure::Elsewhere(30), PictureFailure::Wait(30)] {
+        let a = picture(1, false);
+        let mut s = Screen::new();
+        let wanted = s.look(&[&a], 200.);
+        s.fail(&wanted[0], failure);
+        s.loads.by_hand = true;
+        s.wait(3_600_000);
+        assert!(s.look(&[&a], 200.).is_empty());
+        assert_eq!(s.states[0].action, Some(Action::Load), "{failure:?}");
+        assert_eq!(s.states[0].word, Some("Загрузить"));
+        s.click(&a, 1, Action::Load);
+        let wanted = s.draw(&[&a], 200.);
+        assert_eq!(ids(&wanted), [1]);
+        // From now on it comes by itself.
+        s.fail(&wanted[0], failure);
+        s.draw(&[&a], 200.);
+        assert_eq!(s.states[0].action, None);
+        s.wait(30_000);
+        assert_eq!(s.draw(&[&a], 200.).len(), 1);
+    }
+}
+
 #[test]
 fn nothing_is_left_of_a_hidden_picture() {
     let a = picture(1, false);

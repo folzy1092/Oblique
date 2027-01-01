@@ -246,6 +246,16 @@ impl Photo {
             return only("Виден только предпросмотр: фотография слишком большая.");
         }
         match self.failure() {
+            // Then nothing comes by itself, also not after a wait.
+            None | Some((PictureFailure::Wait(_) | PictureFailure::Elsewhere(_), ..))
+                if by_hand && !self.asked =>
+            {
+                of(
+                    Action::Load,
+                    "Загрузить",
+                    "Нажмите, чтобы загрузить фотографию.",
+                )
+            }
             Some((PictureFailure::Elsewhere(_), ..)) => only(
                 "Виден только предпросмотр. Эта фотография хранится в другом центре данных \
                  Telegram, и сейчас оттуда ничего не приходит. Oblique попробует ещё раз сам.",
@@ -262,11 +272,6 @@ impl Photo {
                 Action::Again,
                 "Повторить",
                 "Не удалось загрузить фотографию. Нажмите, чтобы повторить.",
-            ),
-            None if by_hand && !self.asked => of(
-                Action::Load,
-                "Загрузить",
-                "Нажмите, чтобы загрузить фотографию.",
             ),
             None if now.saturating_duration_since(self.since) < SLOW => State::default(),
             None => {
