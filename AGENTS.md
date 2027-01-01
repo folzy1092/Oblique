@@ -81,6 +81,11 @@ as the single source of truth for task ownership, handoffs and current work.
   unrelated process priorities, alter system/security settings, or install
   large toolchains without authorization. Report measured time, exact SHA,
   platform, test counts and resource constraints rather than claimed speedup.
+- After each completed local job, remove only that job's explicitly owned
+  generated target and disposable test directories after child processes exit;
+  retain exact source and logs. Verify paths/ownership markers and never touch
+  active builds, shared Cargo/toolchain caches or user data. Preserve strict
+  per-run private test directories using the repository CI recipe.
 - Use synthetic data and separate test profiles; do not read credentials,
   personal files or production account data. Never weaken a security gate to
   fit the execution environment. Use the existing shared review queue and
