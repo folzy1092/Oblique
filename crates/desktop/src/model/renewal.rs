@@ -234,12 +234,19 @@ impl Timeline {
         if old_end && (resized || self.holes.end.is_some_and(|(_, place)| pulled(place))) {
             self.keep_old_end();
         }
-        if std::mem::take(&mut self.covered.left)
-            && self.at_bottom
+        if std::mem::take(&mut self.covered.left) {
+            // If all of it fits, this is the same end at another place.
+            self.note_old_end();
+        }
+    }
+
+    /// The view stands here from now on. Before the first page this is the old
+    /// end if the end is on the screen.
+    pub(super) fn note_old_end(&mut self) {
+        if self.at_bottom
             && let Some(renewal) = &self.renewal
             && renewal.from.is_none()
         {
-            // All of it fits, so this is the same end at another place.
             self.holes.end = Some((self.seen_to(renewal.kept), self.anchor));
         }
     }

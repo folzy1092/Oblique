@@ -620,3 +620,21 @@ fn a_photograph_which_closes_over_an_open_hole_begins_with_it() {
         assert!(!s.t().at_bottom && whole(&mut s));
     }
 }
+
+/// The chat shows its end meanwhile, and the person stays there.
+#[test]
+fn a_click_which_gives_up_the_saved_place_hides_nothing_that_was_missed() {
+    let mut s = stand(300);
+    s.t().restore_anchor(Some((MessageId(120), 0.)));
+    s.rest();
+    s.cut();
+    s.back(120);
+    s.rest();
+    assert!(s.t().restoring_saved && s.find("text 300 ").is_some());
+    s.press(HAND);
+    s.rest();
+    assert!(!s.t().restoring_saved && s.t().at_bottom);
+    s.serve_all();
+    assert_eq!(s.top().0, 301);
+    assert!(!s.t().at_bottom);
+}
