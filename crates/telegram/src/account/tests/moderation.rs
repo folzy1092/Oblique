@@ -212,6 +212,63 @@ async fn owner_removes_only_selected_ordinary_member_without_revoking_history() 
 }
 
 #[tokio::test]
+async fn sealed_second_eligible_member_is_the_only_mutation_and_cannot_replay() {
+    let id = 71114;
+    let (a, _) = account(Arc::new(TestVault::default()));
+    let before = || {
+        group(
+            id,
+            true,
+            vec![creator(5), member(6), member(7)],
+            vec![person(5, "Owner"), person(6, "First"), person(7, "Second")],
+        )
+    };
+    let after = group(
+        id,
+        true,
+        vec![creator(5), member(6)],
+        vec![person(5, "Owner"), person(6, "First")],
+    );
+    let script = scripted(vec![
+        reply(before()),
+        reply(before()),
+        terminal(),
+        reply(after),
+    ]);
+    let rpc: Script = Box::new(move |bytes| {
+        if u32::from_le_bytes(bytes[..4].try_into().unwrap()) == REMOVE {
+            let r = f::messages::DeleteChatUser::from_boxed_bytes(&bytes).unwrap();
+            assert!(
+                matches!(r.user_id, e::InputUser::User(u) if u.user_id == 7 && u.access_hash == 17)
+            );
+            assert_eq!(r.chat_id, id);
+            assert!(!r.revoke_history);
+        }
+        script(bytes)
+    });
+    let c = authorized_fixture(&a, rpc).await;
+    let consent = m::ModerationConsent::default();
+    let admission = admitted(scope(1), PeerId(-id));
+    let view = m::open(&c.wire, admission, &consent.ticket())
+        .await
+        .unwrap();
+    assert!(view.can_remove(1) && view.can_remove(2));
+    let (seal, chosen) = consent.select_removal(17, admission.peer, view, 2);
+    assert!(seal.admits(&chosen, &consent));
+    assert!(
+        m::remove(&c.wire, &chosen, admission)
+            .await
+            .unwrap()
+            .confirmed_absent
+    );
+    assert!(!seal.admits(&chosen, &consent));
+    assert!(matches!(
+        m::remove(&c.wire, &chosen, admission).await,
+        Err(Failure::Stale)
+    ));
+}
+
+#[tokio::test]
 async fn changed_target_permission_and_ambiguous_names_never_dispatch_mutation() {
     let id = 71102;
     let (a, _) = account(Arc::new(TestVault::default()));
