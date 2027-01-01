@@ -1,6 +1,9 @@
 use crate::{
     Startup,
-    chats::{self, question::meant},
+    chats::{
+        self,
+        question::{meant, pressed, settled},
+    },
     model::Model,
     profile::{self, Local, Reply, Settings},
     theme::{Mode, Palette},
@@ -876,7 +879,9 @@ impl App {
                 }
                 if self.confirm_exit {
                     ui.colored_label(Color32::from_rgb(229,90,90), "Несохранённые изменения и черновики будут потеряны.");
-                    if meant(&ui.button("Подтверждаю выход без сохранения")) {
+                    let ready = settled(ui.ctx(), "exit");
+                    let lose = egui::Button::new("Подтверждаю выход без сохранения");
+                    if pressed(&ui.add_enabled(ready, lose)) {
                         self.joining=true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -2359,10 +2364,14 @@ impl App {
                     self.back();
                 }
                 if self.model.auth == Auth::Authorized && self.client.is_some() {
+                    let end = |ui: &mut Ui| {
+                        let ready = settled(ui.ctx(), "sign-out");
+                        ui.add_enabled_ui(ready, |ui| p.action(ui, "Завершить этот сеанс", false))
+                            .inner
+                    };
                     if !self.model.pending.is_empty() || !self.model.send_requested.is_empty() {
                         ui.label("Сначала проверьте неподтверждённые сообщения.");
-                    } else if meant(&p.action(ui, "Завершить этот сеанс", false))
-                    {
+                    } else if pressed(&end(ui)) {
                         self.model.drop_group();
                         crate::chats::question::withdraw(&mut self.model);
                         self.model.drop_channel();

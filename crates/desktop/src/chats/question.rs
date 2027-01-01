@@ -19,7 +19,7 @@ use std::{sync::Arc, time::Duration};
 const SETTLE: f64 = 0.5;
 
 /// How long a question has been on the screen.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Pause {
     opened: Option<f64>,
     pub(super) ready: bool,
@@ -44,6 +44,22 @@ impl Pause {
     pub(super) fn again(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Whether the question at this `place` can be answered already. It is a new
+/// one if the last frame was without it. This is for the windows which keep no
+/// pause of their own.
+pub(crate) fn settled(ctx: &Context, place: &str) -> bool {
+    let id = Id::unique(("question", place));
+    let pass = ctx.cumulative_pass_nr();
+    let (last, mut pause): (u64, Pause) = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    if last + 1 < pass {
+        pause.again();
+    }
+    pause.first(ctx);
+    let ready = pause.ready;
+    ctx.data_mut(|d| d.insert_temp(id, (pass, pause)));
+    ready
 }
 
 /// A request which was confirmed and waits for its answer.
@@ -210,9 +226,20 @@ fn click(response: &Response, control: Control) -> Click {
 }
 
 /// Whether the person has certainly answered with this button. It is for the
-/// other windows whose answer cannot be taken back. They have no pause.
+/// other windows whose answer cannot be taken back.
 pub(crate) fn meant(response: &Response) -> bool {
     click(response, Control::Accept) == Click::Own
+}
+
+/// The same for a button which can appear where the last click was. Better still
+/// it waits until its question has [`settled`].
+pub(crate) fn pressed(response: &Response) -> bool {
+    meant(response) && !repeated(response)
+}
+
+/// The clicks before this one were meant for something else.
+fn repeated(response: &Response) -> bool {
+    response.double_clicked() || response.triple_clicked()
 }
 
 /// What the person does with the buttons of a question.
@@ -253,10 +280,8 @@ pub(super) fn buttons(
         if let Some((word, ready)) = accept {
             let label = RichText::new(word).color(p.danger);
             let accept = ui.add_enabled(ready, Button::new(label));
-            // The clicks before this one were meant for something else.
-            let repeated = accept.double_clicked() || accept.triple_clicked();
             accepts = match click(&accept, Control::Accept) {
-                Click::Own if repeated => Click::No,
+                Click::Own if repeated(&accept) => Click::No,
                 click => click,
             };
         }

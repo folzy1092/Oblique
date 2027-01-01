@@ -701,7 +701,8 @@ fn signing_out_revokes_the_permission_and_says_what_is_unknown() {
     // The worker is idle and never told to connect.
     network::attach_idle_worker(&mut lab);
     lab.app.go(Page::SignOut);
-    lab.click("Завершить этот сеанс");
+    lab.draw(vec![]);
+    click(&mut lab, "Завершить этот сеанс");
     assert_eq!(ticket.strong_count(), 0);
     let m = &lab.app.model;
     assert!(m.new_group.chosen().is_empty() && m.new_group.title.is_empty());

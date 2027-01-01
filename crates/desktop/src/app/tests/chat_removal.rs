@@ -335,6 +335,58 @@ fn a_click_on_cancel_neither_ends_the_session_nor_drops_the_changes() {
     lab.app.local.take().unwrap().finish();
 }
 
+/// What ends everything can appear right where the last click was, and the rest
+/// of a double or triple click would go there.
+#[test]
+fn a_double_click_neither_ends_the_session_nor_drops_the_changes() {
+    let click = |lab: &mut Lab, pos: Pos2| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        lab.draw(vec![Event::PointerMoved(pos), button(true)]);
+        lab.draw(vec![button(false)]);
+        lab.draw(vec![]);
+    };
+    // The first one comes too late for a double click. The others come when the
+    // button can be pressed already, and are still a part of the first.
+    let more = |lab: &mut Lab, pos: Pos2| {
+        for pause in [0.35, 0.1, 0.1] {
+            wait(lab, pause);
+            click(lab, pos);
+        }
+    };
+    const LEAVE: &str = "Завершить этот сеанс";
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = sent(&temp).0;
+    network::attach_idle_worker(&mut lab);
+    lab.app.model.removal = None;
+    lab.app.go(Page::SignOut);
+    let pos = place(&mut lab, LEAVE);
+    // A page which has been left begins anew.
+    lab.app.go(Page::Settings);
+    lab.draw(vec![]);
+    lab.app.go(Page::SignOut);
+    lab.draw(vec![]);
+    more(&mut lab, pos);
+    assert!(lab.app.page == Page::SignOut);
+    press(&mut lab, LEAVE);
+    assert!(lab.app.page == Page::Chats);
+    lab.app.client.take().unwrap().shutdown().unwrap();
+
+    lab.app.shield = Some(AfterSave::Close);
+    let pos = place(&mut lab, "Закрыть без сохранения…") + vec2(0., 9.5);
+    click(&mut lab, pos);
+    assert!(lab.app.confirm_exit);
+    more(&mut lab, pos);
+    assert!(lab.app.confirm_exit && !lab.app.joining);
+    press(&mut lab, "Подтверждаю выход без сохранения");
+    assert!(lab.app.joining);
+    lab.app.local.take().unwrap().finish();
+}
+
 #[test]
 fn a_pointer_which_has_left_after_a_click_does_not_close_the_question() {
     const DELETE: &str = "Удалить у себя";
