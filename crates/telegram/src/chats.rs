@@ -2,6 +2,7 @@
 //! the session cache. Counts, names and peer references come from Telegram.
 use std::collections::HashMap;
 use std::sync::Arc;
+use zeroize::Zeroize;
 
 use grammers_client::tl::{self, enums as e, functions as f, types as t};
 use grammers_session::Session;
@@ -16,7 +17,7 @@ use crate::folder_projection::{DialogMetadata, Kind};
 use crate::outbox::Intent;
 use crate::session::{channel_id, chat_id};
 use crate::wire::Wire;
-use crate::{Answered, Dialog, Failure, GroupInfo, Marks, Message, MessageId, PeerId};
+use crate::{Answered, Dialog, Failure, GroupInfo, Marks, Message, MessageId, PeerId, VaultError};
 
 pub(crate) const PAGE: i32 = 50;
 /// A page which nobody waits for.
@@ -268,21 +269,28 @@ pub(crate) async fn cache(
     users: &[e::User],
     chats: &[e::Chat],
 ) -> Result<(), Failure> {
-    wire.session.cache_peers(peer_infos(users, chats)?).await?;
+    let peers = peer_infos(users, chats)?;
+    // Impossible people are a fault of this answer. The stored session is
+    // still good, so the connection can go on.
+    match wire.session.validate_peers(&peers) {
+        Err(VaultError::Corrupt) => return Err(Failure::Unsupported),
+        result => result?,
+    }
+    wire.session.cache_peers(peers).await?;
     wire.faces.learn(users, chats);
     wire.signed.learn(chats);
     Ok(())
 }
 
-struct Identity {
-    title: String,
-    group: Option<Arc<GroupInfo>>,
+pub(crate) struct Identity {
+    pub title: String,
+    pub group: Option<Arc<GroupInfo>>,
     kind: Kind,
     /// Own messages need nobody who reads them.
     seen: bool,
 }
 
-fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
+pub(crate) fn names(users: Vec<e::User>, chats: Vec<e::Chat>) -> HashMap<PeerId, Identity> {
     let mut result: HashMap<PeerId, Identity> = HashMap::with_capacity(users.len() + chats.len());
     for user in users {
         if let e::User::User(user) = user {
@@ -888,15 +896,25 @@ pub(crate) async fn answered(
     // A single old service line does not say whether the chat may be copied now,
     // so `wire.sharing` does not hear of it.
     messages.retain(|raw| row_key(raw).0.is_some_and(|p| peer_id(p) == Ok(peer)));
-    impose_known(&mut messages, known);
-    let mut found = HashMap::with_capacity(messages.len());
-    for raw in messages {
-        if let Some(row) = content::row(raw, None, names, owner)? {
-            found.insert(row.id, row.answered());
-        }
-    }
+    let rows = rows(messages, names, known, owner)?;
+    let mut found: HashMap<_, _> = rows.iter().map(|row| (row.id, row.answered())).collect();
     let answers = ids.iter().map(|id| (*id, found.remove(id))).collect();
     Ok((answers, chats))
+}
+
+/// Rows for reading only, of messages which stand in no open history.
+pub(crate) fn rows(
+    mut messages: Vec<e::Message>,
+    names: &Names,
+    known: &PrivateRestrictions,
+    owner: i64,
+) -> Result<Vec<Message>, Failure> {
+    impose_known(&mut messages, known);
+    let mut rows = Vec::with_capacity(messages.len());
+    for raw in messages {
+        rows.extend(content::row(raw, None, names, owner)?);
+    }
+    Ok(rows)
 }
 
 pub(crate) async fn read(wire: &Wire, peer: PeerId, through: MessageId) -> Result<(), Failure> {
@@ -957,44 +975,67 @@ fn reply(id: MessageId) -> e::InputReplyTo {
     .into()
 }
 
+// A pending RPC owns the outgoing body and perhaps a third-party quote.
+// Clear both on success, error or cancellation of the future.
+struct SendRequest(f::messages::SendMessage);
+impl Drop for SendRequest {
+    fn drop(&mut self) {
+        self.0.message.zeroize();
+        if let Some(e::InputReplyTo::Message(reply)) = &mut self.0.reply_to
+            && let Some(text) = &mut reply.quote_text
+        {
+            text.zeroize();
+        }
+    }
+}
+
 /// Returns the confirmed ID, and the date and author if the reply has them.
 pub(crate) async fn send(
     wire: &Wire,
     item: &Intent,
     names: &mut crate::authors::Names,
+    prepared: Option<crate::quote_reply_state::submit::Prepared>,
 ) -> Result<(MessageId, Option<Sent>), Failure> {
-    let reference = resolve(wire, item.peer).await?;
+    let (reference, reply_to) = match (item.quote_guard, prepared) {
+        (None, None) => (resolve(wire, item.peer).await?, item.reply_to.map(reply)),
+        (Some(guard), Some(prepared)) => {
+            let id = item.reply_to.ok_or(Failure::Changed)?;
+            let (reference, quote) = prepared.into_reply(item.peer, id, guard)?;
+            (reference, Some(quote))
+        }
+        _ => return Err(Failure::Changed), // never silently downgrade a quote
+    };
     // The intent may have waited for a connection, a UI slot or an explicit retry.
     item.options.check_schedule()?;
-    let response = wire
-        .invoke(&f::messages::SendMessage {
-            no_webpage: item.options.no_webpage,
-            silent: item.options.silent,
-            background: false,
-            clear_draft: false,
-            noforwards: false,
-            update_stickersets_order: false,
-            invert_media: false,
-            allow_paid_floodskip: false,
-            peer: reference.into(),
-            reply_to: item.reply_to.map(reply),
-            // Telegram drops the outer space and counts the places of the links
-            // in what is left. The transport repeats a short answer with the
-            // text of this request. As in MawGram, apiwrap.cpp.
-            message: item.text.trim().to_owned(),
-            random_id: item.random_id,
-            reply_markup: None,
-            entities: None,
-            schedule_date: item.options.schedule_date,
-            schedule_repeat_period: None,
-            send_as: None,
-            quick_reply_shortcut: None,
-            effect: None,
-            allow_paid_stars: None,
-            suggested_post: None,
-            rich_message: None,
-        })
-        .await?;
+    let request = SendRequest(f::messages::SendMessage {
+        no_webpage: item.options.no_webpage,
+        silent: item.options.silent,
+        background: false,
+        clear_draft: false,
+        noforwards: false,
+        update_stickersets_order: false,
+        invert_media: false,
+        allow_paid_floodskip: false,
+        peer: reference.into(),
+        reply_to,
+        // Telegram drops the outer space and counts the places of the links
+        // in what is left. The transport repeats a short answer with the
+        // text of this request. As in MawGram, apiwrap.cpp.
+        message: item.text.trim().to_owned(),
+        random_id: item.random_id,
+        reply_markup: None,
+        entities: None,
+        schedule_date: item.options.schedule_date,
+        schedule_repeat_period: None,
+        send_as: None,
+        quick_reply_shortcut: None,
+        effect: None,
+        allow_paid_stars: None,
+        suggested_post: None,
+        rich_message: None,
+    });
+    let response = wire.invoke(&request.0).await?;
+    drop(request);
     let id = acknowledgement(&response, item.random_id)?;
     // The server has accepted the message. Nothing below may turn that into
     // a failure, which would leave the intent waiting for another attempt.

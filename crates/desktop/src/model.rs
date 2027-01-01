@@ -16,6 +16,7 @@ mod deleted;
 pub(crate) mod dialog_order;
 mod find;
 pub(crate) mod folders;
+pub(crate) mod global_search;
 pub(crate) mod held;
 pub(crate) use find::Find;
 #[cfg(test)]
@@ -366,6 +367,10 @@ pub(crate) fn unread_label(dialog: &Dialog, disable_rounding: bool) -> Option<St
 impl DialogFilter {
     fn includes(self, dialog: &Dialog) -> bool {
         use oblique_telegram::{GroupInfo, GroupKind};
+        // The list has the supergroup. A found message opens the old group.
+        if matches!(dialog.group.as_deref(), Some(GroupInfo::Migrated)) {
+            return false;
+        }
         match self {
             Self::All => true,
             Self::Unread => has_unread(dialog),
@@ -481,8 +486,9 @@ pub struct Model {
     pub new_group: new_group::NewGroup,
     pub new_channel: new_channel::NewChannel,
     pub invite: invite::Invite,
-    pub(crate) global_search: crate::chats::global_search::Search,
+    pub(crate) global_search: global_search::Search,
     pub(crate) pinned_bars: crate::chats::pinned_bar::Bars,
+    pub(crate) text_selection: crate::chats::text_selection::State,
     pub filter: String,
     filter_lower: String,
     dialog_filter: DialogFilter,
@@ -497,6 +503,8 @@ pub struct Model {
     pub primary: Option<PeerId>,
     pub secondary: Option<PeerId>,
     pub split_pick: bool,
+    /// The last frame had room for the second chat beside the first.
+    pub(crate) split_fits: bool,
     pub drafts: Drafts,
     pub guard: crate::paste_guard::Guard,
     /// The person sends with Enter alone. The settings decide in every frame.
@@ -519,6 +527,8 @@ pub struct Model {
     pub(crate) take_focus: Option<PeerId>,
     /// It has got the focus from there, and nobody has written in it yet.
     pub(crate) lent_focus: Option<PeerId>,
+    /// The next frame puts the cursor into the field above the list.
+    pub(crate) find_chat: bool,
     pairs: paired_drafts::Pairs,
     pub send_requested: HashMap<PeerId, Sending>,
     draft_versions: HashMap<PeerId, oblique_store::DraftVersion>,
@@ -589,6 +599,7 @@ impl Model {
             invite: Default::default(),
             global_search: Default::default(),
             pinned_bars: Default::default(),
+            text_selection: Default::default(),
             filter: String::new(),
             filter_lower: String::new(),
             dialog_filter: DialogFilter::All,
@@ -602,6 +613,7 @@ impl Model {
             primary: None,
             secondary: None,
             split_pick: false,
+            split_fits: false,
             drafts: Drafts::default(),
             enter_sends: false,
             guard: Default::default(),
@@ -621,6 +633,7 @@ impl Model {
             next_sends: Default::default(),
             take_focus: None,
             lent_focus: None,
+            find_chat: false,
             pairs: Default::default(),
             send_requested: HashMap::new(),
             draft_versions: HashMap::new(),
@@ -737,6 +750,8 @@ impl Model {
     pub fn select_folder(&mut self, archived: bool) {
         self.folders.book.choose_standard(self.scope);
         self.resume.cancel();
+        // The results stand in place of the list which is wanted now.
+        self.global_search.close();
         self.dialog_anchor = None;
         self.archived = archived;
         self.refilter();
@@ -916,6 +931,10 @@ impl Model {
         peer: PeerId,
         info: std::sync::Arc<oblique_telegram::GroupInfo>,
     ) -> Option<usize> {
+        if info.lost(peer) {
+            // A found chat need not be in the list.
+            self.global_search.forget(peer);
+        }
         if !crate::chats::pinned_bar::allowed_group(&info) {
             crate::chats::pinned_bar::invalidate(self, Some(peer));
         }
@@ -1057,6 +1076,7 @@ impl Model {
         self.shared_history_cancel();
         self.folders.hold(&self.dialogs[index]);
         self.resume.cancel();
+        self.global_search.leave(peer);
         if self.split_pick && self.primary.is_some() && self.primary != Some(peer) {
             self.secondary = Some(peer);
         } else {
@@ -1313,6 +1333,11 @@ impl Model {
         }
     }
 
+    /// Telegram's authoritative own peer for direct quote eligibility.
+    pub(crate) fn owner_peer(&self) -> Option<PeerId> {
+        self.notify_defaults.owner
+    }
+
     pub fn request_send(&mut self, peer: PeerId) {
         self.begin_send(peer, false);
     }
@@ -1322,6 +1347,21 @@ impl Model {
     }
 
     fn begin_send(&mut self, peer: PeerId, force_silent: bool) {
+        if self.text_selection.blocked(peer) {
+            self.warn(
+                "Цитата отменена или ещё проверяется. Выберите цитату заново либо отмените её.",
+            );
+            return;
+        }
+        let quoting = self.text_selection.has_pending(peer);
+        if quoting
+            && (self.send_options(peer).schedule_date.is_some()
+                || self.send_requested.contains_key(&peer)
+                || self.pair_is_being_saved(peer))
+        {
+            self.warn("Для цитаты отключите отложенную отправку и дождитесь сохранения предыдущего сообщения.");
+            return;
+        }
         self.refuse_send(peer);
         if self.offline().is_some()
             || self.group_unavailable(peer)
@@ -1333,7 +1373,7 @@ impl Model {
         {
             return;
         }
-        if self.send_later(peer, force_silent)
+        if (!quoting && self.send_later(peer, force_silent))
             || !self.pair_allows_send(peer)
             || !self.check_restored_send(peer)
         {
@@ -1355,6 +1395,12 @@ impl Model {
         }
     }
     fn enqueue_send(&mut self, peer: PeerId, force_silent: bool) {
+        if self.text_selection.blocked(peer) {
+            self.warn(
+                "Цитата отменена или ещё проверяется. Выберите цитату заново либо отмените её.",
+            );
+            return;
+        }
         // The message would open the chat again right after its deletion.
         if self.removing(peer) {
             self.warn("Дождитесь ответа о чате, прежде чем писать в него.");
@@ -1370,16 +1416,44 @@ impl Model {
             silent: force_silent || selected.silent,
             ..selected
         };
+        let request = self.next_request + 1;
+        let quote = if self.text_selection.has_pending(peer) {
+            if options.schedule_date.is_some() || self.send_requested.contains_key(&peer) {
+                self.warn(
+                    "Для цитаты отключите отложенную отправку и дождитесь предыдущего сообщения.",
+                );
+                return;
+            }
+            let mut state = std::mem::take(&mut self.text_selection);
+            let prepared = state.prepare(self, peer, request);
+            if prepared.is_err() {
+                state.invalidate_pending(peer);
+            }
+            self.text_selection = state;
+            match prepared {
+                Ok(quote) => Some(quote),
+                Err(error) => {
+                    self.network_error(error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let text = self.composer(peer).to_owned();
         self.next_sends.forget(peer);
         self.made_up(peer);
-        self.next_request += 1;
-        let request = self.next_request;
-        let reply_to = self.replies.get(&peer).copied();
+        self.next_request = request;
+        // An unsuccessful quote must never restore a normal reply target.
+        let reply_to = if quote.is_some() {
+            None
+        } else {
+            self.replies.get(&peer).copied()
+        };
         // A volatile edit can cover an unrelated safe draft. Only a
         // persistent submission can retire a durable draft and its cursor.
         let persistent = !self.guard.transient(peer);
-        if selected != SendOptions::default() || reply_to.is_some() {
+        if selected != SendOptions::default() || reply_to.is_some() || quote.is_some() {
             self.cover_choices(peer);
         }
         let draft = persistent.then(|| {
@@ -1396,7 +1470,7 @@ impl Model {
                 request,
                 text: text.clone(),
                 reply: reply_to,
-                was_reply: reply_to.is_some(),
+                was_reply: reply_to.is_some() || quote.is_some(),
                 restored_reply: self.reconnect.take_review(peer),
                 preedit: Default::default(),
                 replaced: false,
@@ -1407,13 +1481,25 @@ impl Model {
         // handoff. From this point on the editor owns a new composition.
         self.replies.remove(&peer);
         self.send_options.remove(&peer);
-        self.commands.push(Command::Send {
-            options,
-            request,
-            peer,
-            text,
-            reply_to,
-            draft,
+        self.commands.push(match quote {
+            Some(quote) => Command::SendQuote {
+                scope: self.scope,
+                options,
+                request,
+                peer,
+                text,
+                quote: quote.quote,
+                ticket: quote.ticket,
+                draft,
+            },
+            None => Command::Send {
+                options,
+                request,
+                peer,
+                text,
+                reply_to,
+                draft,
+            },
         });
     }
     pub(crate) fn awaiting_submission(&self, peer: PeerId) -> bool {
@@ -1590,6 +1676,12 @@ impl Model {
             {
                 return;
             }
+            if !self
+                .text_selection
+                .staged(peer, request, random_id, reply_to)
+            {
+                return;
+            }
             if submitted.persistent {
                 if self.drafts.get(&peer.0) == Some(&text) {
                     self.retire_sent_draft(peer);
@@ -1711,6 +1803,7 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        self.text_selection.before_event(&event);
         self.folders.recount();
         crate::chats::forum_topics::before_event(self, &event);
         let recovered = matches!(&event, Event::RecoveredMessage(_));
@@ -1744,6 +1837,7 @@ impl Model {
             }
             _ => (),
         }
+        self.global_search.follow(&event);
         match event {
             Event::PollViewed { request, result } => {
                 crate::chats::poll::finished(self, request, result)
@@ -1759,7 +1853,7 @@ impl Model {
                     self.forget_account_facts();
                 }
                 if auth != Auth::Authorized {
-                    let _ = self.global_search.close();
+                    self.global_search.close();
                     let _ = self.pinned_bars.close_all();
                     self.sync_delayed = false;
                     self.muting.clear();
@@ -1807,6 +1901,7 @@ impl Model {
                 self.set_auth(auth);
                 self.qr = None;
                 if auth == Auth::Authorized {
+                    self.loads.connected();
                     self.folders.book.activate(self.scope);
                     if returns {
                         self.renew_list();
@@ -1980,14 +2075,17 @@ impl Model {
             }
             | Event::Answered {
                 result: Err(error), ..
-            } if self.auth == Auth::Offline
-                && matches!(
-                    error,
-                    Failure::Revoked
-                        | Failure::ConflictingSession
-                        | Failure::Credentials
-                        | Failure::Vault(_)
-                ) =>
+            }
+            | Event::SearchFailed { error, .. }
+            | Event::GlobalSearchFailed { error, .. }
+                if self.auth == Auth::Offline
+                    && matches!(
+                        error,
+                        Failure::Revoked
+                            | Failure::ConflictingSession
+                            | Failure::Credentials
+                            | Failure::Vault(_)
+                    ) =>
             {
                 self.network_error(error)
             }
@@ -2007,13 +2105,6 @@ impl Model {
                     if closed {
                         self.closed_sharing.insert(peer);
                         crate::chats::pinned_bar::invalidate(self, Some(peer));
-                        if let Some(cancel) = self.global_search.revoke_peer(scope, peer) {
-                            crate::chats::global_search::dispatch(
-                                self,
-                                crate::streamer::Streamer::default(),
-                                cancel,
-                            );
-                        }
                     } else {
                         self.closed_sharing.remove(&peer);
                     }
@@ -2206,10 +2297,8 @@ impl Model {
                 if self.folders.custom(self.scope) || refilter {
                     self.refilter_after_event();
                 }
-                crate::chats::global_search::revalidate_model(self);
             }
             Event::HistoryReset { peer } => {
-                crate::chats::global_search::cancel(self);
                 crate::chats::pinned_bar::invalidate(self, peer);
                 if let Some(peer) = peer {
                     self.want_chat(peer, None);
@@ -2254,7 +2343,8 @@ impl Model {
                         t.note_answered(id, Err(answered::Gone::Missing));
                     }
                     self.renew_preview(peer);
-                    if missing.is_some() {
+                    if let Some(id) = missing {
+                        self.global_search.deleted(Some(peer), &[id]);
                         self.say(answered::GONE);
                     }
                 }
@@ -2265,26 +2355,15 @@ impl Model {
                 error,
             } => self.find_failed(peer, request, error),
             Event::GlobalSearch {
-                scope,
-                search,
+                redactions,
                 request,
-                status,
-                hits,
-            } => {
-                crate::chats::global_search::worker_snapshot(
-                    self, scope, search, request, status, &hits,
-                );
-            }
-            Event::GlobalSearchFailed {
-                scope,
-                search,
-                request,
-                error,
-                retryable,
-            } => {
-                crate::chats::global_search::worker_failed(
-                    self, scope, search, request, error, retryable,
-                );
+                rows,
+                end,
+                hidden,
+                count,
+            } => self.found_everywhere(request, rows, redactions, end, hidden, count),
+            Event::GlobalSearchFailed { request, error } => {
+                self.everywhere_failed(request, error);
             }
             Event::Pins {
                 scope,
@@ -2425,7 +2504,6 @@ impl Model {
                     self.dialogs[i].pinned = false;
                     self.reorder();
                 }
-                crate::chats::global_search::revalidate_model(self);
             }
             Event::MessageLink { request, result } => {
                 crate::chats::message_link::finished(self, request, result)

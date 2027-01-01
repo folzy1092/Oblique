@@ -103,12 +103,11 @@ fn commands(lab: &mut Lab) -> Vec<Command> {
             request,
             around: id,
         },
-        Command::StartGlobalSearch {
-            scope,
-            search: 1,
+        Command::GlobalSearch {
             request,
             query: "чай".into(),
-            include_archive: false,
+            after: None,
+            archive: false,
             ticket: weak(),
         },
         Command::OpenPoll {

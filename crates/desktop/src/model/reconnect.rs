@@ -68,7 +68,12 @@ impl Model {
             return None;
         }
         match self.current_review(peer)? {
-            Review::Reply if self.replies.contains_key(&peer) => None,
+            Review::Reply
+                if self.replies.contains_key(&peer)
+                    || self.text_selection.has_current_quote(self, peer) =>
+            {
+                None
+            }
             Review::Reply => Some(("Ответ не выбран", "Продолжить без ответа")),
             Review::Options => Some(("Проверьте параметры отправки", "Проверено")),
         }
@@ -170,6 +175,9 @@ impl Model {
         let warning = match review {
             Review::Options => "Проверьте параметры черновика и подтвердите выбор.",
             Review::Reply => {
+                if self.text_selection.has_current_quote(self, peer) {
+                    return true;
+                }
                 if let Some(id) = self.replies.get(&peer) {
                     // Whatever the strip above the field can show, once this
                     // connection has told it.
@@ -600,5 +608,20 @@ mod tests {
                 })
             ));
         }
+    }
+    #[test]
+    fn current_explicit_quote_resolves_missing_reply_review_not_options() {
+        let (mut m, peer, _) = crate::chats::text_selection::tests::staged_quote_model();
+        m.reconnect.require_reply(peer);
+        assert!(m.draft_review(peer).is_none());
+        assert!(m.check_restored_send(peer));
+        m.reconnect.require_options(peer);
+        assert!(m.draft_review(peer).is_some());
+        assert!(!m.check_restored_send(peer));
+        m.reconnect.take_review(peer);
+        m.reconnect.require_reply(peer);
+        m.text_selection.revoke();
+        assert!(m.draft_review(peer).is_some());
+        assert!(!m.check_restored_send(peer));
     }
 }

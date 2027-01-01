@@ -207,14 +207,14 @@ layer	kind	symbol	id	consumer
 233	type	auth.codeTypeMissedCall	d61ad6ee	binding only
 233	type	auth.codeTypeSms	72a3158c	binding only
 233	rpc	auth.dropTempAuthKeys	8e48a188	binding only
-233	rpc	auth.exportAuthorization	e5bfffcd	binding only
+233	rpc	auth.exportAuthorization	e5bfffcd	guest.rs
 233	rpc	auth.exportLoginToken	b7e085fe	auth.rs
-233	type	auth.exportedAuthorization	b434e2b8	binding only
+233	type	auth.exportedAuthorization	b434e2b8	guest.rs
 233	rpc	auth.finishFirebasePnvLogin	2c85094c	binding only
 233	rpc	auth.finishPasskeyLogin	9857ad07	binding only
 233	type	auth.firebasePnvIntent	df5ac00c	binding only
 233	rpc	auth.firebasePnvSignUp	783f6b56	binding only
-233	rpc	auth.importAuthorization	a57a7dad	binding only
+233	rpc	auth.importAuthorization	a57a7dad	guest.rs
 233	rpc	auth.importBotAuthorization	67a3ff2c	binding only
 233	rpc	auth.importLoginToken	95ac5ce4	auth.rs
 233	rpc	auth.importWebTokenAuthorization	2db873a9	binding only
@@ -1521,7 +1521,7 @@ layer	kind	symbol	id	consumer
 233	type	messages.searchCounter	e844ebff	binding only
 233	rpc	messages.searchCustomEmoji	2c11c0d7	binding only
 233	rpc	messages.searchEmojiStickerSets	92b4494c	binding only
-233	rpc	messages.searchGlobal	6126a43c	binding only
+233	rpc	messages.searchGlobal	6126a43c	global_search.rs
 233	type	messages.searchResultsCalendar	147ee23c	binding only
 233	type	messages.searchResultsPositions	53b22baf	binding only
 233	rpc	messages.searchSentMedia	107e31a0	binding only

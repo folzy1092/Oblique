@@ -211,6 +211,7 @@ impl Model {
             self.marking.remove(&peer);
             self.muting.remove(&peer);
             self.forget_found(peer);
+            self.global_search.forget(peer);
         }
         self.timeline_order.retain(|peer| !gone.contains(peer));
         self.details.take_if(|(peer, _)| gone.contains(peer));

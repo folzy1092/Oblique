@@ -513,7 +513,7 @@ async fn room(
 }
 
 /// Until the details are closed. A weak pointer wakes nobody by itself.
-async fn closed(ticket: &Weak<()>) {
+pub(crate) async fn closed(ticket: &Weak<()>) {
     while ticket.strong_count() > 0 {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

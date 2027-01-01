@@ -136,23 +136,18 @@ impl Connected<'_> {
         }
     }
 
-    pub(super) fn invalidate_pin_search_authority(&mut self, peer: PeerId) {
-        // Retain fences only for peers still present in the existing sharing
-        // or group authority caches. This cannot grow with arbitrary failed IDs.
-        let sharing = &self.account.sharing;
-        let groups = &self.groups;
-        self.pin_search_denied
-            .retain(|p| sharing.has_peer_entry(*p) || groups.get(*p).is_some());
-        if sharing.has_peer_entry(peer) || groups.get(peer).is_some() {
-            self.pin_search_denied.insert(peer);
-        }
-        sharing.invalidate_search_peer(peer);
+    /// Updates which have not run yet could change what may be shown.
+    pub(super) fn search_sync_uncertain(&self) -> bool {
+        self.recovery.search_uncertain()
+            || self.boxes.get_difference().is_some()
+            || self.boxes.get_channel_difference().is_some()
     }
 
     pub(super) async fn pins_sync_barrier(&mut self) -> Result<(), Failure> {
         if !self.search_sync_uncertain() {
             return Ok(());
         }
+        self.account.sharing.invalidate_search_freshness();
         // Never keep positive content across an unresolved update gap. Keep
         // the weak panel's existing intent for at most one fresh revalidation.
         for i in 0..self.pins.len() {
@@ -380,9 +375,8 @@ impl Connected<'_> {
             &result,
             Err(Failure::Denied | Failure::UnknownPeer | Failure::Changed | Failure::Revoked)
         ) {
-            self.invalidate_pin_search_authority(peer);
+            self.account.sharing.invalidate_search_peer(peer);
             self.pins_reset(Some(peer)).await?;
-            self.global_search_revoke_peer(peer).await?;
         }
 
         // Reserve space first, then yield and revalidate without another await
@@ -434,10 +428,6 @@ impl Connected<'_> {
                     Failure::Stale
                 });
             }
-        }
-        // Only a new, fully authorized pin proof clears this peer's fence.
-        if current && result.is_ok() {
-            self.pin_search_denied.remove(&peer);
         }
         let positive_lease = active.lease.strong_count() != 0;
         if positive_lease {

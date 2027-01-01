@@ -189,6 +189,8 @@ impl Model {
                 }
             }
         }
+        let found = self.global_search.expired(date);
+        gone.extend(found.map(|(peer, id)| (peer, vec![id])));
         if !gone.is_empty() {
             self.stale_passes = 2;
         }
@@ -198,19 +200,25 @@ impl Model {
         }
         let waiting = self.folders.plan.expire(date);
         let next = self.timelines.values().map(|t| t.next_expiry);
-        let next = next.fold(sooner(self.next_expiry, waiting), sooner)?;
+        let found = self.global_search.next_expiry();
+        let next = next
+            .chain([found, waiting])
+            .fold(self.next_expiry, sooner)?;
         let next = Duration::from_secs(next.try_into().unwrap_or(0));
         Some(next.saturating_sub(now))
+    }
+
+    /// The group has become a supergroup, which is another chat.
+    pub(crate) fn moved(&self, peer: PeerId) -> bool {
+        self.dialog(peer)
+            .is_some_and(|d| matches!(d.group.as_deref(), Some(GroupInfo::Migrated)))
     }
 
     /// Whether a new message adds to the number of its chat. Own notes are read
     /// at once, and nobody reads a group that has become a supergroup.
     pub(super) fn adds_unread(&self, row: &Message) -> bool {
-        let moved = self
-            .dialog(row.peer)
-            .is_some_and(|d| matches!(d.group.as_deref(), Some(GroupInfo::Migrated)));
         let notes = self.notify_defaults.owner == Some(row.peer);
-        row.counts() && !moved && (!notes || row.extra.scheduled)
+        row.counts() && !self.moved(row.peer) && (!notes || row.extra.scheduled)
     }
 }
 

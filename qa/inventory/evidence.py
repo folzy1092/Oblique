@@ -139,6 +139,8 @@ def progress(features, project):
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.contacts.resolveUsername", "crates/telegram/src/people_search.rs",
            "one exact name on request, people and bots can be opened, scripted replies, no live acceptance")
+    record("RPC.api.messages.searchGlobal", "crates/telegram/src/global_search.rs",
+           "messages of all chats in pages of 50 with titles and authors, denial, a demanded wait, cancellation and retry on scripted replies, no live acceptance")
     record("RPC.api.contacts.addContact RPC.api.contacts.deleteContacts",
            "crates/telegram/src/contact_edit.rs",
            "one confirmed person at a time, no note or phone number, scripted replies, no live acceptance")
@@ -160,8 +162,8 @@ def progress(features, project):
            "one request for one press, checked before the clipboard, no threads or comments, scripted replies only")
     record("RPC.api.upload.getFile", "crates/telegram/src/documents.rs",
            "explicit UTF-8 saves or PNG and JPEG previews up to 256 KiB, no CDN or resume, "
-           "photographs and small pictures of chats on the screen from the home data centre in "
-           "crates/telegram/src/picture/lane.rs")
+           "photographs and small pictures of chats on the screen from any known data centre in "
+           "crates/telegram/src/picture/lane.rs, scripted replies, no live acceptance")
     record("RPC.api.users.getFullUser", "crates/telegram/src/documents.rs",
            "direct chat protection checks for documents, message snapshots and forwarding, contact changes, synthetic replies, "
            "read-only details of the open chat in crates/telegram/src/profile.rs")
@@ -170,7 +172,11 @@ def progress(features, project):
            "no live acceptance")
     record("RPC.api.updates.getDifference RPC.api.updates.getChannelDifference",
            "crates/telegram/src/account.rs", "gap recovery requests, live synchronization unverified")
-    record("RPC.api.auth.logOut", "crates/telegram/src/account.rs", "explicit logout, live verification pending")
+    record("RPC.api.auth.logOut", "crates/telegram/src/account.rs",
+           "explicit logout, also in the other data centres where pictures were loaded, live verification pending")
+    record("RPC.api.auth.exportAuthorization RPC.api.auth.importAuthorization", "crates/telegram/src/guest.rs",
+           "one signed-in connection to each data centre which keeps a picture on the screen, at most three imports "
+           "a day in each, never an authorization of MawGram, scripted replies, no live acceptance")
     record("RPC.api.account.getPassword RPC.api.auth.checkPassword", "crates/telegram/src/wire.rs",
            "delegated sign-in flow, no live account verification")
     record("MOD.maw_presets_store", "crates/migration/src/lib.rs", "local explicit-only import and reviewed undo")

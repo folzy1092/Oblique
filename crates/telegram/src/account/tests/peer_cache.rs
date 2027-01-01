@@ -347,6 +347,47 @@ async fn overflow_dialogs_remain_resolvable_and_pending_survives_reopen_until_ab
     assert_eq!(c.auth, Auth::Authorized);
 }
 
+/// The stored session is still good, so the connection goes on.
+#[tokio::test]
+async fn impossible_people_in_a_history_are_only_a_fault_of_its_answer() {
+    let page = |users, chats| {
+        let mut row = text(9);
+        row.peer_id = t::PeerUser { user_id: 6 }.into();
+        let page = t::messages::Messages {
+            messages: vec![row.into()],
+            topics: vec![],
+            chats,
+            users,
+        };
+        let page = e::messages::Messages::Messages(page).to_bytes();
+        (f::messages::GetHistory::CONSTRUCTOR_ID, Ok(page))
+    };
+    let own = || vec![user(5, true), user(6, false)];
+    let mut twice = own();
+    twice.push(user(7, true));
+    let bad = t::ChatForbidden {
+        id: i64::MIN,
+        title: String::new(),
+    };
+    let script = vec![
+        page(twice, vec![]),
+        page(own(), vec![bad.into()]),
+        page(own(), vec![]),
+    ];
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(script)).await;
+    let refused = Err(Failure::Unsupported);
+    for result in [refused, refused, Ok(())] {
+        let history = Command::History {
+            request: 1,
+            peer: PeerId(6),
+            before: None,
+        };
+        assert_eq!(c.command(history).await, result);
+    }
+    assert_eq!(c.wire.session.owner().unwrap(), Some(5));
+}
+
 #[tokio::test]
 async fn invalid_or_empty_pages_cannot_reserve_peers_or_replace_the_owner() {
     let mut invalid = paging::slice(1..=1);

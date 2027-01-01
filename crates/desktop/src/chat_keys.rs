@@ -443,7 +443,12 @@ impl Navigation {
             }
         } else if split && self.pane_action == Some(Action::PickSecond) {
             m.split_pick = !m.split_pick;
-            ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, primary)));
+            if m.global_search.is_open() {
+                // The list and its rows are not there.
+                focus_search(ctx, m);
+            } else {
+                ctx.memory_mut(|mem| mem.request_focus(row_id(m.scope, primary)));
+            }
             ctx.request_repaint();
         } else if self.pane_action == Some(Action::Composer) && m.drafts_ready {
             let first_enabled = !m.group_unavailable(primary);
@@ -464,6 +469,9 @@ impl Navigation {
 
 pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
     let mut nav = Navigation::default();
+    if std::mem::take(&mut m.find_chat) {
+        focus_search(ctx, m);
+    }
     // Revocation removes the editor even when it had focus. Do not keep
     // an invisible search layer that consumes the next Escape.
     for peer in [m.primary, m.secondary].into_iter().flatten() {
@@ -491,9 +499,10 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
         .into_iter()
         .flatten()
         .find(|&peer| focused(composer_id(scope, peer)) || focused(search_id(scope, peer)));
-    let active = editor
-        .or_else(|| m.secondary.filter(|&peer| focused(row_id(scope, peer))))
-        .or(m.primary);
+    // A row of the list or a found message can have led to the second chat.
+    let found = m.global_search.led;
+    let led = |peer: &PeerId| found == Some(*peer) || focused(row_id(scope, *peer));
+    let active = editor.or(m.secondary.filter(led)).or(m.primary);
     match action {
         Action::Search => {
             if let Some(peer) = active {
@@ -501,12 +510,12 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
                     show_search(ctx, scope, peer, true);
                 }
             } else {
-                ctx.memory_mut(|mem| mem.request_focus(list));
+                focus_search(ctx, m);
             }
         }
         Action::List => {
             if !compact || m.primary.is_none() {
-                ctx.memory_mut(|mem| mem.request_focus(list));
+                focus_search(ctx, m);
             }
         }
         Action::Folder { archived } => {
@@ -517,7 +526,8 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
         }
         Action::Tab { next } => {
             // The tabs are on the screen only together with the list.
-            if m.details.is_none() && (!compact || m.primary.is_none()) {
+            let list = !m.global_search.is_open() && (!compact || m.primary.is_none());
+            if m.details.is_none() && list {
                 m.near_folder(next);
             }
         }
@@ -525,7 +535,12 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
             nav.pane_action = Some(action)
         }
         Action::Dismiss => {
-            if focused(list) {
+            use crate::chats::global_search::{dismiss, query_id, result_id};
+            let mut results = m.global_search.rows.iter();
+            let inside = focused(query_id()) || results.any(|row| focused(result_id(row.key)));
+            if m.global_search.is_open() && (m.primary.is_none() || inside) {
+                dismiss(m);
+            } else if focused(list) {
                 ctx.memory_mut(|mem| mem.surrender_focus(list));
             } else if let Some(peer) = editor
                 && focused(composer_id(scope, peer))
@@ -576,6 +591,15 @@ pub fn handle(ctx: &Context, m: &mut Model, compact: bool) -> Navigation {
         }
     }
     nav
+}
+
+/// The field above the list, or the one of the search which stands in its place.
+fn focus_search(ctx: &Context, m: &mut Model) {
+    if m.global_search.is_open() {
+        m.global_search.open();
+    } else {
+        ctx.memory_mut(|mem| mem.request_focus(list_id(m.scope)));
+    }
 }
 
 fn jump(m: &mut Model, action: Action, active: Option<PeerId>) -> Option<usize> {

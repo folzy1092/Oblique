@@ -28,6 +28,7 @@ ROUTES = {
     """,
     "documents.rs": "users.getFullUser upload.getFile",
     "forward.rs": "messages.forwardMessages",
+    "global_search.rs": "messages.searchGlobal",
     "message_link.rs": "channels.exportMessageLink",
     "mute.rs": "updateNotifySettings",
     "notify_defaults.rs": "account.getNotifySettings",
@@ -51,6 +52,7 @@ ROUTES = {
     "group_create.rs": "messages.createChat",
     "channel_create.rs": "channels.createChannel",
     "group_invite.rs": "messages.addChatUser channels.inviteToChannel",
+    "guest.rs": "auth.exportAuthorization auth.importAuthorization auth.exportedAuthorization",
     "actions.rs": """
         messages.getMessages channels.getMessages messages.editMessage
         messages.toggleDialogPin folders.editPeerFolders

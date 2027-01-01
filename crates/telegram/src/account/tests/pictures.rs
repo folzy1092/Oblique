@@ -15,7 +15,9 @@ const CHANNEL: PeerId = PeerId(-1_000_000_000_074);
 type Answer = (u64, Result<Vec<u8>, RpcFailure>);
 type Events = mpsc::Receiver<Event>;
 
+mod abroad;
 mod faces;
+mod sign_out;
 pub(super) mod slow;
 
 struct Window {
@@ -105,6 +107,16 @@ async fn start(
     answer: impl Fn(&[u8]) -> Answer + 'static,
     ui: impl AsyncFnOnce(&mut Window) + 'static,
 ) {
+    start_in(vault, Arc::new(crate::wire::Nowhere), answer, ui).await;
+}
+
+/// With other data centres than the one of the account.
+async fn start_in(
+    vault: &Arc<TestVault>,
+    centres: Arc<dyn crate::wire::Centres>,
+    answer: impl Fn(&[u8]) -> Answer + 'static,
+    ui: impl AsyncFnOnce(&mut Window) + 'static,
+) {
     let (a, events) = account(vault.clone());
     let c = prepared_fixture(&a, 5, scripted(vec![])).await;
     let channel = t::ChannelForbidden {
@@ -132,7 +144,7 @@ async fn start(
     let answer = Rc::new(answer);
     let worker = a.run_with_transport(commands, move |session, _, _| {
         let (answer, asked) = (answer.clone(), asked.clone());
-        Wire::fixture_slow(
+        Wire::fixture_far(
             session,
             Box::new(move |call| {
                 let (delay, reply) = match method(&call) {
@@ -156,6 +168,7 @@ async fn start(
                     reply
                 })
             }),
+            centres.clone(),
         )
     });
     let ui = async move {
@@ -410,7 +423,11 @@ async fn a_bad_answer_ends_this_picture_only() {
         ),
         (
             Err(RpcFailure::File(FileRefusal::Elsewhere)),
-            PictureFailure::Elsewhere,
+            PictureFailure::Elsewhere(900),
+        ),
+        (
+            Err(RpcFailure::File(FileRefusal::Invalid)),
+            PictureFailure::Gone,
         ),
     ];
     let count = answers.len() as i32;
@@ -433,16 +450,6 @@ async fn a_bad_answer_ends_this_picture_only() {
         assert!(w.picture().await.1.is_ok());
     };
     run(answer, ui).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn another_data_centre_is_never_asked() {
-    let ui = async |w: &mut Window| {
-        w.want(&[want_from(PeerId(6), 1, 4, 1000)]);
-        assert_eq!(w.picture().await.1.err(), Some(PictureFailure::Elsewhere));
-        assert!(w.asked.borrow().is_empty());
-    };
-    run(|_| panic!("a request"), ui).await;
 }
 
 #[tokio::test(start_paused = true)]

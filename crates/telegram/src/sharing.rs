@@ -140,12 +140,6 @@ impl Loaded {
                 .contains(&peer)
     }
 
-    /// Membership of the bounded policy cache, independent of freshness.
-    /// A history reset changes timestamps/current bits, not identity membership.
-    pub(crate) fn has_peer_entry(&self, peer: PeerId) -> bool {
-        self.known.borrow().contains_key(&peer.0)
-    }
-
     /// A fresh hard refusal concerns only this peer. Preserve the ordinary
     /// sharing state and ordering, but it no longer authorizes search hits.
     pub(crate) fn invalidate_search_peer(&self, peer: PeerId) {

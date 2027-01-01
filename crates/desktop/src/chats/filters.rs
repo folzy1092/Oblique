@@ -85,7 +85,10 @@ pub(super) fn search(ui: &mut Ui, m: &mut Model, p: Palette, search_id: egui::Id
         })
         .inner
         .on_hover_text("Фильтр загруженных чатов");
+    // The button can appear where "Закрыть" of the search has been pressed.
+    let toggle = super::question::pressed(&button).then_some(egui::SetOpenCommand::Toggle);
     let menu = Popup::menu(&button)
+        .open_memory(toggle)
         .align(RectAlign::BOTTOM_END)
         .width(174.)
         .accessible_name("Фильтр загруженных чатов")

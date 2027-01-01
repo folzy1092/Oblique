@@ -35,6 +35,8 @@ pub(crate) struct Plan {
     seldom: Option<Instant>,
     /// The chats of the request under way, and what the list says about them.
     sent: Vec<PeerId>,
+    /// It is for the only chat which a person has chosen among found messages.
+    chosen: bool,
     before: HashMap<PeerId, Asked>,
     search: Option<Search>,
     /// Chats which Telegram does not show to this account.
@@ -274,10 +276,35 @@ impl Plan {
     /// The answer about some chats. Returns those about which there is nothing
     /// more to learn.
     fn answered(&mut self, error: Option<Failure>, now: Instant) -> Vec<PeerId> {
-        use Failure::{Denied, Protocol, Server, Timeout, UnknownPeer};
+        use Failure::{Denied, Protocol, UnknownPeer};
         let sent = std::mem::take(&mut self.sent);
         let single = sent.len() == 1;
         let closed = single && matches!(error, Some(Denied | UnknownPeer | Protocol));
+        // The others need not wait because of what a person has chosen.
+        if error.is_none() || !self.chosen {
+            self.pace(&sent, error, closed, now);
+        }
+        if closed {
+            self.settled.insert(sent[0]);
+            self.postpone(sent[0], now);
+        } else if error.is_some() {
+            for peer in &sent {
+                if let Some(want) = self.wanted.get_mut(peer) {
+                    want.news = true;
+                }
+            }
+            return Vec::new();
+        }
+        if let Some(revisit) = &mut self.revisit {
+            revisit.tried.extend(&sent);
+        }
+        sent
+    }
+
+    /// How many chats the next request is about, and when it may follow.
+    fn pace(&mut self, sent: &[PeerId], error: Option<Failure>, closed: bool, now: Instant) {
+        use Failure::{Denied, Protocol, Server, Timeout, UnknownPeer};
+        let single = sent.len() == 1;
         if let Some(error) = error {
             let search = self.search.get_or_insert_default();
             match error {
@@ -286,7 +313,7 @@ impl Plan {
                     search.closed += 1;
                 }
                 Denied | UnknownPeer | Protocol | Server if !single => {
-                    search.suspects.clone_from(&sent);
+                    search.suspects = sent.to_vec();
                 }
                 Timeout if !single => search.most = Some(sent.len().div_ceil(2)),
                 _ => {
@@ -320,21 +347,6 @@ impl Plan {
                 self.chats.0 = self.chats.0.max(now.checked_add(PAUSE));
             }
         }
-        if closed {
-            self.settled.insert(sent[0]);
-            self.postpone(sent[0], now);
-        } else if error.is_some() {
-            for peer in &sent {
-                if let Some(want) = self.wanted.get_mut(peer) {
-                    want.news = true;
-                }
-            }
-            return Vec::new();
-        }
-        if let Some(revisit) = &mut self.revisit {
-            revisit.tried.extend(&sent);
-        }
-        sent
     }
 
     /// Whether it is time to read some of these chats again.
@@ -431,9 +443,17 @@ fn listed(dialog: &Dialog) -> bool {
 }
 
 impl Model {
+    /// The messages from before a group became a supergroup are found as well,
+    /// and the old group is the only way to them. As in MawGram it is no part
+    /// of the list otherwise.
+    fn reads_moved(&self, dialog: &Dialog) -> bool {
+        self.global_search.awaits() == Some(dialog.peer)
+            && matches!(dialog.group.as_deref(), Some(GroupInfo::Migrated))
+    }
+
     /// A line which waits for the person can only be reached in its chat.
     fn shows(&self, dialog: &Dialog) -> bool {
-        listed(dialog) || self.unsent(dialog.peer)
+        listed(dialog) || self.unsent(dialog.peer) || self.reads_moved(dialog)
     }
 
     /// After the first chats of a connection, after a change on any device and
@@ -445,7 +465,8 @@ impl Model {
     pub(super) fn request_folders_at(&mut self, now: Instant) {
         // One request at a time. A change in the meantime needs one more.
         if self.auth != Auth::Authorized
-            || self.dialogs.is_empty() && self.pages[0] != DialogPage::End
+            || (self.dialogs.is_empty() && !self.global_search.opens())
+                && self.pages[0] != DialogPage::End
             || self.folders.book.loading(self.scope)
         {
             return;
@@ -459,14 +480,22 @@ impl Model {
             }
             return;
         }
+        // A person waits for the chat of a found message, so it goes alone and
+        // no earlier refusal of another one stands in its way.
+        let found = self.global_search.awaits();
         if !self.untold.is_empty() {
             plan.go_on(now);
         }
         // The list needs its chats even if the folders cannot be read.
-        if !plan.chats.ready(now) {
+        if found.is_none() && !plan.chats.ready(now) {
             return;
         }
-        let peers = self.next_chats(missing, now);
+        let peers = if let Some(peer) = found {
+            plan.settled.remove(&peer);
+            vec![peer]
+        } else {
+            self.next_chats(missing, now)
+        };
         if peers.is_empty() {
             return;
         }
@@ -487,6 +516,7 @@ impl Model {
             }
         }
         plan.sent.clone_from(&peers);
+        plan.chosen = found.is_some();
         self.commands.push(Command::FolderChats { ticket, peers });
     }
 
@@ -659,11 +689,11 @@ impl Model {
         }
         let now = Instant::now();
         let error = result.as_ref().err().copied();
+        let asked = self.folders.plan.sent.clone();
         let before = std::mem::take(&mut self.folders.plan.before);
         // Chats in which something else has happened since the question.
         let mut again = Vec::new();
         let mut late = Vec::new();
-        let asked = self.folders.plan.sent.clone();
         let mut known = Vec::new();
         if let Ok((dialogs, mut metadata)) = result {
             let mut found = Vec::new();
@@ -746,6 +776,7 @@ impl Model {
             }
         }
         self.drop_vanished();
+        self.settle_found(&asked, error);
     }
 
     /// The pages have ended without these chats, and Telegram has left them out
