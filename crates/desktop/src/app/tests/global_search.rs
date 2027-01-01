@@ -639,6 +639,45 @@ fn nobody_can_write_in_a_group_which_has_become_a_supergroup() {
     assert_eq!(lab.app.model.composer(peer), "");
 }
 
+/// The results, and two open chats beside them.
+fn beside_two_chats() -> (tempfile::TempDir, Lab) {
+    let (dir, mut lab) = results();
+    lab.app.model.split_pick = true;
+    lab.app.model.open(PeerId(2));
+    lab.draw(vec![]);
+    assert_eq!(lab.app.model.drawn, [Some(CHAT), Some(PeerId(2))]);
+    (dir, lab)
+}
+
+/// A window of half the screen has no room for the second chat.
+#[test]
+fn a_result_opens_where_it_can_be_seen() {
+    let clicks = |lab: &mut Lab| lab.click("второй чай");
+    let keys = |lab: &mut Lab| {
+        plain(lab, Key::ArrowDown);
+        plain(lab, Key::ArrowDown);
+        plain(lab, Key::Enter);
+    };
+    for choose in [clicks as fn(&mut Lab), keys] {
+        for (width, panes) in [
+            (1340., [Some(CHAT), Some(PeerId(2))]),
+            (960., [Some(PeerId(2)), None]),
+        ] {
+            let (_dir, mut lab) = beside_two_chats();
+            lab.viewport.x = width;
+            lab.draw(vec![]);
+            assert_eq!(lab.app.model.drawn[1].is_some(), width > 1000.);
+            choose(&mut lab);
+            lab.draw(vec![]);
+            let m = &lab.app.model;
+            assert_eq!([m.primary, m.secondary], panes, "{width}");
+            assert_eq!(m.drawn, panes, "{width}");
+            let shown = m.timelines[&PeerId(2)].search.context;
+            assert_eq!(shown, Some(MessageId(7)));
+        }
+    }
+}
+
 /// The keys of a chat mean the one which was looked at last.
 #[test]
 fn a_result_makes_the_second_chat_the_active_one() {

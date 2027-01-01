@@ -2724,6 +2724,7 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
+    m.split_fits = split;
     let pinned_visible = [active, active && split && m.secondary.is_some()];
     pinned_bar::reconcile_model(m, p.streamer, pinned_visible);
     if active && m.online() {

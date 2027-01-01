@@ -723,6 +723,7 @@ fn a_chat_which_cannot_be_described_now_is_told_once() {
 #[test]
 fn a_result_in_the_second_pane_leaves_the_first_one_where_it_is() {
     let mut m = results();
+    m.split_fits = true;
     m.open(PeerId(1));
     m.split_pick = true;
     m.open(PeerId(2));

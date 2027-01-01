@@ -481,6 +481,8 @@ pub struct Model {
     pub primary: Option<PeerId>,
     pub secondary: Option<PeerId>,
     pub split_pick: bool,
+    /// The last frame had room for the second chat beside the first.
+    pub(crate) split_fits: bool,
     pub drafts: Drafts,
     pub guard: crate::paste_guard::Guard,
     /// The person sends with Enter alone. The settings decide in every frame.
@@ -582,6 +584,7 @@ impl Model {
             primary: None,
             secondary: None,
             split_pick: false,
+            split_fits: false,
             drafts: Drafts::default(),
             enter_sends: false,
             guard: Default::default(),
