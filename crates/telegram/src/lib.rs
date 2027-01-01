@@ -20,6 +20,12 @@ mod documents;
 mod entities;
 mod faces;
 pub mod folder_projection;
+pub mod forum_history;
+#[path = "forum_history/wire.rs"]
+mod forum_history_wire;
+pub mod forum_topics;
+#[path = "forum_topics/wire.rs"]
+mod forum_topics_wire;
 mod forward;
 mod global_search;
 mod group_create;
@@ -75,6 +81,9 @@ pub use server_clock::ServerClock;
 mod seen;
 mod server_clock;
 mod session;
+pub mod shared_history;
+#[path = "shared_history/wire.rs"]
+mod shared_history_wire;
 mod sharing;
 mod shot;
 mod signed;
@@ -396,6 +405,15 @@ pub enum Command {
         peer: PeerId,
         ticket: std::sync::Weak<()>,
     },
+    /// Explicit read-only topic directory.
+    ForumTopics {
+        key: forum_topics::PageKey,
+        ticket: std::sync::Weak<()>,
+    },
+    ForumHistory {
+        key: forum_history::PageKey,
+        ticket: std::sync::Weak<()>,
+    },
     /// A bounded, read-only window. Its rows must not advance the history cursor.
     SearchContext {
         peer: PeerId,
@@ -422,6 +440,17 @@ pub enum Command {
         request: u64,
         view: PollView,
         indices: Vec<usize>,
+        ticket: std::sync::Weak<()>,
+    },
+    /// Explicit shared history for the current ordinary direct dialog.
+    SharedHistory {
+        id: u64,
+        request: shared_history::Request,
+        ticket: std::sync::Weak<()>,
+    },
+    SharedHistoryOpen {
+        id: u64,
+        jump: shared_history::Jump,
         ticket: std::sync::Weak<()>,
     },
     /// The native view holds the only strong ticket until cancellation or completion.
@@ -610,6 +639,16 @@ pub enum Event {
         dialogs: Vec<Dialog>,
         more: bool,
     },
+    ForumTopics {
+        key: forum_topics::PageKey,
+        result: Result<forum_topics::TopicPage, Failure>,
+    },
+    ForumHistory {
+        key: forum_history::PageKey,
+        result: Result<forum_history::Page, Failure>,
+    },
+    ForumUnavailable(PeerId),
+    ForumTopicsInvalidated(PeerId),
     Folders {
         ticket: folder_projection::Ticket,
         result: Result<folder_projection::FolderSet, Failure>,
@@ -845,6 +884,14 @@ pub enum Event {
         request: u64,
         peer: PeerId,
         result: Result<Vec<(MessageId, Option<Answered>)>, Failure>,
+    },
+    SharedHistory {
+        id: u64,
+        result: Result<shared_history::RawPage, Failure>,
+    },
+    SharedHistoryContext {
+        id: u64,
+        result: Result<shared_history::Context, Failure>,
     },
     Message(Message),
     /// The same difference also establishes a new incoming delivery. Keep
@@ -1280,6 +1327,7 @@ impl Telegram {
         let (outgoing, events) = mpsc::channel(64);
         let (stop, stopped) = oneshot::channel();
         let mut actor = account::Account::new(scope.account, vault, credentials, network, outgoing);
+        actor.generation = Some(scope.generation);
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
         let shown = actor.shown.clone();
@@ -1364,7 +1412,10 @@ impl Telegram {
     }
 
     pub fn submit(&self, scope: Scope, command: Command) -> Result<(), Failure> {
-        if scope != self.scope {
+        if scope != self.scope
+            || matches!(&command, Command::ForumTopics { key, .. } if key.scope != self.scope)
+            || matches!(&command, Command::ForumHistory { key, .. } if key.target.scope != self.scope)
+        {
             return Err(Failure::Stale);
         }
         if matches!(&command, Command::OpenPoll { scope: sent, .. } if *sent != scope)
@@ -1380,6 +1431,16 @@ impl Telegram {
             return Err(Failure::Stale);
         }
         command.validate()?;
+        let shared_key = match &command {
+            Command::SharedHistory { request, .. } => Some(request.key()),
+            Command::SharedHistoryOpen { jump, .. } => Some(jump.key()),
+            _ => None,
+        };
+        if shared_key
+            .is_some_and(|key| key.slot != scope.account.0 || key.generation != scope.generation)
+        {
+            return Err(Failure::Stale);
+        }
         if matches!(&command, Command::Folders { ticket } | Command::FolderChats { ticket, .. }
             if ticket.scope() != scope)
         {
@@ -1459,7 +1520,12 @@ impl Telegram {
             if matches!(event, Event::Auth(Auth::Authorized)) {
                 self.observed = self.observed.checked_add(1).ok_or(Failure::Stopped)?;
                 self.history_seen = 0;
-            } else if matches!(event, Event::HistoryReset { .. }) {
+            } else if matches!(
+                event,
+                Event::HistoryReset { .. }
+                    | Event::ForumTopicsInvalidated(_)
+                    | Event::ForumUnavailable(_)
+            ) {
                 self.history_seen = self.history_seen.checked_add(1).ok_or(Failure::Stopped)?;
             }
             return Ok(Some(event));
@@ -1504,6 +1570,8 @@ pub enum FailureScope {
     General,
     Action,
     Forward(u64),
+    ForumTopics(forum_topics::PageKey),
+    ForumHistory(forum_history::PageKey),
     MessageLink(u64),
     Shot(u64),
     Download(u64),
@@ -1527,6 +1595,8 @@ pub enum FailureScope {
     History(PeerId, u64),
     Edit(PeerId, MessageId, u64),
     Search(PeerId, u64),
+    SharedHistory(u64),
+    SharedHistoryOpen(u64),
     GlobalSearch(Scope, u64, u64),
     Pins(Scope, u8, u64, PeerId),
     Answered(PeerId, u64),
@@ -1550,6 +1620,14 @@ impl FailureScope {
             },
             Self::MessageLink(request) => Event::MessageLink {
                 request,
+                result: Err(error),
+            },
+            Self::ForumTopics(key) => Event::ForumTopics {
+                key,
+                result: Err(error),
+            },
+            Self::ForumHistory(key) => Event::ForumHistory {
+                key,
                 result: Err(error),
             },
             Self::Shot(request) => Event::ShotChecked {
@@ -1590,6 +1668,14 @@ impl FailureScope {
             Self::Answered(peer, request) => Event::Answered {
                 request,
                 peer,
+                result: Err(error),
+            },
+            Self::SharedHistory(id) => Event::SharedHistory {
+                id,
+                result: Err(error),
+            },
+            Self::SharedHistoryOpen(id) => Event::SharedHistoryContext {
+                id,
                 result: Err(error),
             },
             Self::Dialogs(archived) => Event::DialogsFailed { archived, error },
@@ -1701,10 +1787,22 @@ impl Event {
             | Self::PollViewed {
                 result: Err(error), ..
             }
+            | Self::ForumTopics {
+                result: Err(error), ..
+            }
+            | Self::ForumHistory {
+                result: Err(error), ..
+            }
             | Self::MessageLink {
                 result: Err(error), ..
             }
             | Self::ShotChecked {
+                result: Err(error), ..
+            }
+            | Self::SharedHistory {
+                result: Err(error), ..
+            }
+            | Self::SharedHistoryContext {
                 result: Err(error), ..
             }
             | Self::Folders {
@@ -1789,6 +1887,8 @@ impl Command {
             Self::OpenPoll { request, .. } | Self::VotePoll { request, .. } => {
                 FailureScope::Poll(request)
             }
+            Self::ForumTopics { key, .. } => FailureScope::ForumTopics(key),
+            Self::ForumHistory { key, .. } => FailureScope::ForumHistory(key),
             Self::Search { peer, request, .. } | Self::SearchContext { peer, request, .. } => {
                 FailureScope::Search(peer, request)
             }
@@ -1810,6 +1910,8 @@ impl Command {
                 request,
                 ..
             } => FailureScope::GlobalSearch(scope, search, request),
+            Self::SharedHistory { id, .. } => FailureScope::SharedHistory(id),
+            Self::SharedHistoryOpen { id, .. } => FailureScope::SharedHistoryOpen(id),
             Self::ReadPins {
                 scope,
                 pane,
@@ -1913,6 +2015,15 @@ impl Command {
                 ..
             } => *pane < 2 && *request > 0 && pinned_state::actor::key(*scope, *peer).is_some(),
             Self::SearchContext { around, .. } => around.0 > 0,
+            Self::ForumHistory { key, .. } => key.valid(),
+            Self::ForumTopics { key, .. } => {
+                forum_topics::valid_target(key.scope, key.peer)
+                    && key.request != 0
+                    && (key.cursor == forum_topics::TopicCursor::default()
+                        || key.cursor.valid_after())
+            }
+            Self::SharedHistory { id, request, .. } => *id > 0 && request.offset() >= 0,
+            Self::SharedHistoryOpen { id, jump, .. } => *id > 0 && jump.id() > 0,
             Self::Answered { request, peer, ids } => {
                 *request > 0
                     && peer.0 != 0

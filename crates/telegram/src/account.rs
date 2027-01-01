@@ -38,6 +38,9 @@ pub(crate) use login::LoginControl;
 
 pub(crate) struct Account {
     id: AccountId,
+    // Bound by the Telegram handle, never by a forum command. An unbound
+    // worker must not project directory results for any generation.
+    pub(crate) generation: Option<u64>,
     vault: Arc<dyn Vault>,
     credentials: Credentials,
     network: Network,
@@ -70,6 +73,9 @@ struct ReadBarrier {
     issued: u64,
     all: u64,
     channels: std::collections::HashMap<PeerId, u64>,
+    // Topic edits invalidate forum views without invalidating generic Read.
+    forum_all: u64,
+    forum_channels: std::collections::HashMap<PeerId, u64>,
 }
 
 impl ReadBarrier {
@@ -88,10 +94,37 @@ impl ReadBarrier {
         Ok(())
     }
 
+    fn invalidate_forum(&mut self, peer: PeerId) -> Result<(), Failure> {
+        self.issued = self.issued.checked_add(1).ok_or(Failure::Stopped)?;
+        if self.forum_channels.len() < 40_000 || self.forum_channels.contains_key(&peer) {
+            self.forum_channels.insert(peer, self.issued);
+        } else {
+            self.forum_channels.clear();
+            self.forum_all = self.issued;
+        }
+        Ok(())
+    }
+
     fn stale(&self, d: &Dispatch) -> bool {
-        matches!(&d.command, Command::Read { peer, .. }
-            if d.history_seen < self.channels.get(peer).copied().unwrap_or(self.all)
-                || d.history_seen > self.issued)
+        let target = match &d.command {
+            Command::Read { peer, .. } => Some((*peer, false)),
+            Command::ForumTopics { key, .. } => Some((key.peer, true)),
+            Command::ForumHistory { key, .. } => Some((key.target.peer, true)),
+            Command::SharedHistory { request, .. } => Some((PeerId(request.key().peer), false)),
+            Command::SharedHistoryOpen { jump, .. } => Some((PeerId(jump.key().peer), false)),
+            _ => None,
+        };
+        target.is_some_and(|(peer, forum)| {
+            d.history_seen < self.channels.get(&peer).copied().unwrap_or(self.all)
+                || (forum
+                    && d.history_seen
+                        < self
+                            .forum_channels
+                            .get(&peer)
+                            .copied()
+                            .unwrap_or(self.forum_all))
+                || d.history_seen > self.issued
+        })
     }
 }
 
@@ -170,6 +203,7 @@ impl Account {
     ) -> Self {
         Self {
             id,
+            generation: None,
             vault,
             credentials,
             network,
@@ -892,6 +926,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Shot(..)
                     | crate::FailureScope::Download(..)
                     | crate::FailureScope::Poll(..)
+                    | crate::FailureScope::ForumTopics(..)
+                    | crate::FailureScope::ForumHistory(..)
                     | crate::FailureScope::Read(..)
                     | crate::FailureScope::Edit(..)
                     | crate::FailureScope::History(..)
@@ -908,6 +944,8 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::GroupInvitation(..)
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..)
+                    | crate::FailureScope::SharedHistory(..)
+                    | crate::FailureScope::SharedHistoryOpen(..)
                     | crate::FailureScope::GlobalSearch(..)
                     | crate::FailureScope::Pins(..)
                     | crate::FailureScope::Answered(..)
@@ -1103,6 +1141,25 @@ impl<'a> Connected<'a> {
             self.account.emit(Event::FolderMetadata(facts)).await?;
         }
         Ok(())
+    }
+
+    fn shared_history_current(
+        &self,
+        key: crate::shared_history::Key,
+        owner: i64,
+        ticket: &std::sync::Weak<()>,
+    ) -> Result<bool, Failure> {
+        let peer = PeerId(key.peer);
+        Ok(key.slot == self.account.id.0
+            && peer.0 > 0
+            && owner > 0
+            && ticket.strong_count() != 0
+            && self.auth == Auth::Authorized
+            && self.wire.session.owner()? == Some(owner)
+            && self.wire.waiting() == 0
+            && !self.search_sync_uncertain()
+            && self.typing.allows(peer.0)
+            && self.account.sharing.search_allowed(peer))
     }
 
     async fn execute(&mut self, mut command: Command) -> Result<(), Failure> {
@@ -1586,6 +1643,108 @@ impl<'a> Connected<'a> {
                     result: Ok(link),
                 }
             }
+            Command::ForumTopics { key, ref ticket } => {
+                let active = crate::Scope {
+                    account: self.account.id,
+                    generation: self.account.generation.ok_or(Failure::Stale)?,
+                };
+                if active != key.scope || self.search_sync_uncertain() {
+                    return Err(Failure::Stale);
+                }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+                let grant = self
+                    .groups
+                    .eligible_forum(key.peer)
+                    .ok_or(Failure::Denied)?;
+                let page = match Box::pin(crate::forum_topics_wire::fetch(
+                    &self.wire, active, key, grant, ticket,
+                ))
+                .await
+                {
+                    Err(Failure::Denied) => {
+                        if self.groups.disable_forum(key.peer) {
+                            self.reads.invalidate_forum(key.peer)?;
+                            self.account.emit(Event::ForumUnavailable(key.peer)).await?;
+                        }
+                        return Err(Failure::Denied);
+                    }
+                    other => other?,
+                };
+                let permit = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if ticket.strong_count() == 0 {
+                    return Err(Failure::Stale);
+                }
+                if self.auth != Auth::Authorized
+                    || self.wire.session.owner()? != Some(owner)
+                    || self.wire.waiting() != 0
+                    || self.search_sync_uncertain()
+                    || self.groups.eligible_forum(key.peer).is_none()
+                {
+                    return Err(Failure::Stale);
+                }
+                permit.send(Event::ForumTopics {
+                    key,
+                    result: Ok(page),
+                });
+                self.account.notify();
+                return Ok(());
+            }
+            Command::ForumHistory { key, ref ticket } => {
+                let active = crate::Scope {
+                    account: self.account.id,
+                    generation: self.account.generation.ok_or(Failure::Stale)?,
+                };
+                let peer = key.target.peer;
+                if active != key.target.scope || self.search_sync_uncertain() {
+                    return Err(Failure::Stale);
+                }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+                let grant = self.groups.eligible_forum(peer).ok_or(Failure::Denied)?;
+                let page = match Box::pin(crate::forum_history_wire::fetch(
+                    &self.wire, active, key, grant, ticket,
+                ))
+                .await
+                {
+                    Err(Failure::Denied) => {
+                        if self.groups.disable_forum(peer) {
+                            self.reads.invalidate_forum(peer)?;
+                            self.account.emit(Event::ForumUnavailable(peer)).await?;
+                        }
+                        return Err(Failure::Denied);
+                    }
+                    other => other?,
+                };
+                let permit = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if ticket.strong_count() == 0 {
+                    return Err(Failure::Stale);
+                }
+                if self.auth != Auth::Authorized
+                    || self.wire.session.owner()? != Some(owner)
+                    || self.wire.waiting() != 0
+                    || self.search_sync_uncertain()
+                    || self.groups.eligible_forum(peer).is_none()
+                {
+                    return Err(Failure::Stale);
+                }
+                permit.send(Event::ForumHistory {
+                    key,
+                    result: Ok(page),
+                });
+                self.account.notify();
+                return Ok(());
+            }
             Command::CheckShot {
                 request,
                 ref rows,
@@ -1596,6 +1755,86 @@ impl<'a> Connected<'a> {
                     request,
                     result: Ok(()),
                 }
+            }
+            Command::SharedHistory {
+                id,
+                ref request,
+                ref ticket,
+            } => {
+                if self.search_sync_uncertain() {
+                    return Err(Failure::Busy);
+                }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+                use crate::shared_history_wire::ReadError;
+                let mut result = match Box::pin(crate::shared_history_wire::fetch(
+                    &self.wire,
+                    self.account.id,
+                    request,
+                    ticket,
+                ))
+                .await
+                {
+                    Ok(page) => Ok(page),
+                    Err(ReadError::Scoped(error)) => Err(error),
+                    Err(ReadError::Account(error)) => return Err(error),
+                };
+                self.sharing().await?;
+                let permit = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if ticket.strong_count() == 0 {
+                    return Ok(());
+                }
+                if result.is_ok() && !self.shared_history_current(request.key(), owner, ticket)? {
+                    result = Err(Failure::Stale);
+                }
+                permit.send(Event::SharedHistory { id, result });
+                self.account.notify();
+                return Ok(());
+            }
+            Command::SharedHistoryOpen {
+                id,
+                ref jump,
+                ref ticket,
+            } => {
+                if self.search_sync_uncertain() {
+                    return Err(Failure::Busy);
+                }
+                let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+                use crate::shared_history_wire::ReadError;
+                let mut result = match Box::pin(crate::shared_history_wire::open(
+                    &self.wire,
+                    self.account.id,
+                    jump,
+                    ticket,
+                ))
+                .await
+                {
+                    Ok(context) => Ok(context),
+                    Err(ReadError::Scoped(error)) => Err(error),
+                    Err(ReadError::Account(error)) => return Err(error),
+                };
+                self.sharing().await?;
+                let permit = self
+                    .account
+                    .events
+                    .reserve()
+                    .await
+                    .map_err(|_| Failure::Stopped)?;
+                tokio::task::yield_now().await;
+                if ticket.strong_count() == 0 {
+                    return Ok(());
+                }
+                if result.is_ok() && !self.shared_history_current(jump.key(), owner, ticket)? {
+                    result = Err(Failure::Stale);
+                }
+                permit.send(Event::SharedHistoryContext { id, result });
+                self.account.notify();
+                return Ok(());
             }
             Command::Download {
                 ref document,
@@ -1966,6 +2205,9 @@ impl<'a> Connected<'a> {
         event: Event,
         stamp: crate::mute::Stamp,
     ) -> Result<(), Failure> {
+        if let Event::ForumUnavailable(peer) = &event {
+            self.reads.invalidate_forum(*peer)?;
+        }
         self.global_search_peer_event(&event).await?;
         self.pins_peer_event(&event).await?;
         self.mutes.groups(&event, stamp);
@@ -2011,6 +2253,10 @@ impl<'a> Connected<'a> {
         }
         if let Some(event) = self.calls.changes(&mut batch, owner) {
             self.account.emit(event).await?;
+        }
+        for peer in self.groups.forum_changes(&batch, owner) {
+            self.reads.invalidate_forum(peer)?;
+            self.account.emit(Event::ForumUnavailable(peer)).await?;
         }
         if let Some(event) = self.groups.changes(&batch, owner) {
             self.group_update(event, stamp).await?;
@@ -2072,6 +2318,7 @@ impl<'a> Connected<'a> {
             .take_ready(&self.boxes, &mut batch, recovered)?;
         let receipts = crate::forward::receipts(batch.0.iter().map(|(update, _)| update));
         self.received(receipts).await?;
+        let mut forum_invalidated = std::collections::HashSet::new();
         for (update, state) in batch.0 {
             use e::Update::*;
             if let Some(channel) =
@@ -2190,6 +2437,23 @@ impl<'a> Connected<'a> {
                 }
                 _ => continue,
             };
+            // Topic service messages have no ordinary display projection. Revoke
+            // only a positively loaded ordinary forum at this exact update
+            // position; no auto-fetch or change to the generic message path.
+            if let e::Message::Service(service) = &raw
+                && matches!(
+                    &service.action,
+                    e::MessageAction::TopicEdit(_) | e::MessageAction::TopicCreate(_)
+                )
+                && let Ok(peer) = chats::peer_id(&service.peer_id)
+                && self.groups.eligible_forum(peer).is_some()
+                && forum_invalidated.insert(peer)
+            {
+                self.reads.invalidate_forum(peer)?;
+                self.account
+                    .emit(Event::ForumTopicsInvalidated(peer))
+                    .await?;
+            }
             self.targets.observe(&raw, owner)?;
             let document = self
                 .targets
