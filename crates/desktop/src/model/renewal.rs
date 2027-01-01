@@ -217,12 +217,17 @@ impl Timeline {
     /// The frame is over, and the text of its first row begins there. The view
     /// has stood at the old end before it, and has got another size.
     pub(crate) fn drew(&mut self, text: Option<f32>, old_end: bool, resized: bool) {
-        let first = self.anchor.zip(text);
-        self.drawn.text = first.map(|((id, _), text)| (id, text));
+        let first = self.anchor.zip(text).map(|((id, _), text)| (id, text));
+        let last = std::mem::replace(&mut self.drawn.text, first);
+        // The first row gets a name or a gap when the one above it goes.
+        let grown = match (last, first) {
+            (Some((old, from)), Some((new, to))) if old == new => (to - from).max(0.),
+            _ => 0.,
+        };
         // Rows which get lower, or go, pull the older ones down. The person can
-        // only have gone the other way.
-        let key = |place: Place| place.map(|(id, y)| (id.0, y));
-        let pulled = |place| self.at_bottom && key(self.anchor) <= key(place);
+        // only have gone the other way. Half a point comes from rounding.
+        let key = |place: Place, more| place.map(|(id, y)| (id.0, y + more));
+        let pulled = |place| self.at_bottom && key(self.anchor, 0.) <= key(place, grown + 0.5);
         if old_end && (resized || self.holes.end.is_some_and(|(_, place)| pulled(place))) {
             self.keep_old_end();
         }

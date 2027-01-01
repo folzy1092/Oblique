@@ -534,3 +534,47 @@ fn the_button_passes_only_what_was_missing_then() {
     assert!(s.top().0 > 1_200, "{:?}", s.top());
     assert_eq!(s.receipts(), 0);
 }
+
+/// Four messages in a row are from one person. In a group the first of them
+/// has a name.
+fn by_people(s: &mut Stand, names: bool) {
+    let by = |row: &mut Message| {
+        let person = row.id.0 as u64 / 4 % 3 + 1;
+        let name = format!("Имя {person}").into();
+        row.outgoing = false;
+        row.byline.group = person;
+        row.byline.author = names.then_some(oblique_telegram::Author { name, color: 1 });
+    };
+    s.server.values_mut().for_each(by);
+    let t = s.t();
+    t.rows.iter_mut().for_each(by);
+    (t.heights, t.restore) = (Default::default(), true);
+}
+
+/// The first visible row gets the name, or a gap, when those before it go.
+#[test]
+fn a_row_which_becomes_the_first_of_its_person_leaves_the_old_end() {
+    for (names, heights) in [(true, [480., 526., 871.]), (false, [480., 526., 848.])] {
+        for height in heights {
+            let mut s = stand(300);
+            s.t().passive = false;
+            by_people(&mut s, names);
+            s.size.y = height;
+            s.rest();
+            s.cut();
+            s.back(120);
+            s.frame(vec![]);
+            let (id, from) = s.t().anchor.unwrap();
+            assert!(id.0 % 4 != 0, "{names} {height}: {id:?} is the first one");
+            for id in id.0 / 4 * 4..id.0 {
+                gone(&mut s, id);
+            }
+            s.frame(vec![]);
+            let gap = s.t().anchor.unwrap().1 - from;
+            assert!(if names { gap > 20. } else { gap == 6. }, "{gap}");
+            s.serve_all();
+            assert_eq!(s.top().0, 301, "{names} {height}");
+            assert!(!s.t().at_bottom);
+        }
+    }
+}
