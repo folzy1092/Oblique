@@ -42,3 +42,12 @@ UTC | task_id | event | author_id | reviewer_id | exact SHA / PR | evidence / ne
 2027-01-01T16:01:49.303Z | MOD-REACTION | APPROVE | moderation/reaction lanes | quote-lane | 717324c8da27b0114db9d78910b264a15d434e1a | independent quote/privacy/dispatch review; another risk-focused review claimed by call-lane; full desktop suite running
 2027-01-01T16:01:49.303Z | MOD-REACTION | REVIEW_CLAIMED | moderation/reaction lanes | call-lane | 717324c8da27b0114db9d78910b264a15d434e1a | final mutation fence and backpressure; no self review
 ```
+
+```text
+2027-01-01T16:47:47.932Z | OB-SEARCH-QUOTE | MERGED | search/quote lanes | independent reviewers | aab6da186a327a8dfd31a36bd34d77662d785fd8 / #111 | exact Checks and Media green; original #99/#107/#108 merged, #94 superseded
+2027-01-01T16:47:47.932Z | OB-MOD-REACTION | MERGED | moderation/reaction lanes | quote/call/other independent reviewers | 052fb4475892be59fbdfd9be8db4511f5793a556 / #112 | exact Checks and Media, native 3026 pass; #56/#63 superseded
+2027-01-01T16:47:47.932Z | OB-PROFILE-POLL | APPROVE | profile/search lanes | independent cross-reviewers | local a271305de6359d2fb9b70aca7856a6eaa779f52e | owner/current receipt fixes reviewed; final integrated desktop gates pending, not merged
+2027-01-01T16:47:47.932Z | OB-CLOUD-DRAFT | APPROVE | draft lane | profile/moderation/reaction reviewers | 8d4b878fb6611e6933b6a36168d58a473a057d88 / 22bfc8dca4c251f6e2c8b10f0f6b1ce04e42b2cf | worker/panel reviewed; full registration and actual receipt gate in progress
+2027-01-01T16:47:47.932Z | OB-MENTION-BADGE | APPROVE | mention lane | draft lane | local c760dd0d0e16a4db3bead6bbdefd755044d96a0f | delay/owner correction; exact full overlay tests pending
+2027-01-01T16:47:47.932Z | OB-CALL-DECLINE | REVIEW_CLAIMED | call lane | moderation/search/reaction lanes | local fec63efc3a803ad791ff051bb37f40037a0180ee | revised UI consent, no native call; exact gates and review pending
+```
