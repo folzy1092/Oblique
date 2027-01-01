@@ -407,7 +407,16 @@ impl Selection {
     }
 }
 
-fn edit(session: &mut Session, current: &Current<'_>, id: MessageId) -> Result<(), Refusal> {
+enum EditPlan {
+    Remove(Member),
+    Add(Vec<Member>),
+}
+/// The same eligibility and atomic album limit for drawing an enabled control
+/// and for actually changing the selection. No text or message clones.
+fn plan_edit(session: &Session, current: &Current<'_>, id: MessageId) -> Result<EditPlan, Refusal> {
+    if session.frozen {
+        return Err(Refusal::AlreadyFrozen);
+    }
     let row = current.row(id).ok_or(Refusal::Stale)?;
     if !row.drawn {
         return Err(Refusal::NotDrawn);
@@ -417,13 +426,7 @@ fn edit(session: &mut Session, current: &Current<'_>, id: MessageId) -> Result<(
     }
     let member = Member::new(row).ok_or(Refusal::Unavailable)?;
     if session.rows.contains_key(&id.0) {
-        match member.album {
-            Some(album) => session.rows.retain(|_, m| m.album != Some(album)),
-            None => {
-                session.rows.remove(&id.0);
-            }
-        }
-        return Ok(());
+        return Ok(EditPlan::Remove(member));
     }
     let mut group = vec![];
     if let Some(album) = member.album {
@@ -443,13 +446,27 @@ fn edit(session: &mut Session, current: &Current<'_>, id: MessageId) -> Result<(
     if session.rows.len() + add > MAX {
         return Err(Refusal::TooMany);
     }
-    for m in group {
-        session.rows.insert(m.seen.id.0, m);
+    Ok(EditPlan::Add(group))
+}
+fn edit(session: &mut Session, current: &Current<'_>, id: MessageId) -> Result<(), Refusal> {
+    match plan_edit(session, current, id)? {
+        EditPlan::Remove(member) => match member.album {
+            Some(album) => session.rows.retain(|_, m| m.album != Some(album)),
+            None => {
+                session.rows.remove(&member.seen.id.0);
+            }
+        },
+        EditPlan::Add(group) => {
+            for member in group {
+                session.rows.insert(member.seen.id.0, member);
+            }
+        }
     }
     Ok(())
 }
 
 pub(crate) mod adapter;
+pub(crate) mod toolbar;
 
 #[cfg(test)]
 mod tests;
