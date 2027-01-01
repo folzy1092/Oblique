@@ -258,11 +258,15 @@ pub(crate) fn lock(m: &mut Model) {
 /// The window goes with its text, and the person has to know it. The new words
 /// of the message, if there are any, can be the ones which were typed here.
 fn lose(m: &mut Model, change: &Change, now: Option<&str>) {
-    let typed = change.replacement.trim();
-    let begun = !typed.is_empty() && typed != change.expected.trim();
-    if begun && now.map(str::trim) != Some(typed) {
+    if begun(change) && now.map(str::trim) != Some(change.replacement.trim()) {
         m.warn(GONE);
     }
+}
+
+/// Whether the window holds words which would be lost with it.
+fn begun(change: &Change) -> bool {
+    let typed = change.replacement.trim();
+    !typed.is_empty() && typed != change.expected.trim()
 }
 
 /// The message has gone or may not be read here any more.
@@ -352,7 +356,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
                 ui.label("Обновляем чат…");
             });
             ui.label("Начатая правка сохранилась. Продолжить можно, когда чат обновится.");
-            cancel = ui.button("Отмена").clicked();
+            cancel = meant(&ui.button("Отмена"));
             return;
         }
         if change.pending().is_some() {
@@ -366,7 +370,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             } else {
                 "Проверка не изменяет сообщение. При закрытии окна текст правки исчезнет из редактора."
             });
-            cancel = ui.button("Закрыть").clicked();
+            cancel = meant(&ui.button("Закрыть"));
             return;
         }
         let rejected = matches!(change.state, EditState::Rejected(_));
@@ -464,7 +468,9 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             ok = meant(&Waits::over(waits, button));
         });
     });
-    if ok || cancel || (change.pending().is_none() && result.should_close()) {
+    // A pointer which has only left a button or the text ends beside it, too.
+    let beside = result.backdrop_response.clicked() && begun(&change);
+    if ok || cancel || (change.pending().is_none() && !beside && result.should_close()) {
         forget();
         if !ok && change.unconfirmed_write {
             m.warn(LATE_WRITE);

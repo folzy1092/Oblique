@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The question about the end of a chat inside the whole program.
+use super::new_group::wait;
 use super::*;
 use crate::chats::removal::{self, DELETE_UNKNOWN, NOT_DELETED, WAIT};
 use std::sync::Weak;
@@ -250,9 +251,11 @@ fn a_lock_which_cannot_wait_leaves_a_doubt() {
     lab.app.local.take().unwrap().finish();
 }
 
-/// One click without a further frame, in which the worker could answer it.
+/// One click without a further frame, in which the worker could answer it. The
+/// button has been there for a while.
 pub(super) fn press(lab: &mut Lab, label: &str) {
     lab.draw(vec![]);
+    wait(lab, 0.6);
     let out = lab.draw(vec![]);
     let place = out.shapes.iter().find_map(|s| match &s.shape {
         Shape::Text(t) if t.galley.text() == label => Some(crate::text_layout_bounds(t).center()),
@@ -271,17 +274,25 @@ pub(super) fn press(lab: &mut Lab, label: &str) {
 
 /// The window was busy, and egui gives the click to the place where the pointer
 /// has gone in the meantime.
-fn drift(lab: &mut Lab, label: &str, end: &str) {
+pub(super) fn drift(lab: &mut Lab, label: &str, end: &str) {
+    let end = place(lab, end);
+    leave(lab, label, end);
+}
+
+/// Where the label is after a while.
+fn place(lab: &mut Lab, label: &str) -> Pos2 {
     lab.draw(vec![]);
+    wait(lab, 0.6);
     let out = lab.draw(vec![]);
-    let place = |label: &str| {
-        let text = out.shapes.iter().rev().find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == label => Some(crate::text_layout_bounds(t)),
-            _ => None,
-        });
-        text.unwrap().center()
-    };
-    let (pos, end) = (place(label), place(end));
+    let text = out.shapes.iter().rev().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == label => Some(crate::text_layout_bounds(t)),
+        _ => None,
+    });
+    text.unwrap().center()
+}
+
+fn leave(lab: &mut Lab, label: &str, end: Pos2) {
+    let pos = place(lab, label);
     let button = |pressed| Event::PointerButton {
         pos,
         pressed,
@@ -322,6 +333,70 @@ fn a_click_on_cancel_neither_ends_the_session_nor_drops_the_changes() {
     press(&mut lab, LOSE);
     assert!(lab.app.joining);
     lab.app.local.take().unwrap().finish();
+}
+
+/// What ends everything can appear right where the last click was, and the rest
+/// of a double or triple click would go there.
+#[test]
+fn a_double_click_neither_ends_the_session_nor_drops_the_changes() {
+    let click = |lab: &mut Lab, pos: Pos2| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        lab.draw(vec![Event::PointerMoved(pos), button(true)]);
+        lab.draw(vec![button(false)]);
+        lab.draw(vec![]);
+    };
+    // The first one comes too late for a double click. The others come when the
+    // button can be pressed already, and are still a part of the first.
+    let more = |lab: &mut Lab, pos: Pos2| {
+        for pause in [0.35, 0.1, 0.1] {
+            wait(lab, pause);
+            click(lab, pos);
+        }
+    };
+    const LEAVE: &str = "Завершить этот сеанс";
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = sent(&temp).0;
+    network::attach_idle_worker(&mut lab);
+    lab.app.model.removal = None;
+    lab.app.go(Page::SignOut);
+    let pos = place(&mut lab, LEAVE);
+    // A page which has been left begins anew.
+    lab.app.go(Page::Settings);
+    lab.draw(vec![]);
+    lab.app.go(Page::SignOut);
+    lab.draw(vec![]);
+    more(&mut lab, pos);
+    assert!(lab.app.page == Page::SignOut);
+    press(&mut lab, LEAVE);
+    assert!(lab.app.page == Page::Chats);
+    lab.app.client.take().unwrap().shutdown().unwrap();
+
+    lab.app.shield = Some(AfterSave::Close);
+    let pos = place(&mut lab, "Закрыть без сохранения…") + vec2(0., 9.5);
+    click(&mut lab, pos);
+    assert!(lab.app.confirm_exit);
+    more(&mut lab, pos);
+    assert!(lab.app.confirm_exit && !lab.app.joining);
+    press(&mut lab, "Подтверждаю выход без сохранения");
+    assert!(lab.app.joining);
+    lab.app.local.take().unwrap().finish();
+}
+
+#[test]
+fn a_pointer_which_has_left_after_a_click_does_not_close_the_question() {
+    const DELETE: &str = "Удалить у себя";
+    let (_temp, mut lab) = asking();
+    leave(&mut lab, DELETE, Pos2::new(3., 940.));
+    lab.draw(vec![]);
+    assert!(lab.app.model.removal.is_some() && lab.app.model.dialog(PEER).is_some());
+    press(&mut lab, DELETE);
+    lab.draw(vec![]);
+    assert!(lab.app.model.dialog(PEER).is_none());
 }
 
 /// Otherwise either would wait behind every part of a long history.

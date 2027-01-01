@@ -32,6 +32,7 @@ mod forward;
 mod global_search;
 mod login;
 mod message_delete;
+mod pins;
 mod recovery;
 pub(crate) use login::LoginControl;
 
@@ -123,6 +124,12 @@ struct Connected<'a> {
     poll_watch: Option<(i64, std::sync::Weak<()>)>,
     global_search: Option<global_search::ActiveGlobalSearch>,
     global_search_serial: Option<(crate::Scope, u64)>,
+    pins: [Option<pins::ActivePins>; 2],
+    pins_pending: [Option<pins::PinIntent>; 2],
+    pins_serial: [Option<(crate::Scope, u64)>; 2],
+    // Exact peers whose previously known search authority failed a fresh
+    // pin rights check. Does not change normal history or sharing policy.
+    pin_search_denied: std::collections::HashSet<PeerId>,
     restrictions: chats::PrivateRestrictions,
     calls: crate::calls::Monitor,
     targets: Targets,
@@ -149,6 +156,7 @@ enum Input {
     Shown,
     /// Time to read the full record of this person.
     Record(PeerId),
+    PinsReady,
     Deadline,
 }
 
@@ -259,7 +267,17 @@ impl Account {
         self.run_with_transport(commands, Wire::open).await
     }
 
-    async fn run_with_transport(
+    /// The caller/test harness must hold a pointer to the worker, not a
+    /// second inline copy of its largest transport/command suspension state.
+    fn run_with_transport(
+        self,
+        commands: mpsc::Receiver<Dispatch>,
+        start: impl FnMut(Arc<AccountSession>, i32, Network) -> Wire,
+    ) -> impl Future<Output = Result<(), Failure>> {
+        Box::pin(self.run_transport_loop(commands, start))
+    }
+
+    async fn run_transport_loop(
         self,
         mut commands: mpsc::Receiver<Dispatch>,
         mut start: impl FnMut(Arc<AccountSession>, i32, Network) -> Wire,
@@ -343,7 +361,7 @@ impl Account {
                     if std::mem::take(&mut rejected) {
                         self.emit(Event::Auth(Auth::Offline)).await?;
                     }
-                    match self.connect(&mut start).await {
+                    match Box::pin(self.connect(&mut start)).await {
                         Ok(connection) => {
                             live = Some(connection);
                             Ok(())
@@ -366,7 +384,7 @@ impl Account {
                     reconnect = None;
                     self.tell(Link::Working);
                     self.emit(Event::Auth(Auth::Offline)).await?;
-                    match self.open(true, &mut start).await {
+                    match Box::pin(self.open(true, &mut start)).await {
                         Ok(connection) => {
                             live = Some(connection);
                             Ok(())
@@ -424,6 +442,8 @@ impl Account {
                                     | Command::SubmitPassword(_)
                             )
                         ) || c.auth == Auth::Qr;
+                        // Both generic racing helpers otherwise keep the entire
+                        // process future inline while polling their other branch.
                         self.login.interruptible(Box::pin(c.process(input))).await
                     }
                     Some(c) => lane.beside(Box::pin(c.process(input))).await,
@@ -643,6 +663,10 @@ impl<'a> Connected<'a> {
             poll_watch: None,
             global_search: None,
             global_search_serial: None,
+            pins: Default::default(),
+            pins_pending: Default::default(),
+            pins_serial: Default::default(),
+            pin_search_denied: Default::default(),
             restrictions: Default::default(),
             calls: Default::default(),
             targets: Targets::default(),
@@ -703,6 +727,7 @@ impl<'a> Connected<'a> {
         } else {
             self.refresh
         };
+        let pin_deadline = self.pins_ready_at();
         let record = self.unread_record().filter(|_| commands.is_empty());
         let record = async {
             wait_until(record.map(|(_, at)| at)).await;
@@ -737,6 +762,7 @@ impl<'a> Connected<'a> {
             received = self.wire.next() => received.map(|x| Input::Update(Box::new(x))),
             Ok(()) = self.presence.shown.changed() => Ok(Input::Shown),
             Some(peer) = record => Ok(Input::Record(peer)),
+            _ = wait_until(pin_deadline) => Ok(Input::PinsReady),
             _ = wait_until(deadline) => Ok(Input::Deadline),
         }
     }
@@ -745,6 +771,10 @@ impl<'a> Connected<'a> {
         if state != Auth::Authorized {
             self.global_search = None;
             self.global_search_serial = None;
+            self.pins = Default::default();
+            self.pins_pending = Default::default();
+            self.pins_serial = Default::default();
+            self.pin_search_denied.clear();
             self.reads = ReadBarrier::default();
             self.targets = Targets::default();
             self.deletions = Default::default();
@@ -879,6 +909,7 @@ impl<'a> Connected<'a> {
                     | crate::FailureScope::Person(..)
                     | crate::FailureScope::Search(..)
                     | crate::FailureScope::GlobalSearch(..)
+                    | crate::FailureScope::Pins(..)
                     | crate::FailureScope::Answered(..)
                     | crate::FailureScope::Folders(..)
                     | crate::FailureScope::FolderChats(..) => {
@@ -902,6 +933,7 @@ impl<'a> Connected<'a> {
                 None => Ok(()),
             },
             Input::Record(peer) => self.record(peer).await,
+            Input::PinsReady => Box::pin(self.resume_pins()).await,
             Input::Deadline if self.auth == Auth::Qr => self.renew_qr().await,
             Input::Deadline => self.sync().await,
         }
@@ -962,6 +994,7 @@ impl<'a> Connected<'a> {
         channel_updates::socket(&self.boxes, &mut update, &mut self.inboxes)?;
         let batch = self.recovery.process(&mut self.boxes, *update)?;
         self.global_search_sync_barrier().await?;
+        self.pins_sync_barrier().await?;
         if let Some(batch) = batch {
             self.batch(batch, observed, stamp, None, Default::default())
                 .await?;
@@ -1009,7 +1042,7 @@ impl<'a> Connected<'a> {
             self.outbox.check_wait()?;
         }
         if self.auth != Auth::Authorized {
-            return self.execute(command).await;
+            return Box::pin(self.execute(command)).await;
         }
         // Reject locally before staging a new draft or resolving a forward.
         let send = f::messages::SendMessage::CONSTRUCTOR_ID;
@@ -1030,7 +1063,9 @@ impl<'a> Connected<'a> {
         if let Some((method, peer)) = outbound {
             self.wire.limits.check(method, Some(peer))?;
         }
-        let result = self.execute(command).await;
+        // A command's largest branch must not enlarge the common actor
+        // frame and each caller which races that frame against another future.
+        let result = Box::pin(self.execute(command)).await;
         // A refusal is what the caller has to hear first.
         let told = self.sharing().await;
         let result = result.and(told);
@@ -1347,6 +1382,27 @@ impl<'a> Connected<'a> {
                 return self
                     .cancel_global_search(scope, search, request, ticket)
                     .await;
+            }
+            Command::ReadPins {
+                scope,
+                pane,
+                request,
+                peer,
+                ref ticket,
+            } => {
+                // The full typed rights/search sequence contains several TL
+                // response futures. Keep it out of the enum-sized command
+                // future, including reconnect paths that never read pins.
+                return Box::pin(self.read_pins(scope, pane, request, peer, ticket)).await;
+            }
+            Command::ClosePins {
+                scope,
+                pane,
+                request,
+                peer,
+                ref ticket,
+            } => {
+                return self.close_pins(scope, pane, request, peer, ticket).await;
             }
             Command::SearchContext {
                 peer,
@@ -1669,6 +1725,7 @@ impl<'a> Connected<'a> {
                 let removed = self.remove_chat(peer, removal, ticket).await?;
                 if removed {
                     self.global_search_revoke_peer(peer).await?;
+                    self.pins_reset(Some(peer)).await?;
                 }
                 Event::ChatRemoved {
                     request,
@@ -1847,6 +1904,7 @@ impl<'a> Connected<'a> {
     async fn sharing(&mut self) -> Result<(), Failure> {
         let sharing = self.account.sharing.answer(&self.wire.sharing);
         self.global_search_sync_barrier().await?;
+        self.pins_sync_barrier().await?;
         let sounds = self.account.sounds.answer(&self.wire.sounds);
         let faces = self.account.faces.answer(&self.wire.faces);
         let seen = self.wire.seen.answer();
@@ -1855,10 +1913,15 @@ impl<'a> Connected<'a> {
             let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
             self.global_search_recheck(owner).await?;
         }
+        if self.pins.iter().any(Option::is_some) {
+            let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
+            self.pins_recheck(owner).await?;
+        }
         // Before the photographs of the same answer, as in `batch`.
         let news = sharing.into_iter().chain(sounds).chain(unsigned);
         for event in news.chain(faces).chain(seen) {
             self.global_search_peer_event(&event).await?;
+            self.pins_peer_event(&event).await?;
             self.account.emit(event).await?;
         }
         Ok(())
@@ -1904,6 +1967,7 @@ impl<'a> Connected<'a> {
         stamp: crate::mute::Stamp,
     ) -> Result<(), Failure> {
         self.global_search_peer_event(&event).await?;
+        self.pins_peer_event(&event).await?;
         self.mutes.groups(&event, stamp);
         self.targets.edit_permissions(&event);
         self.unread_marks.groups(&event, stamp);
@@ -1972,6 +2036,7 @@ impl<'a> Connected<'a> {
                 && !self.search_sync_uncertain(),
         ) {
             self.global_search_peer_event(&event).await?;
+            self.pins_peer_event(&event).await?;
             self.account.emit(event).await?;
         }
         if let Some(event) = self.account.sounds.changes(lines.clone()) {
@@ -1982,6 +2047,9 @@ impl<'a> Connected<'a> {
         }
         chats::impose_limits(&mut batch.0, &self.restrictions);
         self.global_search_restrictions(batch.0.iter().map(|(update, _)| update))
+            .await?;
+        self.pins_recheck(owner).await?;
+        self.pins_updates(batch.0.iter().map(|(update, _)| update))
             .await?;
         self.global_search_recheck(owner).await?;
         let mut counts = crate::reaction_counts::Changes::default();
@@ -2216,6 +2284,7 @@ impl<'a> Connected<'a> {
             return Err(Failure::Protocol);
         }
         self.global_search_deleted(peer, &messages).await?;
+        self.pins_deleted(peer, &messages).await?;
         self.targets.deleted(peer, &messages);
         self.reactions.deleted(peer, &messages);
         self.account
@@ -2283,6 +2352,7 @@ impl<'a> Connected<'a> {
 
     async fn reset_history(&mut self, peer: Option<PeerId>) -> Result<(), Failure> {
         self.global_search_reset().await?;
+        self.pins_reset(peer).await?;
         self.reads.reset(peer)?;
         self.targets.reset_history(peer);
         self.folder_metadata.history_reset(peer);
@@ -2299,6 +2369,7 @@ impl<'a> Connected<'a> {
     async fn recover(&mut self) -> Result<(), Failure> {
         self.recovery.defer_early(&mut self.boxes, Instant::now());
         self.global_search_sync_barrier().await?;
+        self.pins_sync_barrier().await?;
         let mut recovered = None;
         let incoming;
         let mut batch = if let Some(request) = self.boxes.get_difference()

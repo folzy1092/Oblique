@@ -19,7 +19,7 @@ use std::{sync::Arc, time::Duration};
 const SETTLE: f64 = 0.5;
 
 /// How long a question has been on the screen.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Pause {
     opened: Option<f64>,
     pub(super) ready: bool,
@@ -44,6 +44,22 @@ impl Pause {
     pub(super) fn again(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Whether the question at this `place` can be answered already. It is a new
+/// one if the last frame was without it. This is for the windows which keep no
+/// pause of their own.
+pub(crate) fn settled(ctx: &Context, place: &str) -> bool {
+    let id = Id::unique(("question", place));
+    let pass = ctx.cumulative_pass_nr();
+    let (last, mut pause): (u64, Pause) = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    if last + 1 < pass {
+        pause.again();
+    }
+    pause.first(ctx);
+    let ready = pause.ready;
+    ctx.data_mut(|d| d.insert_temp(id, (pass, pause)));
+    ready
 }
 
 /// A request which was confirmed and waits for its answer.
@@ -141,13 +157,13 @@ pub(super) enum Control {
 /// the end of a click which egui then finds too long.
 pub(super) fn click(response: &Response, control: Control) -> Click {
     // The person has seen the last frame, and this one can lie elsewhere.
-    let seen = response.ctx.viewport(|v| {
+    let (seen, enabled) = response.ctx.viewport(|v| {
         let seen = v.prev_pass.widgets.get(response.id);
-        seen.map_or(Rect::NOTHING, |seen| seen.interact_rect)
+        seen.map_or((Rect::NOTHING, false), |w| (w.interact_rect, w.enabled))
     });
     // How often the main button was let go here, and what else it has done.
     let (mut here, mut beside, mut pointer) = (0, false, false);
-    let (mut fresh, mut repeated, mut moved) = (0, false, false);
+    let (mut fresh, mut stray, mut moved) = (0, false, false);
     // What a screen reader asks for says itself which control it is about.
     let (mut asked, mut focused) = (0, false);
     response.ctx.input(|i| {
@@ -171,9 +187,14 @@ pub(super) fn click(response: &Response, control: Control) -> Click {
                     key,
                     pressed: true,
                     repeat,
+                    modifiers: held,
                     ..
                 } => match key {
-                    Key::Enter | Key::Space if *repeat => repeated = true,
+                    // For egui these are clicks, too. But a held key repeats,
+                    // and with Ctrl or Alt it is a shortcut.
+                    Key::Enter | Key::Space if *repeat || held.ctrl || held.alt || held.command => {
+                        stray = true;
+                    }
                     Key::Enter | Key::Space => fresh += 1,
                     Key::Tab | Key::Escape => moved = true,
                     Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
@@ -197,16 +218,17 @@ pub(super) fn click(response: &Response, control: Control) -> Click {
         return Click::Own;
     }
     let clicked = response.clicked();
-    let lost = here > 0 && !clicked && response.enabled();
+    // A click on a button which could not be pressed yet is no answer at all.
+    let lost = here > 0 && !clicked && enabled && response.enabled();
     // Two of them can be meant for two buttons.
     let mixed = fresh > 0 && (pointer || moved || focused);
     let twice = control == Control::Tick && here + fresh + asked > 1;
     if lost || mixed || clicked && (beside || moved || twice) {
         return Click::Unclear;
     }
-    // A held key repeats, and a repeated press is not an answer.
-    let held = repeated && fresh == 0 && !response.clicked_by(PointerButton::Primary);
-    if clicked && !held {
+    // Another press in the same frame can still be an answer.
+    let stray = stray && fresh == 0 && !response.clicked_by(PointerButton::Primary);
+    if clicked && !stray {
         Click::Own
     } else {
         Click::No
@@ -214,23 +236,33 @@ pub(super) fn click(response: &Response, control: Control) -> Click {
 }
 
 /// Whether the person has certainly answered with this button. It is for the
-/// other windows whose answer cannot be taken back. They have no pause.
+/// other windows whose answer cannot be taken back.
 pub(crate) fn meant(response: &Response) -> bool {
     click(response, Control::Accept) == Click::Own
+}
+
+/// The same for a button which can appear where the last click was. Better still
+/// it waits until its question has [`settled`].
+pub(crate) fn pressed(response: &Response) -> bool {
+    meant(response) && !repeated(response)
+}
+
+/// The clicks before this one were meant for something else.
+fn repeated(response: &Response) -> bool {
+    response.double_clicked() || response.triple_clicked()
 }
 
 /// For the button which cannot be taken back. The second click of a double one
 /// was meant for something else.
 pub(super) fn accepts(button: &Response) -> Click {
-    let repeated = button.double_clicked() || button.triple_clicked();
     match click(button, Control::Accept) {
-        Click::Own if repeated => Click::No,
+        Click::Own if repeated(button) => Click::No,
         click => click,
     }
 }
 
 /// Whether the frame holds anything by which a control can be meant.
-pub(super) fn pressed(ctx: &Context) -> bool {
+pub(super) fn any_press(ctx: &Context) -> bool {
     ctx.input(|i| {
         i.events.iter().any(|event| match event {
             Event::PointerButton { .. } | Event::AccessKitActionRequest(_) => true,
@@ -263,6 +295,15 @@ pub(super) enum Reply {
     Accepts,
     /// The question has to wait anew for a deliberate answer.
     Unclear,
+}
+
+/// Whether the person leaves a question without its buttons. A click beside it
+/// does so when it can be answered already, but a pointer which has gone there
+/// after an unclear click does not.
+pub(super) fn left(dialog: &ModalResponse<()>, ready: bool, reply: Reply) -> bool {
+    let ctx = &dialog.response.ctx;
+    let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+    dialog.should_close() && (escape || ready && reply != Reply::Unclear)
 }
 
 /// The buttons below a question. The second one has this word, if there is one

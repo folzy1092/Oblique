@@ -3,9 +3,9 @@
 //! 005e8da8, boxes/moderate_messages_box.cpp. One answer belongs to one chat of
 //! one connection and is used once. Nothing is ever repeated by itself.
 use super::global_search::privacy_lost;
-use super::question::{Pause, Reply, Sent, buttons, dialog, name, waiting};
+use super::question::{Pause, Reply, Sent, buttons, dialog, left, name, waiting};
 use crate::{model::Model, streamer::Hide, theme::Palette};
-use eframe::egui::{Context, Id, Key};
+use eframe::egui::{Context, Id};
 use oblique_telegram::{
     Auth, ChatRemoval, Command, Dialog, Failure, GroupInfo, GroupKind, GroupRole, PeerId, Scope,
 };
@@ -413,9 +413,7 @@ pub(crate) fn show(ctx: &Context, m: &mut Model, p: Palette) {
     });
     match &mut r.state {
         State::Asking(pause) => {
-            // The same early click may land outside of the question.
-            let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-            if dialog.should_close() && (pause.ready || escape) {
+            if left(&dialog, pause.ready, reply) {
                 reply = Reply::Cancels;
             }
             match reply {

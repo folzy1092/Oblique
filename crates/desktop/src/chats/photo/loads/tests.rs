@@ -29,6 +29,8 @@ struct Screen {
     loads: Loads,
     states: Vec<State>,
     sizes: Vec<Option<[usize; 2]>>,
+    /// Of the large view.
+    word: Option<&'static str>,
 }
 
 impl Screen {
@@ -41,6 +43,7 @@ impl Screen {
             },
             states: vec![],
             sizes: vec![],
+            word: None,
         }
     }
 
@@ -57,6 +60,21 @@ impl Screen {
                 self.sizes.push(texture.map(|t| t.resolution()));
                 self.states.push(state);
             }
+            wanted = self.loads.wanted(ui.ctx());
+        });
+        out.textures_delta.clear();
+        wanted
+    }
+
+    /// The large view of one row, and nothing else.
+    fn enlarge(&mut self, id: i32, picture: &Arc<Picture>, width: f32) -> Vec<WantedPicture> {
+        let (ctx, mut wanted) = (self.ctx.clone(), vec![]);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            self.loads.begin(ui.ctx());
+            let (row, area) = ((PeerId(7), MessageId(id)), vec2(width, width * 0.75));
+            let texture = self.loads.enlarge(ui.ctx(), row, picture, area);
+            self.sizes = vec![texture.map(|(t, _)| t.resolution())];
+            self.word = texture.and_then(|(_, word)| word);
             wanted = self.loads.wanted(ui.ctx());
         });
         out.textures_delta.clear();
@@ -648,4 +666,265 @@ fn a_decoder_takes_no_giant_and_keeps_proportions() {
     assert!(decode(&jpeg((1280, 1280)), (10, 10)).is_some());
     assert!(decode(&jpeg((1281, 10)), (10, 10)).is_none());
     assert!(decode(&jpeg((10, 1281)), (10, 10)).is_none());
+}
+
+const WHOLE: (u16, u16) = (1280, 960);
+
+fn whole(id: i64) -> Arc<Picture> {
+    let files = [file(b'x', LARGE), file(b'y', WHOLE)];
+    Picture::lab_with_files(id, WHOLE, &[], false, &files)
+}
+
+#[test]
+fn a_look_at_each_photograph_in_large_leaves_all_of_them_sharp() {
+    let all: Vec<_> = (1..=7).map(whole).collect();
+    let rows: Vec<_> = all.iter().collect();
+    let (small, large) = (jpeg(LARGE), jpeg(WHOLE));
+    let mut s = Screen::new();
+    let answer = |s: &mut Screen, want: &WantedPicture, bytes: &[u8]| {
+        let loaded = Ok(LoadedPicture::lab(bytes.to_vec()));
+        s.loads.told(want.picture.id(), want.file, loaded);
+    };
+    for want in s.look(&rows, 430.) {
+        answer(&mut s, &want, &small);
+    }
+    for _ in 0..7 {
+        s.settle(&rows, 430.);
+    }
+    assert_eq!(s.sizes, [Some([431, 323]); 7]);
+    // Five of the large textures fill the whole memory. The next photograph is
+    // opened before the chat had the time to do anything about it, and the
+    // lowest ones have lost their textures in the end.
+    for (id, one) in (1..8).zip(&all).rev() {
+        s.enlarge(id, one, 1280.);
+        // Until then there is the texture of the chat.
+        assert!(id < 7 || s.sizes == [Some([431, 323])]);
+        s.loads.click_large(one.id(), (PeerId(7), MessageId(id)));
+        let wanted = s.enlarge(id, one, 1280.);
+        assert!(wanted.len() == 1 && wanted[0].file == file(b'y', WHOLE));
+        answer(&mut s, &wanted[0], &large);
+        while s.sizes != [Some([1280, 960])] {
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(s.enlarge(id, one, 1280.).is_empty());
+        }
+        assert!(s.held().1 <= TEXTURES);
+    }
+    for _ in 0..14 {
+        assert!(s.settle(&rows, 430.).is_empty());
+    }
+    s.draw(&rows, 430.);
+    assert_eq!(s.sizes, [Some([431, 323]); 7]);
+}
+
+/// Nobody knows yet what the group allows, and the larger file is here.
+#[test]
+fn a_frozen_view_shows_nothing_new_of_a_loaded_file() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 480.);
+    assert!(wanted[0].file == file(b'x', LARGE));
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 480.);
+    let before = s.sizes.clone();
+    // One is being made when the connection breaks.
+    s.enlarge(1, &a, 700.);
+    assert!(s.loads.decoding.is_some());
+    (s.loads.frozen, s.loads.waits) = (Some(a.id()), Some(Waits::Chat));
+    for _ in 0..3 {
+        s.wait(5_000);
+        assert!(s.enlarge(1, &a, 800.).is_empty() && s.loads.decoding.is_none());
+        assert_eq!(s.sizes, before);
+    }
+    assert_eq!(s.word, Some(STALE));
+    // Not even a smaller one.
+    assert!(s.enlarge(1, &a, 100.).is_empty() && s.loads.decoding.is_none());
+    (s.loads.frozen, s.loads.waits) = (None, None);
+    while s.sizes == before {
+        assert!(s.enlarge(1, &a, 800.).is_empty());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(s.word, None);
+}
+
+#[test]
+fn a_large_file_which_does_not_come_leaves_the_small_one() {
+    for readable in [true, false] {
+        let a = picture(1, false);
+        let mut s = Screen::new();
+        let wanted = s.look(&[&a], 200.);
+        s.answer(&wanted[0]);
+        s.settle(&[&a], 200.);
+        s.enlarge(1, &a, 700.);
+        s.wait(200);
+        let wanted = s.enlarge(1, &a, 700.);
+        assert!(wanted[0].file == file(b'x', LARGE));
+        if readable {
+            s.fail(&wanted[0], PictureFailure::Gone);
+        } else {
+            let loaded = Ok(LoadedPicture::lab(vec![1, 2, 3]));
+            s.loads.told(a.id(), wanted[0].file, loaded);
+        }
+        while !s.enlarge(1, &a, 700.).is_empty() || s.loads.decoding.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.enlarge(1, &a, 700.);
+        assert_eq!(s.sizes, [Some([200, 150])]);
+        // Later nothing of it is left in the memory, and the chat asks for the
+        // file which it has had before.
+        let photo = s.loads.photos.values_mut().next().unwrap();
+        (photo.bytes, photo.texture) = (None, None);
+        let wanted = s.look(&[&a], 200.);
+        assert!(wanted[0].file == file(b'm', SMALL));
+        s.answer(&wanted[0]);
+        s.settle(&[&a], 200.);
+        assert_eq!(s.sizes, [Some([200, 150])]);
+        // Another click tries the large one once more, if that has a point.
+        s.loads.click_large(a.id(), (PeerId(7), MessageId(1)));
+        assert_eq!(s.enlarge(1, &a, 700.).len(), usize::from(readable));
+    }
+}
+
+#[test]
+fn by_hand_the_click_which_opens_the_large_view_loads_its_file() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    s.loads.by_hand = true;
+    // A wider window is no click.
+    assert!(s.look(&[&a], 700.).is_empty());
+    s.loads.click_large(a.id(), (PeerId(7), MessageId(1)));
+    assert!(s.enlarge(1, &a, 700.)[0].file == file(b'x', LARGE));
+}
+
+/// The small pictures of a list are drawn before the messages.
+#[test]
+fn a_photograph_without_room_does_not_hold_up_the_small_pictures() {
+    let files = [file(b'y', (1280, 1280))];
+    let giant = |id| Picture::lab_with_files(id, (1280, 1280), &[], false, &files);
+    // 24 MiB hold three of them.
+    let giants: Vec<_> = (1..=4).map(giant).collect();
+    let face = |n| Picture::lab_face(PeerId(n), 1000 + n, &[]);
+    let faces: Vec<_> = (1..=12).map(face).collect();
+    let mut s = Screen::new();
+    let frame = |s: &mut Screen| {
+        let ctx = s.ctx.clone();
+        let (mut wanted, mut sharp) = (vec![], [0, 0]);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            s.loads.begin(ui.ctx());
+            let small = faces.iter().map(|one| (0, one, 44.));
+            let large = giants.iter().map(|one| (1, one, 1280.));
+            for (row, (kind, one, side)) in (1..).zip(small.chain(large)) {
+                let row = (PeerId(7), MessageId(row));
+                let drawn = s.loads.draw(ui.ctx(), row, one, Vec2::splat(side));
+                sharp[kind] += usize::from(drawn.0.is_some());
+            }
+            wanted = s.loads.wanted(ui.ctx());
+        });
+        out.textures_delta.clear();
+        (wanted, sharp)
+    };
+    frame(&mut s);
+    s.wait(200);
+    for want in frame(&mut s).0 {
+        s.answer(&want);
+    }
+    let start = Instant::now();
+    while frame(&mut s).1 != [12, 3] {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The upper one stays blurred and says why.
+    assert!(s.loads.crowded && s.held().1 <= TEXTURES);
+    assert_eq!(frame(&mut s).1, [12, 3]);
+}
+
+#[test]
+fn a_copy_which_is_thrown_away_takes_nothing_along() {
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    // The same photograph in a message which no chat keeps.
+    s.loads.named(&picture(1, false));
+    for _ in 0..3 {
+        s.draw(&[], 200.);
+    }
+    assert!(s.look(&[&a], 200.).is_empty());
+    assert_eq!(s.sizes, [Some([200, 150])]);
+}
+
+#[test]
+fn a_square_photograph_gets_the_points_which_its_file_has() {
+    // Of 2560 x 2560 points, which would not fit into the memory, the largest
+    // file has a quarter.
+    let files = [file(b'x', (800, 800)), file(b'y', (1280, 1280))];
+    let a = Picture::lab_with_files(1, (2560, 2560), &[], false, &files);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 400.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 400.);
+    s.enlarge(1, &a, 2560.);
+    s.wait(200);
+    let wanted = s.enlarge(1, &a, 2560.);
+    s.answer(&wanted[0]);
+    let start = Instant::now();
+    while s.sizes != [Some([1280, 1280])] {
+        assert!(start.elapsed() < Duration::from_secs(60), "{:?}", s.sizes);
+        std::thread::sleep(Duration::from_millis(5));
+        s.enlarge(1, &a, 2560.);
+    }
+}
+
+#[test]
+fn a_word_says_why_the_large_view_is_not_sharp() {
+    use PictureFailure::{Elsewhere, Gone, Later, Wait};
+    let a = picture(1, false);
+    let mut s = Screen::new();
+    let wanted = s.look(&[&a], 200.);
+    s.answer(&wanted[0]);
+    s.settle(&[&a], 200.);
+    // Sharp enough, however long it is open.
+    s.wait(10_000);
+    s.enlarge(1, &a, 200.);
+    assert_eq!(s.word, None);
+    // Mostly the larger file is here at once.
+    let wanted = s.enlarge(1, &a, 700.);
+    assert_eq!((wanted.len(), s.word), (1, None));
+    s.wait(1000);
+    s.enlarge(1, &a, 700.);
+    assert_eq!(s.word, Some("Загрузка…"));
+    for (waits, word) in [
+        (Waits::Connection, "Нет соединения"),
+        (Waits::Chat, "Не обновлено"),
+        (Waits::Message, "Не обновлено"),
+    ] {
+        s.loads.waits = Some(waits);
+        s.enlarge(1, &a, 700.);
+        assert_eq!(s.word, Some(word));
+    }
+    s.loads.waits = None;
+    for (failure, word) in [
+        // The next tries come by themselves.
+        (Later, "Загрузка…"),
+        (Wait(5), "Позже"),
+        (Gone, "Недоступно"),
+        (Elsewhere, "Недоступно"),
+    ] {
+        s.fail(&wanted[0], failure);
+        s.enlarge(1, &a, 700.);
+        assert_eq!(s.word, Some(word), "{failure:?}");
+    }
+    s.loads.click_large(a.id(), (PeerId(7), MessageId(1)));
+    for _ in 0..4 {
+        s.fail(&wanted[0], Later);
+    }
+    s.enlarge(1, &a, 700.);
+    assert_eq!(s.word, Some("Недоступно"));
+    s.loads.click_large(a.id(), (PeerId(7), MessageId(1)));
+    s.answer(&wanted[0]);
+    s.enlarge(1, &a, 700.);
+    assert_eq!(s.word, None);
 }

@@ -1,6 +1,9 @@
 use crate::{
     Startup,
-    chats::{self, question::meant},
+    chats::{
+        self,
+        question::{meant, pressed, settled},
+    },
     model::Model,
     profile::{self, Local, Reply, Settings},
     theme::{Mode, Palette},
@@ -295,7 +298,7 @@ impl App {
 
     fn photo_can_show(&self, ctx: &egui::Context) -> bool {
         self.page == Page::Chats
-            && self.model.auth == Auth::Authorized
+            && self.model.shows_chats()
             && !self.desk.screen_locked
             && !self.unseen(ctx)
             && self.pending.is_none()
@@ -304,13 +307,6 @@ impl App {
             && !self.joining
             && !self.model.split_pick
             && (self.local.is_some() || self.startup.lab)
-    }
-    fn photo_texture<'a>(
-        m: &'a Model,
-        row: (tg::PeerId, tg::MessageId),
-        picture: &'a std::sync::Arc<tg::Picture>,
-    ) -> Option<&'a egui::TextureHandle> {
-        m.loads.viewer_texture(row, picture)
     }
     fn go(&mut self, page: Page) {
         if self.page == Page::Wizard && page != Page::Wizard && !self.wizard.leave() {
@@ -325,6 +321,7 @@ impl App {
         if page != Page::Chats {
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
+            crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.previews = Default::default();
             self.model.typing.clear();
             self.model.profile.forget();
@@ -507,6 +504,7 @@ impl App {
             return;
         }
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         #[cfg(feature = "lab")]
         if self.startup.lab {
@@ -522,6 +520,7 @@ impl App {
         if action != AfterSave::ConfirmProfile {
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
+            crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.change = None;
             self.model.save_document = None;
             self.model.typing.clear();
@@ -743,6 +742,7 @@ impl App {
         self.login_form = Default::default();
         self.model.qr = None;
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
@@ -848,6 +848,29 @@ impl App {
             client.want(self.model.scope, pictures);
         }
     }
+    /// Whatever is on the screen, the account goes on. Nobody sees a chat which
+    /// is `covered` by an open photograph, so nothing says that it is read.
+    fn end_frame(&mut self, ctx: &egui::Context, covered: bool) {
+        self.ask_about_chats(ctx);
+        self.tell_drawn(ctx);
+        self.diagnostics.commands(self.model.commands.len());
+        for command in std::mem::take(&mut self.model.commands) {
+            match command {
+                Command::Typing(_) if covered => (),
+                Command::Read { .. } if covered => self.model.commands.push(command),
+                command => self.submit(command),
+            }
+        }
+        if self.local.is_some() {
+            self.model.capture_view();
+        }
+        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
+            self.dirty(ctx);
+        }
+        if self.job.is_some() || self.wizard.busy() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
     fn shield_ui(&mut self, ui: &mut Ui, action: AfterSave) {
         egui::CentralPanel::default().show(ui,|ui| {
             ui.vertical_centered(|ui| {
@@ -860,7 +883,9 @@ impl App {
                 }
                 if self.confirm_exit {
                     ui.colored_label(Color32::from_rgb(229,90,90), "Несохранённые изменения и черновики будут потеряны.");
-                    if meant(&ui.button("Подтверждаю выход без сохранения")) {
+                    let ready = settled(ui.ctx(), "exit");
+                    let lose = egui::Button::new("Подтверждаю выход без сохранения");
+                    if pressed(&ui.add_enabled(ready, lose)) {
                         self.joining=true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -873,6 +898,7 @@ impl App {
     }
     fn lock_saved(&mut self, ctx: &egui::Context) {
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         self.diagnostics = Default::default();
         let client = self.client.take();
@@ -1252,6 +1278,52 @@ impl App {
                     };
                     self.model.ingest(scope, answer);
                 }
+                Command::ReadPins {
+                    scope: sent,
+                    pane,
+                    request,
+                    peer,
+                    ref ticket,
+                } if self.model.offline_fixture && sent == scope && ticket.strong_count() > 0 => {
+                    let ids = crate::chats::pinned_bar::fixture_ids(&self.model, pane, peer);
+                    let complete = ids.is_some();
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Pins {
+                            scope,
+                            pane,
+                            request,
+                            peer,
+                            ids,
+                            rows: vec![],
+                            complete,
+                            needs_refresh: false,
+                            deferred: false,
+                        },
+                    );
+                }
+                Command::ClosePins {
+                    scope: sent,
+                    pane,
+                    request,
+                    peer,
+                    ..
+                } if self.model.offline_fixture && sent == scope => {
+                    self.model.ingest(
+                        scope,
+                        tg::Event::Pins {
+                            scope,
+                            pane,
+                            request,
+                            peer,
+                            ids: None,
+                            rows: vec![],
+                            complete: false,
+                            needs_refresh: false,
+                            deferred: false,
+                        },
+                    );
+                }
                 Command::StartGlobalSearch {
                     scope: sent,
                     search,
@@ -1327,6 +1399,7 @@ impl App {
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+        crate::chats::pinned_bar::close_all(&mut self.model);
         crate::chats::revoke_inline_copy(ctx);
         // No more completions can arrive. Apply the offline transition before
         // exposing reconnect so cached rows, requests and consent are revoked.
@@ -1362,6 +1435,7 @@ impl App {
     fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
         if auth != Auth::Authorized {
             crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+            crate::chats::pinned_bar::close_all(&mut self.model);
             crate::chats::revoke_inline_copy(ctx);
         }
         // Refresh slot status without discarding a reorder in progress.
@@ -1405,6 +1479,7 @@ impl App {
                         self.pass_exists = true;
                         self.reset_proxy_input();
                         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                        crate::chats::pinned_bar::close_all(&mut self.model);
                         crate::chats::revoke_inline_copy(ctx);
                         self.activate(self.settings.active);
                         self.start.opened();
@@ -1416,6 +1491,7 @@ impl App {
                     }
                     Ok(Completion::Switched(selection)) => {
                         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                        crate::chats::pinned_bar::close_all(&mut self.model);
                         crate::chats::revoke_inline_copy(ctx);
                         self.settings = selection.settings;
                         self.reset_slot(self.settings.active);
@@ -1564,6 +1640,7 @@ impl App {
             #[cfg(feature = "lab")]
             if self.startup.lab {
                 crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                crate::chats::pinned_bar::close_all(&mut self.model);
                 crate::chats::revoke_inline_copy(ctx);
                 self.lab_drafts.clear();
                 self.settings.slots = profile
@@ -2345,10 +2422,14 @@ impl App {
                     self.back();
                 }
                 if self.model.auth == Auth::Authorized && self.client.is_some() {
+                    let end = |ui: &mut Ui| {
+                        let ready = settled(ui.ctx(), "sign-out");
+                        ui.add_enabled_ui(ready, |ui| p.action(ui, "Завершить этот сеанс", false))
+                            .inner
+                    };
                     if !self.model.pending.is_empty() || !self.model.send_requested.is_empty() {
                         ui.label("Сначала проверьте неподтверждённые сообщения.");
-                    } else if meant(&p.action(ui, "Завершить этот сеанс", false))
-                    {
+                    } else if pressed(&end(ui)) {
                         self.model.drop_group();
                         crate::chats::question::withdraw(&mut self.model);
                         self.model.drop_channel();
@@ -2438,7 +2519,14 @@ impl eframe::App for App {
             || crate::chats::global_search::privacy_lost(ctx)
         {
             crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+            crate::chats::pinned_bar::close_all(&mut self.model);
             crate::chats::revoke_inline_copy(ctx);
+        } else {
+            crate::chats::pinned_bar::reconcile_before_poll(
+                &mut self.model,
+                self.settings.theme.streamer,
+                crate::chats::pinned_bar::viewport_width(ctx),
+            );
         }
         let account = if self.photo_viewer.is_open() {
             None
@@ -2460,6 +2548,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         let unseen = self.unseen(ctx);
+        self.photo_viewer.freeze(&mut self.model);
         self.model.loads.tidy(ctx, unseen);
         if let Some(account) = account {
             account.apply(self, ctx);
@@ -2482,23 +2571,21 @@ impl eframe::App for App {
         self.model.loads.begin(&ctx);
         let revoked = std::mem::take(&mut self.photo_viewer_revoke);
         let allowed = !revoked && self.photo_can_show(&ctx);
-        let drawn = self.photo_viewer.draw(
-            &ctx,
-            &self.model,
-            self.settings.theme.streamer,
-            allowed,
-            Self::photo_texture,
-        );
-        if drawn.outcome != crate::photo_viewer_egui::Outcome::Hidden {
+        let outcome =
+            self.photo_viewer
+                .draw(&ctx, &mut self.model, self.settings.theme.streamer, allowed);
+        if outcome != crate::photo_viewer_egui::Outcome::Hidden {
             crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
-            if let Some(keep) = drawn.keep.filter(|keep| keep.scope == self.model.scope) {
-                self.model
-                    .loads
-                    .touch_viewer((keep.peer, keep.message), keep.photo, keep.texture);
-                ctx.request_repaint_after(Duration::from_secs(10));
-            }
+            crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.typing.clear();
-            self.tell_drawn(&ctx);
+            match outcome {
+                crate::photo_viewer_egui::Outcome::Showing => self.end_frame(&ctx, true),
+                // Nobody needs its larger file any more. The chats say in the
+                // next frame what they need.
+                crate::photo_viewer_egui::Outcome::Dismissed => ctx.request_repaint(),
+                // A lock may have closed it, and nothing leaves behind that.
+                _ => self.tell_drawn(&ctx),
+            }
             return;
         }
         // Not under an open photograph, so that the list behind it stays ready.
@@ -2742,16 +2829,14 @@ impl eframe::App for App {
                 None => (),
             }
             let allowed = self.photo_can_show(&ctx);
-            if self.photo_viewer.begin(
-                &ctx,
-                &self.model,
-                self.settings.theme.streamer,
-                allowed,
-                Self::photo_texture,
-            ) {
+            if self
+                .photo_viewer
+                .begin(&ctx, &mut self.model, self.settings.theme.streamer, allowed)
+            {
                 // A full photo modal hides the global-search list. Revoke
                 // its lease and editor before any subsequent worker poll.
                 crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
+                crate::chats::pinned_bar::close_all(&mut self.model);
                 crate::chats::revoke_inline_copy(&ctx);
             } else {
                 self.photo_viewer.restore_focus(
@@ -2807,22 +2892,15 @@ impl eframe::App for App {
         crate::contacts::window::show(&ctx, &mut self.model, p);
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
-        self.ask_about_chats(&ctx);
         self.sync_inline_copy(&ctx);
-        self.tell_drawn(&ctx);
-        self.diagnostics.commands(self.model.commands.len());
-        for command in std::mem::take(&mut self.model.commands) {
-            self.submit(command);
-        }
-        if self.local.is_some() {
-            self.model.capture_view();
-        }
-        if !self.save_error && self.model.draft_changed && self.save_at.is_none() {
-            self.dirty(&ctx);
-        }
-        if self.job.is_some() || self.wizard.busy() {
-            ctx.request_repaint_after(Duration::from_millis(150));
-        }
+        let pin_visible = self.photo_can_show(&ctx) && !self.photo_viewer.is_open();
+        crate::chats::pinned_bar::auto_load_drawn(
+            &ctx,
+            &mut self.model,
+            self.settings.theme.streamer,
+            pin_visible,
+        );
+        self.end_frame(&ctx, false);
     }
     fn output_hook(&mut self, _: &egui::Context, _: &mut egui::FullOutput) {
         self.diagnostics.end_frame();
@@ -2870,6 +2948,7 @@ mod tests {
     mod next_send;
     mod notify_defaults;
     mod photo_viewer;
+    mod pinned_bar;
     mod start;
     mod streamer;
     mod unlock;

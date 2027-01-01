@@ -10,6 +10,7 @@ use tg::{Event as Update, MessageId, News, PeerId};
 mod arrivals;
 mod away;
 mod connection;
+mod photograph;
 
 const PEER: PeerId = PeerId(1);
 

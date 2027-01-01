@@ -701,7 +701,8 @@ fn signing_out_revokes_the_permission_and_says_what_is_unknown() {
     // The worker is idle and never told to connect.
     network::attach_idle_worker(&mut lab);
     lab.app.go(Page::SignOut);
-    lab.click("Завершить этот сеанс");
+    lab.draw(vec![]);
+    click(&mut lab, "Завершить этот сеанс");
     assert_eq!(ticket.strong_count(), 0);
     let m = &lab.app.model;
     assert!(m.new_group.chosen().is_empty() && m.new_group.title.is_empty());
@@ -909,4 +910,20 @@ fn a_removed_contact_leaves_the_choice_at_once() {
     lab.draw(vec![]);
     assert_eq!(chosen(&lab), before[1..]);
     assert!(shows(&mut lab, "Больше нет в контактах и в выборе: 1."));
+}
+
+/// The window was busy, and egui gives the click to the place where the pointer
+/// has gone in the meantime.
+#[test]
+fn a_click_on_cancel_creates_no_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = stand(&temp, vec2(1340., 950.));
+    named(&mut lab, &[FAR]);
+    let made = |lab: &Lab| lab.app.model.dialogs.iter().any(|d| d.title == TITLE);
+    super::chat_removal::drift(&mut lab, "Отмена", "Создать");
+    lab.draw(vec![]);
+    assert!(!made(&lab));
+    click(&mut lab, "Создать");
+    lab.draw(vec![]);
+    assert!(made(&lab));
 }

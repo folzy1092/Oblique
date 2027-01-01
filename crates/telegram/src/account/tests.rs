@@ -1031,6 +1031,7 @@ mod peer_cache;
 mod peer_dialog;
 mod people;
 mod pictures;
+mod pins;
 mod polls;
 mod preflight;
 mod profile;

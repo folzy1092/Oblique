@@ -1,32 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native egui adapter for the admitted-photo viewer. No loader, cache,
-//! network, disk, image transform or retained texture handle lives here.
+//! The large view as a modal window of egui. The caller brings the texture of
+//! a photograph which may be shown in this frame, or None to close the view.
 //!
-//! The caller owns the route/lock/streamer checks, resolves the exact current
-//! row and its currently admitted sharp texture each frame, and supplies
-//! None immediately on revocation. Draw before ordinary chat shortcuts;
-//! every outcome except Hidden fences ordinary chat input, including a
-//! revocation frame and held-button/key release. On explicit Dismissed,
-//! the caller may queue focus restoration once, only when Hidden returns
-//! and the original opener is still valid. Revoked must discard old focus.
-//! Ordinary shortcuts and history effects must honor that fence even if
-//! chat widgets were already laid out; no event may be replayed.
+//! Every outcome except Hidden means that the chat below is not drawn and gets
+//! no input. That holds for the frame which closes the view as well, because
+//! the click or the key of that frame belongs to the view.
 
-use crate::photo_viewer_state::{Current, Viewer};
+use crate::photo_viewer_state::{self as viewer, Viewer};
 use eframe::egui::{
-    self, Color32, Context, Event, Frame, Id, Key, Modal, Modifiers, MouseWheelUnit, Pos2, Rect,
-    Sense, TextureHandle, TextureId, Vec2, pos2, vec2,
+    self, Color32, Context, Event, EventFilter, Frame, Id, Key, Modal, Modifiers, MouseWheelUnit,
+    Pos2, Rect, Role, Sense, TextureHandle, Vec2, WidgetInfo, gui_zoom::kb_shortcuts, pos2, vec2,
 };
+
+/// Of a button or a key.
+const STEP: f64 = 1.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// No viewer and no pending closing-input fence.
     Hidden,
-    /// Modal visible; ordinary chat input remains blocked.
     Showing,
-    /// An actual modal dismissal consumed this event; don't replay it.
+    /// The person has closed it.
     Dismissed,
-    /// Formerly open, but admission or geometry failed. No old focus restore.
+    /// It may not be shown any more, or there is no room for it.
     Revoked,
 }
 
@@ -45,6 +40,14 @@ fn draw_size(screen: Vec2) -> Option<Vec2> {
         (screen.x - 64.0).min(32_768.0),
         (screen.y - 120.0).min(32_768.0),
     ))
+}
+
+/// The size in points for which the texture has to be good enough. None if the
+/// window is too small for the view.
+pub(crate) fn detail(viewer: &Viewer, ctx: &Context) -> Option<Vec2> {
+    let room = draw_size(ctx.content_rect().size())?;
+    let [w, h] = viewer.detail([room.x.into(), room.y.into()])?;
+    Some(vec2(w as f32, h as f32))
 }
 
 /// Raw input only: no synthetic smooth-scroll tail or animation. Positive
@@ -73,27 +76,55 @@ fn zoom_factor(events: &[Event]) -> f64 {
     log.clamp(-2.0, 2.0).exp()
 }
 
-fn input_held(ctx: &Context) -> bool {
-    ctx.input(|input| input.pointer.any_down() || !input.keys_down.is_empty())
-}
-
-/// Keep the fence through the release frame so a held pointer or key
-/// cannot act on an obscured chat after its viewer closes.
-fn input_releasing(ctx: &Context) -> bool {
-    ctx.input(|input| {
-        input.pointer.any_down()
-            || !input.keys_down.is_empty()
-            || input.events.iter().any(|e| {
-                matches!(
-                    e,
-                    Event::Key { pressed: false, .. } | Event::PointerButton { pressed: false, .. }
-                )
-            })
+/// Ctrl or Cmd with plus, minus and zero, which otherwise change the size of
+/// the interface at the end of the frame.
+fn zoom_keys(ctx: &Context, frame: &viewer::Frame) -> Option<f64> {
+    use kb_shortcuts::{ZOOM_IN, ZOOM_IN_SECONDARY, ZOOM_OUT, ZOOM_RESET};
+    ctx.input_mut(|i| {
+        let mut target = None;
+        for (keys, zoom) in [
+            (ZOOM_IN, frame.zoom * STEP),
+            (ZOOM_IN_SECONDARY, frame.zoom * STEP),
+            (ZOOM_OUT, frame.zoom / STEP),
+            (ZOOM_RESET, frame.fill),
+        ] {
+            if i.consume_shortcut(&keys) {
+                target = Some(zoom);
+            }
+        }
+        target
     })
 }
 
-/// Transparent, input-only layer. No image or identifying content is drawn
-/// when admission has been lost, but pointer events remain in the modal.
+fn opening(id: Id) -> Id {
+    id.with("opening-click")
+}
+
+/// A click has opened the view in this frame.
+pub(crate) fn opened(ctx: &Context, id: Id) {
+    let click = ctx.input(|i| (i.time, i.pointer.interact_pos()));
+    ctx.data_mut(|d| d.insert_temp(opening(id), click));
+}
+
+/// Whether a click here still belongs to the series whose first one has opened
+/// the view. An impatient person clicks more than twice.
+fn opening_echo(ctx: &Context, id: Id) -> bool {
+    let (now, to) = ctx.input(|i| (i.time, i.pointer.interact_pos()));
+    let last = ctx.data(|d| d.get_temp::<(f64, Option<Pos2>)>(opening(id)));
+    let echo = ctx.options(|o| {
+        let options = &o.input_options;
+        let near = |(from, to): (Pos2, Pos2)| from.distance(to) < options.max_click_dist;
+        last.is_some_and(|(at, from)| {
+            now - at < options.max_double_click_delay && from.zip(to).is_some_and(near)
+        })
+    });
+    if echo && ctx.input(|i| i.pointer.primary_clicked()) {
+        opened(ctx, id);
+    }
+    echo
+}
+
+/// Shows nothing and takes the input of this frame.
 fn shield(ctx: &Context, id: Id) {
     let size = ctx.content_rect().size();
     if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 {
@@ -108,61 +139,46 @@ fn shield(ctx: &Context, id: Id) {
     });
 }
 
-/// Paint a genuine modal above chat widgets. The texture identity and
-/// resolution must match the actual borrowed handle, even if an adapter
-/// mistakenly supplies an older identity with a replacement texture.
-pub(crate) fn show<P: Copy + Eq>(
-    viewer: &mut Viewer<P, TextureId>,
+/// With a word if the texture is not good enough yet.
+pub(crate) fn show(
+    viewer: &mut Viewer,
     ctx: &Context,
     id: Id,
-    current: Option<&Current<'_, P, TextureId, TextureHandle>>,
+    texture: Option<(&TextureHandle, Option<&'static str>)>,
 ) -> Outcome {
     let fence = id.with("dismissed-frame");
     let frame_nr = ctx.cumulative_frame_nr();
+    let closed = |outcome| {
+        ctx.data_mut(|d| d.insert_temp(fence, (frame_nr, outcome)));
+        ctx.request_repaint();
+        outcome
+    };
     if let Some((frame, outcome)) = ctx.data_mut(|d| d.get_temp::<(u64, Outcome)>(fence)) {
-        if frame == frame_nr || input_releasing(ctx) {
+        // Another pass of the same frame has the same input. A key which is
+        // still held in the next one does not keep the chat away.
+        if frame == frame_nr {
             viewer.close();
             shield(ctx, id);
-            // The final release still needs a quiet frame without the modal.
-            // Otherwise a sleeping UI could leave the transparent shield
-            // registered until the next unrelated click. Do not busy-repaint
-            // for the entire time a key or button is held.
-            if !input_held(ctx) {
-                ctx.request_repaint();
-            }
             return outcome;
         }
         ctx.data_mut(|d| d.remove::<(u64, Outcome)>(fence));
     }
-    let was_open = viewer.is_open();
-    let revoke = || {
-        if was_open {
-            ctx.data_mut(|d| d.insert_temp(fence, (frame_nr, Outcome::Revoked)));
-            shield(ctx, id);
-            ctx.request_repaint();
-            Outcome::Revoked
-        } else {
-            Outcome::Hidden
-        }
-    };
-    let current = current.filter(|c| {
-        c.key.texture == c.handle.id()
-            && c.pixels.map(|x| x as usize) == c.handle.resolution()
-            && ctx.input(|i| i.focused)
-    });
-    if !viewer.reconcile(current) {
-        return revoke();
+    if !viewer.is_open() {
+        return Outcome::Hidden;
     }
-    let Some(size) = draw_size(ctx.content_rect().size()) else {
+    let texture = texture.filter(|_| ctx.input(|i| i.focused));
+    let room = draw_size(ctx.content_rect().size());
+    let room = room.map(|size| (size, [f64::from(size.x), f64::from(size.y)]));
+    let frame = room.and_then(|(_, view)| viewer.frame(view));
+    let (Some((texture, word)), Some((size, view)), Some(mut frame)) = (texture, room, frame)
+    else {
         viewer.close();
-        return revoke();
+        shield(ctx, id);
+        return closed(Outcome::Revoked);
     };
-    let view = [f64::from(size.x), f64::from(size.y)];
-    let Some(initial) = viewer.frame(current, view) else {
-        return revoke();
-    };
-    let mut zoom = initial.zoom;
     let first_pass = ctx.current_pass_index() == 0;
+    let echo = opening_echo(ctx, id);
+    let pressed = |button: egui::Response| button.clicked() && first_pass && !echo;
     let result = Modal::new(id)
         .backdrop_color(Color32::from_black_alpha(224))
         .frame(Frame::new().fill(Color32::from_gray(24)).inner_margin(8))
@@ -175,31 +191,37 @@ pub(crate) fn show<P: Copy + Eq>(
             ui.visuals_mut().clone_from(&visuals);
             let mut close = false;
             let center = [view[0] / 2.0, view[1] / 2.0];
+            let top = ctx.memory(|m| m.top_modal_layer() == Some(ui.layer_id()));
+            if top
+                && first_pass
+                && let Some(target) = zoom_keys(ctx, &frame)
+            {
+                viewer.zoom(view, target, center);
+                frame = viewer.frame(view).unwrap_or(frame);
+            }
             ui.horizontal_wrapped(|ui| {
-                close |= ui.button("Закрыть").clicked() && first_pass;
-                if ui
-                    .add_enabled(zoom > 1.0, egui::Button::new("Уменьшить"))
-                    .clicked()
-                    && first_pass
-                {
-                    viewer.zoom(current, view, zoom / 1.25, center);
+                let zoom = frame.zoom;
+                close |= pressed(ui.button("Закрыть"));
+                let less = egui::Button::new("Уменьшить");
+                if pressed(ui.add_enabled(zoom > 1.0, less)) {
+                    viewer.zoom(view, zoom / STEP, center);
                 }
-                if ui
-                    .add_enabled(zoom < 8.0, egui::Button::new("Увеличить"))
-                    .clicked()
-                    && first_pass
-                {
-                    viewer.zoom(current, view, zoom * 1.25, center);
+                let more = egui::Button::new("Увеличить");
+                if pressed(ui.add_enabled(zoom < frame.limit, more)) {
+                    viewer.zoom(view, zoom * STEP, center);
                 }
-                if ui.button("По размеру окна").clicked() && first_pass {
-                    viewer.zoom(current, view, 1.0, center);
+                if pressed(ui.button("По размеру окна")) {
+                    viewer.zoom(view, frame.fill, center);
                 }
-                zoom = viewer.frame(current, view).map_or(1.0, |f| f.zoom);
-                ui.label(format!("{:.0}%", zoom * 100.0));
+                frame = viewer.frame(view).unwrap_or(frame);
+                ui.label(format!("{:.0}%", frame.zoom * 100.0));
+                if let Some(word) = word {
+                    ui.label(word);
+                }
             });
 
             let (canvas, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-            let top = ctx.memory(|m| m.top_modal_layer() == Some(ui.layer_id()));
+            response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Фотография"));
             if top {
                 // The outside/backdrop also blocks wheel, not just the canvas.
                 ctx.input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
@@ -207,15 +229,25 @@ pub(crate) fn show<P: Copy + Eq>(
             if top && first_pass && !close {
                 if response.dragged_by(egui::PointerButton::Primary) {
                     let delta = response.drag_delta();
-                    viewer.pan(current, view, [f64::from(delta.x), f64::from(delta.y)]);
+                    viewer.pan(view, [f64::from(delta.x), f64::from(delta.y)]);
                 }
                 if let Some(pos) = response.hover_pos() {
                     let factor = ctx.input(|input| zoom_factor(&input.events));
                     if factor != 1.0 {
-                        viewer.zoom(current, view, zoom * factor, point(pos, canvas));
+                        viewer.zoom(view, frame.zoom * factor, point(pos, canvas));
                     }
                 }
                 if response.has_focus() {
+                    // Otherwise egui also goes to a button with them.
+                    let filter = EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    };
+                    ctx.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
+                }
+                // From one button to another they still lead.
+                if ctx.memory(|m| m.focused().is_none_or(|id| id == response.id)) {
                     let delta = ctx.input_mut(|i| {
                         let step = 32.0;
                         let mut delta = [0.0, 0.0];
@@ -232,12 +264,12 @@ pub(crate) fn show<P: Copy + Eq>(
                         delta
                     });
                     if delta != [0.0, 0.0] {
-                        viewer.pan(current, view, delta);
+                        viewer.pan(view, delta);
                     }
                 }
             }
 
-            if let Some(frame) = viewer.frame(current, view) {
+            if let Some(frame) = viewer.frame(view) {
                 let [x, y] = frame.image.min.map(|value| value as f32);
                 let [w, h] = frame.image.size.map(|value| value as f32);
                 let image = Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h));
@@ -245,6 +277,7 @@ pub(crate) fn show<P: Copy + Eq>(
                 painter.rect_filled(canvas, 0.0, Color32::BLACK);
                 if top
                     && first_pass
+                    && !echo
                     && response.clicked_by(egui::PointerButton::Primary)
                     && response
                         .interact_pointer_pos()
@@ -256,7 +289,7 @@ pub(crate) fn show<P: Copy + Eq>(
                 }
                 if !close {
                     painter.image(
-                        frame.handle.id(),
+                        texture.id(),
                         image,
                         Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
                         Color32::WHITE,
@@ -265,11 +298,11 @@ pub(crate) fn show<P: Copy + Eq>(
             }
             close
         });
-    if first_pass && result.is_top_modal && (result.inner || result.should_close()) {
+    let outside = result.backdrop_response.clicked();
+    let close = result.inner || result.should_close() && !(echo && outside);
+    if first_pass && result.is_top_modal && close {
         viewer.close();
-        ctx.data_mut(|d| d.insert_temp(fence, (frame_nr, Outcome::Dismissed)));
-        ctx.request_repaint();
-        Outcome::Dismissed
+        closed(Outcome::Dismissed)
     } else {
         Outcome::Showing
     }
@@ -278,291 +311,129 @@ pub(crate) fn show<P: Copy + Eq>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::photo_viewer_state::Key as PhotoKey;
-    use eframe::egui::{ColorImage, RawInput, TextureOptions};
+    use eframe::egui::{ColorImage, PointerButton, RawInput, TextureOptions};
 
-    fn key(texture: TextureId) -> PhotoKey<u32, TextureId> {
-        PhotoKey {
-            account: 1,
-            generation: 1,
-            scene: 1,
-            peer: 5,
-            message: 9,
-            photo: 22,
-            texture,
+    struct Stand {
+        ctx: Context,
+        viewer: Viewer,
+        texture: TextureHandle,
+    }
+
+    impl Stand {
+        /// With an open photograph.
+        fn new() -> Self {
+            let ctx = Context::default();
+            let image = ColorImage::filled([8, 4], Color32::WHITE);
+            let texture = ctx.load_texture("synthetic photo", image, TextureOptions::LINEAR);
+            let mut stand = Self {
+                ctx,
+                viewer: Viewer::default(),
+                texture,
+            };
+            stand.open();
+            stand
         }
-    }
 
-    fn image(ctx: &Context, color: Color32) -> TextureHandle {
-        ctx.load_texture(
-            "synthetic photo",
-            ColorImage::filled([8, 4], color),
-            TextureOptions::LINEAR,
-        )
-    }
+        fn open(&mut self) {
+            self.viewer.open((1280, 640));
+            for _ in 0..3 {
+                assert_eq!(self.draw(vec![]), Outcome::Showing);
+            }
+        }
 
-    fn draw(
-        ctx: &Context,
-        viewer: &mut Viewer<u32, TextureId>,
-        current: Option<&Current<'_, u32, TextureId, TextureHandle>>,
-        events: Vec<Event>,
-    ) -> Outcome {
-        draw_observed(ctx, viewer, current, events).0
-    }
+        fn draw(&mut self, events: Vec<Event>) -> Outcome {
+            self.frame(true, events).0
+        }
 
-    fn draw_observed(
-        ctx: &Context,
-        viewer: &mut Viewer<u32, TextureId>,
-        current: Option<&Current<'_, u32, TextureId, TextureHandle>>,
-        events: Vec<Event>,
-    ) -> (Outcome, bool) {
-        let mut outcome = Outcome::Hidden;
-        let mut underlying_clicked = false;
-        let mut output = ctx.run_ui(
-            RawInput {
+        /// The outcome and whether the chat below has been clicked.
+        fn frame(&mut self, allowed: bool, events: Vec<Event>) -> (Outcome, bool) {
+            let mut result = (Outcome::Hidden, false);
+            let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 650.))),
                 focused: true,
                 events,
                 ..Default::default()
-            },
-            |ui| {
+            };
+            let (ctx, viewer) = (self.ctx.clone(), &mut self.viewer);
+            let texture = allowed.then_some(&self.texture);
+            let mut output = ctx.run_ui(input, |ui| {
                 let below = ui.interact(
                     Rect::from_min_size(Pos2::ZERO, vec2(16.0, 16.0)),
                     Id::unique("underlying chat"),
                     Sense::click(),
                 );
-                outcome = show(viewer, ui.ctx(), Id::unique("photo viewer"), current);
-                if outcome != Outcome::Hidden {
-                    assert!(!below.clicked(), "modal click leaked to chat");
-                }
-                underlying_clicked |= below.clicked();
-            },
-        );
-        // The lab has no renderer; discard deltas explicitly as App::Lab does.
-        output.textures_delta.clear();
-        (outcome, underlying_clicked)
+                let outcome = show(
+                    viewer,
+                    ui.ctx(),
+                    Id::unique("photo viewer"),
+                    texture.map(|t| (t, None)),
+                );
+                assert!(outcome == Outcome::Hidden || !below.clicked());
+                result = (outcome, result.1 | below.clicked());
+            });
+            output.textures_delta.clear();
+            result
+        }
     }
 
-    #[test]
-    fn actual_egui_escape_closes_modal_once_without_reopening() {
-        let ctx = Context::default();
-        let texture = image(&ctx, Color32::WHITE);
-        let c = Current {
-            key: key(texture.id()),
-            pixels: [8, 4],
-            handle: &texture,
-        };
-        let mut viewer = Viewer::default();
-        assert!(viewer.open(Some(&c)));
-        for _ in 0..3 {
-            assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Showing);
-        }
-        let escape = |pressed| Event::Key {
+    fn escape(pressed: bool) -> Event {
+        Event::Key {
             key: Key::Escape,
             physical_key: None,
             pressed,
             repeat: false,
             modifiers: Modifiers::NONE,
-        };
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![escape(true)]),
-            Outcome::Dismissed
-        );
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![]),
-            Outcome::Dismissed
-        );
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![escape(false)]),
-            Outcome::Dismissed
-        );
-        assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
-    }
-
-    #[test]
-    fn actual_egui_backdrop_click_and_revocation() {
-        let ctx = Context::default();
-        let texture = image(&ctx, Color32::WHITE);
-        let c = Current {
-            key: key(texture.id()),
-            pixels: [8, 4],
-            handle: &texture,
-        };
-        let mut viewer = Viewer::default();
-        viewer.open(Some(&c));
-        for _ in 0..3 {
-            assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Showing);
         }
-        let pos = pos2(2., 2.);
-        let button = |pressed| Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
+    }
+
+    const BESIDE: Pos2 = pos2(2.0, 2.0);
+
+    fn button(pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: BESIDE,
+            button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
-        };
-        assert_eq!(
-            draw(
-                &ctx,
-                &mut viewer,
-                Some(&c),
-                vec![Event::PointerMoved(pos), button(true)]
-            ),
-            Outcome::Showing
-        );
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![button(false)]),
-            Outcome::Dismissed
-        );
-        viewer.open(Some(&c));
-        assert_eq!(draw(&ctx, &mut viewer, None, vec![]), Outcome::Revoked);
-        assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
-    }
-
-    #[test]
-    fn adapter_never_shows_a_stale_texture_witness() {
-        let ctx = Context::default();
-        let old = image(&ctx, Color32::WHITE);
-        let replacement = image(&ctx, Color32::RED);
-        let c = Current {
-            key: key(old.id()),
-            pixels: [8, 4],
-            handle: &old,
-        };
-        let spoof = Current {
-            handle: &replacement,
-            ..c
-        };
-        let mut viewer = Viewer::default();
-        viewer.open(Some(&c));
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&spoof), vec![]),
-            Outcome::Revoked
-        );
-        assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
-    }
-
-    #[test]
-    fn revocation_fences_concurrent_escape_and_background_release() {
-        let ctx = Context::default();
-        let texture = image(&ctx, Color32::WHITE);
-        let c = Current {
-            key: key(texture.id()),
-            pixels: [8, 4],
-            handle: &texture,
-        };
-        let mut viewer = Viewer::default();
-        viewer.open(Some(&c));
-        for _ in 0..3 {
-            assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Showing);
         }
-        let pos = pos2(2.0, 2.0);
-        let pointer = |pressed| Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        let escape = |pressed| Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        assert_eq!(
-            draw(
-                &ctx,
-                &mut viewer,
-                Some(&c),
-                vec![Event::PointerMoved(pos), pointer(true)]
-            ),
-            Outcome::Showing
-        );
-        assert_eq!(
-            draw(&ctx, &mut viewer, None, vec![pointer(false), escape(true)]),
-            Outcome::Revoked
-        );
-        assert!(!ctx.input(|i| i.key_pressed(Key::Escape)));
-        assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Revoked);
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![escape(false)]),
-            Outcome::Revoked
-        );
-        assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Hidden);
     }
 
     #[test]
-    fn final_release_requests_quiet_frame_and_next_click_reaches_chat() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
+    fn escape_closes_it_once_and_a_held_key_keeps_nothing_away() {
+        let mut stand = Stand::new();
+        assert_eq!(stand.draw(vec![escape(true)]), Outcome::Dismissed);
+        // The key is still down.
+        assert_eq!(stand.draw(vec![]), Outcome::Hidden);
+        assert_eq!(stand.draw(vec![escape(false)]), Outcome::Hidden);
+        assert!(!stand.viewer.is_open());
+        assert!(stand.ctx.memory(|m| m.top_modal_layer().is_none()));
+    }
 
-        let ctx = Context::default();
-        let texture = image(&ctx, Color32::WHITE);
-        let c = Current {
-            key: key(texture.id()),
-            pixels: [8, 4],
-            handle: &texture,
-        };
-        let mut viewer = Viewer::default();
-        viewer.open(Some(&c));
-        for _ in 0..3 {
-            assert_eq!(draw(&ctx, &mut viewer, Some(&c), vec![]), Outcome::Showing);
-        }
-        let escape = |pressed| Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![escape(true)]),
-            Outcome::Dismissed
-        );
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![]),
-            Outcome::Dismissed
-        );
-        let repaints = Arc::new(AtomicUsize::new(0));
-        let observed = repaints.clone();
-        ctx.set_repaint_observer(move |request| {
-            if request.delay.is_zero() {
-                observed.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert_eq!(
-            draw(&ctx, &mut viewer, Some(&c), vec![escape(false)]),
-            Outcome::Dismissed
-        );
-        assert!(
-            repaints.load(Ordering::Relaxed) > 0,
-            "release must schedule a quiet follow-up"
-        );
-        assert_eq!(draw(&ctx, &mut viewer, None, vec![]), Outcome::Hidden);
-        assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+    #[test]
+    fn a_click_beside_it_closes_it_and_only_the_next_one_reaches_the_chat() {
+        let mut stand = Stand::new();
+        let press = vec![Event::PointerMoved(BESIDE), button(true)];
+        assert_eq!(stand.draw(press), Outcome::Showing);
+        let released = stand.frame(true, vec![button(false)]);
+        assert_eq!(released, (Outcome::Dismissed, false));
+        assert_eq!(stand.frame(true, vec![]), (Outcome::Hidden, false));
+        let pressed = stand.frame(true, vec![button(true)]);
+        assert_eq!(pressed, (Outcome::Hidden, false));
+        let released = stand.frame(true, vec![button(false)]);
+        assert_eq!(released, (Outcome::Hidden, true));
+    }
 
-        let pos = pos2(2.0, 2.0);
-        let button = |pressed| Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        assert_eq!(
-            draw_observed(
-                &ctx,
-                &mut viewer,
-                None,
-                vec![Event::PointerMoved(pos), button(true)]
-            ),
-            (Outcome::Hidden, false)
-        );
-        assert_eq!(
-            draw_observed(&ctx, &mut viewer, None, vec![button(false)]),
-            (Outcome::Hidden, true)
-        );
+    #[test]
+    fn a_photograph_which_may_not_be_shown_closes_and_stays_closed() {
+        let mut stand = Stand::new();
+        assert_eq!(stand.frame(false, vec![]).0, Outcome::Revoked);
+        assert_eq!(stand.draw(vec![]), Outcome::Hidden);
+        // The click and the key of that frame do not reach the chat.
+        stand.open();
+        stand.draw(vec![Event::PointerMoved(BESIDE), button(true)]);
+        let events = vec![button(false), escape(true)];
+        assert_eq!(stand.frame(false, events), (Outcome::Revoked, false));
+        assert!(!stand.ctx.input(|i| i.key_pressed(Key::Escape)));
+        assert_eq!(stand.frame(true, vec![]), (Outcome::Hidden, false));
     }
 
     #[test]

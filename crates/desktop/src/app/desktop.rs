@@ -298,6 +298,7 @@ impl App {
             self.photo_viewer_revoke = true;
             crate::chats::revoke_inline_copy(ctx);
             crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+            crate::chats::pinned_bar::close_all(&mut self.model);
             self.desk.hidden = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -363,6 +364,7 @@ impl App {
                     self.settings.theme.streamer.set(mode, !on);
                     if !on {
                         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                        crate::chats::pinned_bar::close_all(&mut self.model);
                     }
                     self.dirty(ctx);
                 }
@@ -372,6 +374,7 @@ impl App {
                     if on {
                         crate::chats::revoke_inline_copy(ctx);
                         crate::chats::global_search::cancel_with_context(&mut self.model, ctx);
+                        crate::chats::pinned_bar::close_all(&mut self.model);
                     }
                     self.desk.screen_locked = on;
                 }
@@ -403,11 +406,14 @@ impl App {
             self.desk.wanted = None;
             return;
         }
-        let busy = self.model.change.is_some() || ctx.memory(|m| m.top_modal_layer().is_some());
+        // An open photograph is no question. It closes and shows the chat.
+        let modal = ctx.memory(|m| m.top_modal_layer().is_some());
+        let busy = self.model.change.is_some() || modal && !self.photo_viewer.is_open();
         if busy || self.model.dialog(peer).is_none() {
             return;
         }
         self.desk.wanted = None;
+        self.photo_viewer_revoke = true;
         if self.page != Page::Chats {
             self.go(Page::Chats);
         }

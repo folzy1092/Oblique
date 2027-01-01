@@ -83,8 +83,11 @@ pub fn show(ctx: &Context, m: &mut Model, p: Palette) {
         });
         // The second click of a pair may land next to the window. It must
         // neither close what the first has opened nor hide what it has started.
+        // No click there takes typed names away.
         let waiting = matches!(window.stage, Stage::Sending(_));
-        let beside = now - window.shown < 0.5 && result.backdrop_response.clicked();
+        let typed = matches!(&window.stage, Stage::Add(form) if form.typed);
+        let kept = typed || now - window.shown < 0.5;
+        let beside = kept && result.backdrop_response.clicked();
         let close = (!waiting && !beside && result.should_close()).then_some(Action::Close);
         let action = result.inner.or(close);
         let editing = matches!(window.stage, Stage::Add(_));
@@ -213,6 +216,7 @@ fn add(ui: &mut Ui, form: &mut Form, p: Palette, id: Id, fresh: bool, hide: bool
     }
     let first = field(ui, "Имя", &mut form.first, id.with("first"), hide);
     let last = field(ui, "Фамилия", &mut form.last, id.with("last"), hide);
+    form.typed |= first.changed() || last.changed();
     if fresh {
         first.request_focus();
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Declaration review is user initiated. Only the I/O worker opens files.
+use crate::chats::question::{meant, pressed};
 use crate::picker::Picker;
 use eframe::egui::Ui;
 use oblique_plugins::{self as api, Consent, Error, Metadata, Review};
@@ -113,12 +114,12 @@ impl Pane {
                 ui.strong("Непроверенные сведения из файла");
                 describe(ui, review.metadata());
                 ui.label("В зашифрованном профиле сохранится весь выбранный файл, включая возможные личные комментарии. Проверьте его содержимое перед сохранением.");
-                if ui.button("Сохранить отключённую копию").clicked()
+                if meant(&ui.button("Сохранить отключённую копию"))
                     && let Self::Review(value) = std::mem::take(self)
                 {
                     return Some(Action::Keep(value));
                 }
-                if ui.button("Отменить").clicked() {
+                if meant(&ui.button("Отменить")) {
                     *self = Self::Idle;
                 }
                 return None;
@@ -142,12 +143,12 @@ impl Pane {
             Self::Confirm(item) => {
                 describe(ui, item);
                 ui.label("Удалить только эту копию из карантина Oblique? Исходный файл останется на месте.");
-                if ui.button("Удалить из карантина").clicked()
+                if pressed(&ui.button("Удалить из карантина"))
                     && let Self::Confirm(value) = std::mem::take(self)
                 {
                     return Some(Action::Remove(value));
                 }
-                return ui.button("Отменить").clicked().then_some(Action::Refresh);
+                return meant(&ui.button("Отменить")).then_some(Action::Refresh);
             }
             Self::Saved => {
                 ui.label("Копия сохранена в карантине.");
@@ -180,6 +181,64 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::{self, Event, Pos2, RawInput, Shape};
+
+    /// The window was busy, and egui gives the click to the place where the
+    /// pointer has gone in the meantime.
+    #[test]
+    fn a_click_on_cancel_does_not_remove_the_copy() {
+        const REMOVE: &str = "Удалить из карантина";
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::lab_dir(&temp).unwrap();
+        let path = root.join("synthetic.plugin");
+        std::fs::write(&path, b"__id__ = 'lab_plugin'\n__name__ = 'Offline'\n").unwrap();
+        let store = Store::create(&root.join("data"), b"only fabricated test data", b"{}");
+        let store = Arc::new(store.unwrap());
+        let Pane::Review(review) = Action::Preview(path).perform(store.clone()) else {
+            panic!()
+        };
+        Action::Keep(review).perform(store.clone());
+        let Pane::Entries(mut items) = Action::Refresh.perform(store) else {
+            panic!()
+        };
+        let mut pane = Pane::Confirm(Box::new(items.pop().unwrap()));
+        let ctx = egui::Context::default();
+        let mut draw = |events| {
+            let mut action = None;
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| action = pane.ui(ui));
+            out.textures_delta.clear();
+            (action, out.shapes)
+        };
+        draw(vec![]);
+        let shapes = draw(vec![]).1;
+        let place = |label: &str| {
+            let text = shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(crate::text_layout_bounds(t)),
+                _ => None,
+            });
+            text.unwrap().center()
+        };
+        let click = |pos: Pos2, end: Pos2| {
+            let part = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            let goes = Event::PointerMoved;
+            vec![goes(pos), part(true), part(false), goes(end)]
+        };
+        let (cancel, remove) = (place("Отменить"), place(REMOVE));
+        assert!(draw(click(cancel, remove)).0.is_none());
+        assert!(matches!(
+            draw(click(remove, remove)).0,
+            Some(Action::Remove(_))
+        ));
+    }
 
     #[test]
     fn explicit_actions_only_and_no_implicit_replace_or_delete() {

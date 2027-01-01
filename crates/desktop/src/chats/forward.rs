@@ -492,7 +492,7 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, p: Palette) 
     let chord = match chords[..] {
         [] => Click::No,
         _ if !f.asks() || !ready || veiled => Click::No,
-        [_] if !question::pressed(ctx) => Click::Own,
+        [_] if !question::any_press(ctx) => Click::Own,
         _ => Click::Unclear,
     };
     let shown = (f.hide, f.silent);

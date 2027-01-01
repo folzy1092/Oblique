@@ -129,6 +129,10 @@ impl Connected<'_> {
         let limits = self.revocation().await?;
         let mut ids: Vec<_> = ids.iter().map(|id| id.0).collect();
         let mut look = self.look(peer, target, &ids).await?;
+        // A row which is told below may already have lost its author. The other
+        // posts of the channel hear of it at the end of the command, even if
+        // this message is gone.
+        self.wire.signed.learn(&look.chats);
         let gone = look.take_gone();
         ids.retain(|id| !gone.contains(id));
         self.gone(peer, gone).await?;
@@ -286,9 +290,6 @@ impl Connected<'_> {
     async fn tell_edited(&mut self, look: &Look) -> Result<(), Failure> {
         let owner = self.wire.session.owner()?.ok_or(Failure::Identity)?;
         self.targets.names.learn(&look.users, &look.chats);
-        // The row below may already have lost its author. The other posts of the
-        // channel hear of it at the end of the command.
-        self.wire.signed.learn(&look.chats);
         let date = Some(reaction_counts::now());
         let mut counts = Changes::default();
         for raw in &look.messages {
