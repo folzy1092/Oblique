@@ -145,12 +145,7 @@ async fn a_sign_out_forgets_refusals_but_no_demanded_wait() {
 #[tokio::test(start_paused = true)]
 async fn an_authorization_of_somebody_else_is_thrown_away() {
     let empty = |id| e::User::Empty(t::UserEmpty { id });
-    let users = [
-        (user(6, true), false),
-        (empty(6), false),
-        (empty(5), true),
-        (empty(0), false),
-    ];
+    let users = [(user(6, true), false), (empty(6), false), (empty(5), true)];
     for (user, good) in users {
         let vault = Arc::new(TestVault::default());
         let town = Town::new(|_, _, _| None);
@@ -354,6 +349,42 @@ async fn an_unconfirmed_persisted_foreign_key_is_never_an_identity() {
     assert_eq!(town.count(4, File), 0);
     assert_eq!(town.count(4, Import), 1);
     guest.home().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_import_without_an_id_needs_the_foreign_self_before_any_file() {
+    // A definite refusal of the query or an incomplete user keeps the key:
+    // neither is evidence of another identity. Later, self can confirm it.
+    for first in [Some(true), Some(false), None] {
+        let town = Town::new(move |_, step, before| {
+            (step == Verify).then(|| match (before, first) {
+                (0, Some(true)) => (10, Err(RpcFailure::Other(Failure::Denied))),
+                (0, Some(false)) => (
+                    10,
+                    Ok(vec![e::User::Empty(t::UserEmpty { id: 0 })].to_bytes()),
+                ),
+                _ => (10, Ok(vec![user(5, true)].to_bytes())),
+            })
+        });
+        *town.user.lock().unwrap() = e::User::Empty(t::UserEmpty { id: 0 });
+        let guest = Guest::new(&Default::default(), &town).await;
+        let pause = guest.load(4).await;
+        assert_eq!(town.count(4, Verify), 1);
+        assert!(guest.session.has_key(4));
+        if first.is_some() {
+            let pause = pause.expect("unverified import cannot deliver a file");
+            assert!(pause > 0 && pause <= 900);
+            assert_eq!(town.count(4, File), 0);
+            guest.home().await;
+            pass(pause + 1).await;
+            assert_eq!(guest.load(4).await, None);
+            assert_eq!(town.count(4, Verify), 2);
+        } else {
+            assert_eq!(pause, None);
+        }
+        assert_eq!(town.count(4, Import), 1);
+        assert_eq!(town.count(4, File), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -508,8 +508,23 @@ impl Guests {
         match answer {
             Ok(e::auth::Authorization::Authorization(mut done)) => {
                 done.future_auth_token.zeroize();
-                // A zero or missing identity is not positive confirmation.
-                if done.user.id() <= 0 || Some(done.user.id()) != owner {
+                // An absent identity proves neither this user nor another.
+                // Keep the checkpointed key pending and ask that same DC for
+                // self; never let a missing id authorize the first file.
+                if done.user.id() <= 0 {
+                    place.auth = GuestAuth::Unverified;
+                    self.keep(courier);
+                    self.verify_restored(courier, dc, place).await?;
+                    return if place.auth == GuestAuth::Verified {
+                        Ok(())
+                    } else {
+                        // Only an explicit revocation reached this branch.
+                        // Retry in a later request, never inside this import.
+                        self.refuse(dc, GARBLED);
+                        Err(Refusal::Shut)
+                    };
+                }
+                if Some(done.user.id()) != owner {
                     self.forget(courier, dc, place);
                     self.refuse(dc, EVER);
                     return Err(Refusal::Shut);
