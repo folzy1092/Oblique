@@ -296,6 +296,8 @@ impl App {
     fn hide(&mut self, ctx: &egui::Context) {
         if self.desk.shell.as_ref().is_some_and(|shell| shell.tray()) {
             self.photo_viewer_revoke = true;
+            crate::chats::revoke_inline_copy(ctx);
+            crate::chats::pinned_bar::close_all(&mut self.model);
             self.desk.hidden = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -355,9 +357,13 @@ impl App {
                 }
                 Signal::Streamer if !self.locked() => {
                     self.photo_viewer_revoke = true;
+                    crate::chats::revoke_inline_copy(ctx);
                     let on = self.settings.theme.streamer.on();
                     let mode = crate::streamer::MODE;
                     self.settings.theme.streamer.set(mode, !on);
+                    if !on {
+                        crate::chats::pinned_bar::close_all(&mut self.model);
+                    }
                     self.dirty(ctx);
                 }
                 Signal::Notices | Signal::Streamer => (),
@@ -365,6 +371,8 @@ impl App {
                     self.photo_viewer_revoke |= on;
                     if on {
                         self.model.global_search.close();
+                        crate::chats::revoke_inline_copy(ctx);
+                        crate::chats::pinned_bar::close_all(&mut self.model);
                     }
                     self.desk.screen_locked = on;
                 }

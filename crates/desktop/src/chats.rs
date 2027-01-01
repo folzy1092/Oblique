@@ -18,6 +18,12 @@ pub(crate) mod global_search;
 #[cfg(test)]
 mod inactive;
 pub(crate) mod indicators;
+mod inline_buttons;
+#[cfg(all(test, feature = "lab"))]
+pub(crate) use inline_buttons::inline_copy_pending;
+pub(crate) use inline_buttons::{
+    inline_copy_before_event, inline_copy_modal_free, reconcile_inline_copy, revoke_inline_copy,
+};
 pub(crate) mod links;
 mod markers;
 pub(crate) mod message_link;
@@ -25,6 +31,7 @@ mod mute_menu;
 pub(crate) mod older;
 mod pending;
 pub(crate) mod photo;
+pub(crate) mod pinned_bar;
 pub(crate) mod poll;
 mod portraits;
 mod presence;
@@ -83,6 +90,7 @@ enum Glyph {
     Split,
     Close,
     Info,
+    Pin,
     Veil,
 }
 
@@ -331,6 +339,16 @@ fn icon(ui: &mut Ui, glyph: Glyph, title: &str, selected: bool, p: Palette) -> e
         Glyph::Search => {
             paint.circle_stroke(c - vec2(2., 2.), 6.7, stroke);
             line(3., 3., 9., 9.);
+        }
+        Glyph::Pin => {
+            // Pushpin: cap, shoulder, stem. Same stroke and target as the toolbar.
+            line(-5., -9., 5., -9.);
+            line(-3., -9., -3., -2.);
+            line(3., -9., 3., -2.);
+            line(-3., -2., -7., 2.);
+            line(3., -2., 7., 2.);
+            line(-7., 2., 7., 2.);
+            line(0., 2., 0., 10.);
         }
         Glyph::Info => {
             paint.circle_stroke(c, 9., stroke);
@@ -1207,6 +1225,16 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let hide = p
         .streamer
         .elsewhere(peer, dialog.and_then(|d| d.group.as_deref()));
+    // Inline keyboard inspection is local presentation, never an action.
+    let inline_inspect = inline_copy_modal_free(m);
+    let inline_secondary = m.primary != Some(peer) && m.secondary == Some(peer);
+    let inline_allowed = waits.is_none()
+        && (m.primary == Some(peer) || m.secondary == Some(peer))
+        && !p.streamer.on()
+        && !hide.name
+        && !hide.text
+        && can_copy
+        && dialog.is_some_and(|d| inline_buttons::allowed_chat(peer, d.group.as_deref()));
     // A public link names the chat.
     let link = (!hide.name && !hide.text)
         .then(|| message_link::label(dialog.and_then(|d| d.group.as_deref())));
@@ -1336,6 +1364,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
     let rows = row::Rows {
         peer,
         reactions: direct,
+        inline_allowed,
         hide_text: hide.text,
         title: &title,
         width,
@@ -1357,6 +1386,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         .auto_shrink([false, false]);
     // A row which is loaded keeps its place even if the next page is already
     // under way. One which is not may still come with it.
+    let restoring = t.restore || t.restoring_saved || t.seeking_anchor();
     let shift = if t.seeking_anchor() || t.rows.is_empty() {
         None
     } else if t.anchor.is_none() {
@@ -1409,6 +1439,39 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
         t.restore &= t.loading;
         None
     };
+    // A pin header can change height after its response. Keep a settled
+    // history row under the same screen coordinate, but never override a
+    // user scroll or a saved-anchor restoration in either of these frames.
+    let edge = ui.available_rect_before_wrap().min.y;
+    let place = egui::Id::unique(("history-edge", m.scope, peer, t.history_epoch));
+    let old = ui.data_mut(|d| {
+        let old = d.get_temp::<(f32, bool)>(place);
+        d.insert_temp(place, (edge, restoring));
+        old
+    });
+    let shift = if let Some((old, false)) = old
+        && !restoring
+        && (edge - old).abs() > 0.5
+        && !t.at_bottom
+        && !t.passive
+        && !t.seeking_anchor()
+        && !t.restoring_saved
+        && !activate_history
+        && !t.older.bar()
+        && !ui.input(|i| {
+            i.pointer.any_down()
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+        })
+        && let Some((_, offset)) = t.anchor
+        && let Some(index) = t.anchor_index()
+    {
+        area = area.stick_to_bottom(false);
+        Some((shift.unwrap_or(t.heights.top(index) + offset) + edge - old).max(0.))
+    } else {
+        shift
+    };
     if let Some(offset) = shift {
         // The area still remembers the shorter history. It would take the
         // new offset for a pull past the end and let the text spring back.
@@ -1454,6 +1517,7 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 size,
                 inset,
                 reactions,
+                inline,
                 height,
             } = rows.lay(ui, t, index, upper);
             if let Some(heading) = heading {
@@ -1496,6 +1560,21 @@ fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::t
                 };
                 strip.paint(ui, origin, visible, p);
                 if activate_history && strip.pressed(ui, origin, visible) {
+                    activate_history = false;
+                }
+            }
+            if let Some(strip) = &inline {
+                let origin = bubble.left_bottom() + vec2(0., reactions.as_ref().map_or(0., |r| r.height));
+                let keyboard = inline_buttons::current_keyboard(message, peer,
+                    inline_allowed && !veiled && t.waits_for(waits, message.id).is_none());
+                let inspect = !privacy_lost(ui.ctx()) && inline_inspect;
+                strip.paint(ui, keyboard, inline_buttons::Placement {
+                    origin,
+                    visible,
+                    id: ui.scope_id().with(("inline-button", m.scope, peer, t.history_epoch, message.id)),
+                    identity: inline_buttons::Identity {scope:m.scope,peer,secondary:inline_secondary,epoch:t.history_epoch,message:message.id},
+                }, p, inspect);
+                if activate_history && keyboard.is_some() && strip.pressed(ui, origin, visible) {
                     activate_history = false;
                 }
             }
@@ -2112,6 +2191,11 @@ fn pane(
     });
     let title = title.unwrap_or_default();
     let unavailable = m.group_unavailable(peer);
+    let pane = if secondary {
+        pinned_bar::Pane::Secondary
+    } else {
+        pinned_bar::Pane::Primary
+    };
     Panel::top(("heading", peer))
         .resizable(false)
         .show_separator_line(false)
@@ -2135,7 +2219,7 @@ fn pane(
                         }
                     }
                     let width = (ui.available_width()
-                        - if wide && !secondary { 133. } else { 48. })
+                        - if wide && !secondary { 173. } else { 88. })
                     .max(0.);
                     let mut opener = presence::heading(ui, m, p, peer, &title, width);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2166,6 +2250,12 @@ fn pane(
                                 }
                             }
                         }
+                        let pane_visible = if secondary {
+                            m.secondary == Some(peer)
+                        } else {
+                            m.primary == Some(peer)
+                        };
+                        pinned_bar::toolbar(ui, m, p, pane, pane_visible);
                         if unavailable {
                             return;
                         }
@@ -2217,6 +2307,17 @@ fn pane(
                 if submitted {
                     m.find(peer, crate::model::Find::First);
                 }
+            }
+            let visible = if secondary {
+                m.secondary == Some(peer)
+            } else {
+                m.primary == Some(peer)
+            };
+            let mut bars = std::mem::take(&mut m.pinned_bars);
+            let demands = pinned_bar::panel(ui, m, p, &mut bars, pane, visible);
+            m.pinned_bars = bars;
+            for demand in demands {
+                pinned_bar::dispatch(ui.ctx(), m, p.streamer, demand, visible);
             }
         });
     let padding = indicators::composer_padding(p);
@@ -2431,6 +2532,25 @@ fn pane(
     route
 }
 
+/// Raw focus loss wins even if a later same-batch focus gain restores the
+/// final flag. Also usable on logic-only/minimized frames before worker poll.
+pub(crate) fn privacy_lost(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        !i.focused
+            || !i.raw.focused
+            || i.viewport().focused == Some(false)
+            || i.viewport().visible() == Some(false)
+            || i.viewport().minimized == Some(true)
+            || i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            || i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+    })
+}
+
 pub(crate) fn active_window(input: &egui::InputState) -> bool {
     input.focused && input.viewport().visible() != Some(false)
 }
@@ -2442,6 +2562,16 @@ pub fn render(
     p: Palette,
     wallpaper: &mut oblique_wallpaper::Wallpaper,
 ) -> Option<Route> {
+    // App resets drawn panes before this pass; the actual current pane is
+    // measured below. App logic separately requires the prior drawn pane.
+    reconcile_inline_copy(ui.ctx(), m, false);
+    let _inline_copy_frame = inline_buttons::CopyFrame::begin(
+        ui.ctx(),
+        m.auth == oblique_telegram::Auth::Authorized
+            && !p.streamer.on()
+            && !privacy_lost(ui.ctx())
+            && inline_copy_modal_free(m),
+    );
     // The editor can keep its widget focus after the window loses focus.
     // Discard late clipboard deliveries before shortcut handling and either
     // split pane. Space and Enter can also activate a focused button.
@@ -2568,6 +2698,7 @@ pub fn render(
                 route = rail(ui, m, p, s);
             });
         if compact {
+            pinned_bar::close_all(m);
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(p.low).inner_margin(8))
                 .show(ui, |ui| list(ui, m, s, p, keys.reveal));
@@ -2582,6 +2713,7 @@ pub fn render(
             .show(ui, |ui| list(ui, m, s, p, keys.reveal));
     }
     let Some(peer) = m.primary else {
+        pinned_bar::close_all(m);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.surface))
             .show(ui, |ui| {
@@ -2592,6 +2724,8 @@ pub fn render(
         return route;
     };
     let split = ui.available_width() >= 720.;
+    let pinned_visible = [active, active && split && m.secondary.is_some()];
+    pinned_bar::reconcile_model(m, p.streamer, pinned_visible);
     if active && m.online() {
         let direct = |peer: &PeerId| m.dialog(*peer).is_some_and(|d| d.group.is_none());
         let visible = m.primary.filter(direct);

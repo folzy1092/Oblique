@@ -33,6 +33,8 @@ pub struct Extra {
     /// None for a message which answers nothing and was not forwarded.
     pub above: Option<Arc<Headers>>,
     pub delivery: crate::Delivery,
+    /// Bounded passive descriptions of ordinary inline bot buttons only.
+    pub inline: Option<Arc<crate::inline_buttons::Keyboard>>,
 }
 
 /// What the chat list has to know about the message which its preview shows.
@@ -308,7 +310,8 @@ impl Extra {
     pub fn heap_bytes(&self) -> usize {
         let picture = self.picture.as_ref().map_or(0, |p| p.heap_bytes());
         let above = self.above.as_ref().map_or(0, |a| a.heap_bytes());
-        self.kind.details().len() + picture + self.marks.heap_bytes() + above
+        let inline = self.inline.as_ref().map_or(0, |k| k.heap_bytes());
+        self.kind.details().len() + picture + self.marks.heap_bytes() + above + inline
     }
 }
 
@@ -649,6 +652,11 @@ pub(crate) fn extra(m: &t::Message) -> (Extra, bool) {
         marks: Marks::default(),
         above: None,
         delivery: Default::default(),
+        inline: if text {
+            crate::inline_buttons::project(m)
+        } else {
+            None
+        },
     };
     (extra, text)
 }

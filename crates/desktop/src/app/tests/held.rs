@@ -298,6 +298,39 @@ fn held_chats_are_drawn_like_live_ones_and_the_mode_for_streamers_hides_them() {
     lab.app.model.notice = None;
     // Some lines beside the chat are about what Telegram could do now.
     lab.app.settings.profile = false;
+    // Compare the same ordinary history layout before and after the break.
+    // Dismiss the optional pin header as a user would; its separate repair
+    // test verifies that the header itself is revoked and restored safely.
+    use crate::chats::pinned_bar::{self, Pane};
+    seen(&mut lab, vec![]);
+    let key = pinned_bar::current_key(
+        &lab.app.model,
+        lab.app.settings.theme.streamer,
+        Pane::Primary,
+        true,
+    )
+    .unwrap();
+    assert!(lab.app.model.pinned_bars.panel_visible(key));
+    let at = lab
+        .ctx
+        .data_mut(|d| d.get_temp::<egui::Pos2>(pinned_bar::toolbar_test_id(Pane::Primary)))
+        .unwrap();
+    for pressed in [true, false] {
+        seen(
+            &mut lab,
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    seen(&mut lab, vec![]);
+    assert!(!lab.app.model.pinned_bars.is_open(Pane::Primary));
     let title = lab.app.model.dialog(CHAT).unwrap().title.clone();
     let row = lab.app.model.timelines[&CHAT].rows.back().unwrap();
     let text = row.text.clone();

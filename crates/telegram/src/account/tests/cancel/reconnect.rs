@@ -44,6 +44,9 @@ async fn send_from_the_previous_frame_cannot_cross_an_unpolled_restore() {
             ),
         )
     });
+    // The full actor suspension state must not be copied inline into the
+    // worker-vs-UI race. Keep the existing default thread stack unchanged.
+    assert!(std::mem::size_of_val(&worker) <= 2 * std::mem::size_of::<usize>());
     let ui = async move {
         let scope = client.scope();
         let send = |request, text: &str, options| Command::Send {

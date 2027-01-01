@@ -156,6 +156,7 @@ impl Model {
         let chats = &self.indices;
         self.global_search
             .interrupt(|peer| chats.contains_key(&peer));
+        crate::chats::pinned_bar::close_all(self);
         // Each of them tells what it leaves in doubt.
         crate::chats::forward::cancel(self);
         crate::chats::removal::cancel(self);
