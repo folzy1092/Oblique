@@ -1163,3 +1163,153 @@ fn both_steps_have_the_colours_of_oblique() {
         }
     }
 }
+
+/// The ordinary context menu, not a stand-alone synthetic entry control, is
+/// the first witness. Use confirmed synthetic messages in a real native pane.
+fn multi_menu() -> Chat {
+    let mut chat = Chat::new((900., 700.).into(), 3);
+    let peer = PeerId(1);
+    chat.model.notify_defaults.owner = Some(PeerId(77));
+    fixture::populate(&mut chat.model, peer, 4);
+    chat.model.dialogs[0].read_inbox_max_id = MessageId(4);
+    let timeline = chat.model.timelines.get_mut(&peer).unwrap();
+    for row in &mut timeline.rows {
+        row.extra.mark = (100 + row.id.0) as u64;
+        if (2..=3).contains(&row.id.0) {
+            row.extra.album = Some(17);
+        }
+    }
+    let body = timeline.rows[1].text.clone();
+    chat.model.commands.clear();
+    chat.click_with(&body, PointerButton::Secondary);
+    chat.click("Выбрать сообщения");
+    assert!(chat.model.forward_selection.blocking());
+    assert!(chat.model.forward.is_none() && chat.forwards() == 0);
+    chat
+}
+
+fn choose_multi(chat: &mut Chat) {
+    let labels = chat.texts();
+    assert!(
+        labels.iter().any(|t| t == "Выбрано: 2 из 100"),
+        "{labels:?}"
+    );
+    // Select at least one other individually visible message. Both checkbox
+    // labels describe ordinary messages, not the already selected album.
+    chat.click("Выбрать");
+    let labels = chat.texts();
+    assert!(
+        labels.iter().any(|t| t == "Выбрано: 3 из 100"),
+        "{labels:?}"
+    );
+    assert_eq!(chat.model.drawn, [None; 2]);
+    assert!(
+        !chat
+            .model
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::Read { .. } | Command::Typing(_)))
+    );
+    chat.click("Выбрать получателя");
+    assert!(chat.model.forward.is_some() && chat.forwards() == 0);
+    chat.click("2 · Елена");
+    assert!(chat.model.forward.as_ref().is_some_and(|f| f.asks()));
+    assert_eq!(chat.forwards(), 0);
+}
+
+#[test]
+fn actual_multi_context_menu_album_and_other_row_then_explicit_recipient_confirmation() {
+    let mut chat = multi_menu();
+    choose_multi(&mut chat);
+    let chosen: Vec<_> = chat
+        .model
+        .forward
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(chosen.len(), 3);
+    assert!(chosen.contains(&MessageId(2)) && chosen.contains(&MessageId(3)));
+    chat.click("Переслать");
+    let commands: Vec<_> = chat
+        .model
+        .commands
+        .iter()
+        .filter(|c| matches!(c, Command::Forward { .. }))
+        .collect();
+    let [
+        Command::Forward {
+            source,
+            destination,
+            rows,
+            ticket,
+            ..
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("expected one explicit forward command")
+    };
+    assert_eq!((*source, *destination), (PeerId(1), PeerId(2)));
+    assert_eq!(rows.iter().map(|s| s.id).collect::<Vec<_>>(), chosen);
+    assert_eq!(ticket.strong_count(), 1);
+}
+
+#[test]
+fn actual_multi_recipient_question_rejects_late_source_owner_album_gap_raw_or_streamer() {
+    for mode in 0..6 {
+        let mut chat = multi_menu();
+        choose_multi(&mut chat);
+        let pos = chat.place("Переслать");
+        chat.press(pos, true, PointerButton::Primary);
+        let scope = chat.model.scope;
+        let peer = PeerId(1);
+        let mut raw = vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                pressed: false,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        match mode {
+            0 => {
+                chat.model
+                    .ingest(scope, oblique_telegram::Event::Owner(PeerId(88)));
+                chat.model
+                    .ingest(scope, oblique_telegram::Event::Owner(PeerId(77)));
+            }
+            1 => {
+                chat.model.timelines.get_mut(&peer).unwrap().rows[3]
+                    .extra
+                    .album = Some(17);
+            }
+            2 => {
+                let t = chat.model.timelines.get_mut(&peer).unwrap();
+                t.rows.pop_front();
+                t.end = false;
+            }
+            3 => {
+                chat.model.primary = Some(PeerId(2));
+            }
+            4 => raw.push(Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }),
+            5 => {
+                chat.settings.theme.streamer =
+                    (crate::streamer::MODE | crate::streamer::EVERYWHERE | crate::streamer::TEXTS)
+                        .into()
+            }
+            _ => unreachable!(),
+        }
+        chat.draw(raw).drop_without_applying_deltas();
+        assert_eq!(chat.forwards(), 0, "mode {mode}");
+        assert!(chat.model.forward.is_none(), "mode {mode}");
+    }
+}

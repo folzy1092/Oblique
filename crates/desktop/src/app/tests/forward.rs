@@ -72,3 +72,101 @@ fn a_doubt_which_ends_during_the_lock_does_not_come_back() {
         lab.app.local.take().unwrap().finish();
     }
 }
+
+#[test]
+fn actual_app_multi_forward_hides_ordinary_panes_and_revokes_raw_focus_before_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = open(&temp);
+    network::attach_idle_worker(&mut lab);
+    lab.app.startup.lab = true;
+    lab.app.go(Page::Chats);
+    lab.app.model.notice = None;
+    let peer = lab.app.model.primary.unwrap();
+    let timeline = lab.app.model.timelines.get_mut(&peer).unwrap();
+    timeline.passive = true;
+    let row = timeline.rows.back_mut().unwrap();
+    row.text = "Synthetic multi-forward source".into();
+    row.extra.mark = 123456;
+    let id = row.id;
+    let position = |lab: &mut Lab, label: &str| {
+        for _ in 0..8 {
+            if let Some(pos) = lab.draw(vec![]).shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    let pos = crate::text_layout_bounds(t).center();
+                    s.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            }) {
+                return pos;
+            }
+        }
+        panic!("missing visible label: {label}");
+    };
+    let click = |lab: &mut Lab, pos: Pos2, button: PointerButton| {
+        let edge = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button,
+            modifiers: Default::default(),
+        };
+        lab.draw(vec![Event::PointerMoved(pos), edge(true)]);
+        lab.draw(vec![edge(false)]);
+    };
+    let start = position(&mut lab, "Synthetic multi-forward source");
+    let before = lab.app.model.dialog(peer).unwrap().read_inbox_max_id;
+    click(&mut lab, start, PointerButton::Secondary);
+    let menu = position(&mut lab, "Выбрать сообщения");
+    click(&mut lab, menu, PointerButton::Primary);
+    for _ in 0..4 {
+        // Real keyboard/pointer acceptance deliberately settles for 500 ms.
+        // Advance the actual egui input clock rather than clicking a disabled
+        // button after four rapid synthetic frames.
+        let time = lab.ctx.input(|i| i.time) + 0.2;
+        lab.draw_input(RawInput {
+            time: Some(time),
+            ..Default::default()
+        });
+        assert_eq!(lab.app.client.as_ref().unwrap().shown(), [None; 2]);
+        assert_eq!(lab.app.model.drawn, [None; 2]);
+        assert!(lab.app.model.forward_selection.blocking());
+        assert!(lab.app.model.forward.is_none());
+        assert_eq!(
+            lab.app.model.dialog(peer).unwrap().read_inbox_max_id,
+            before
+        );
+        assert!(
+            lab.app
+                .model
+                .typing
+                .remaining(peer, Instant::now())
+                .is_none()
+        );
+    }
+    let choose = position(&mut lab, "Выбрать получателя");
+    click(&mut lab, choose, PointerButton::Primary);
+    assert!(lab.app.model.forward.is_some());
+    let before = lab.app.start.let_through;
+    // Focus loss wins even if a raw gain arrives in the same frame and no
+    // ordinary chat/recipient painter has consumed the earlier loss.
+    lab.draw(vec![
+        Event::WindowFocused(false),
+        Event::WindowFocused(true),
+    ]);
+    assert!(lab.app.model.forward.is_none());
+    assert!(lab.app.model.forward_selection.current_source().is_none());
+    assert_eq!(lab.app.start.let_through, before);
+    assert!(
+        lab.app
+            .model
+            .pending
+            .iter()
+            .all(|p| p.peer != peer || p.forward.is_none())
+    );
+    assert!(
+        lab.app.model.timelines[&peer]
+            .rows
+            .iter()
+            .any(|r| r.id == id)
+    );
+    lab.app.local.take().unwrap().finish();
+}

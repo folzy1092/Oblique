@@ -132,6 +132,7 @@ pub(crate) fn inline_copy_modal_free(model: &crate::model::Model) -> bool {
         && model.details.is_none()
         && model.save_document.is_none()
         && model.forward.is_none()
+        && !model.forward_selection.blocking()
         && model.shot.is_none()
         && model.poll.is_none()
         && !super::moderation::blocking(model)

@@ -14,6 +14,7 @@ use targets::Targets;
 use zeroize::{Zeroize, Zeroizing};
 
 mod options;
+pub(crate) mod selection;
 mod targets;
 
 struct Recipient {
@@ -27,6 +28,10 @@ pub(crate) struct Forward {
     rows: Vec<Message>,
     /// Nobody knows whether more of the album is above them.
     part: bool,
+    /// A multi-selection must still mean the same complete albums at the
+    /// recipient confirmation. Ordinary single/partial forwards keep their
+    /// existing semantics and explicit partial warning.
+    multi: Option<selection::adapter::FinalGuard>,
     targets: Targets,
     recipient: Option<Recipient>,
     /// Since the last step, which can be the first half of a double click.
@@ -98,6 +103,11 @@ impl Forward {
         if !shot::ready(m, source) {
             return Some(String::new());
         }
+        if let Some(guard) = &self.multi
+            && !guard.current(m, &self.rows, self.pending.is_none())
+        {
+            return Some("Выбор или состав альбома изменился. Выберите сообщения заново.".into());
+        }
         // The worker reads a confirmed message again, so it need not be here.
         let gone = |id| m.timelines.get(&source).is_some_and(|t| t.lacks(id));
         let row = |seen: &Message| match shot::loaded(m, source, seen.id) {
@@ -167,6 +177,7 @@ pub(crate) fn begin(m: &mut Model, peer: PeerId, id: MessageId) {
         scope: m.scope,
         rows,
         part,
+        multi: None,
         targets: Default::default(),
         recipient: None,
         pause: Default::default(),
@@ -461,6 +472,15 @@ struct Frame {
 }
 
 pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, p: Palette) {
+    // The multi-select consent remains subject to raw root focus and privacy
+    // through the recipient step, including an Escape consumed by a widget.
+    if m.forward
+        .as_ref()
+        .is_some_and(|f| f.multi.is_some() && f.pending.is_none())
+        && (!selection::root_input(ctx) || p.streamer.on())
+    {
+        return cancel(m);
+    }
     revoke(m);
     let Some(f) = m.forward.as_mut() else { return };
     // Escape belongs to an input method as long as it composes.
@@ -539,6 +559,10 @@ pub(super) fn show(ctx: &egui::Context, m: &mut Model, split: bool, p: Palette) 
             return cancel(m);
         }
         Reply::Accepts => {
+            if f.multi.is_some() && (!selection::root_input(ctx) || p.streamer.on()) {
+                m.forward = Some(f);
+                return cancel(m);
+            }
             f.silent |= chords == [true];
             f.confirm(m);
             ctx.request_repaint();

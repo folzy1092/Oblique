@@ -45,6 +45,14 @@ pub fn mark(file: &File, stage: &Path) -> io::Result<()> {
 
 /// "Do not preserve zone information in file attachments".
 fn unwanted(policy: &str) -> bool {
+    // These synthetic fixtures still execute the actual mark/rename path.
+    // Never read or change the owner's attachment policy to set up a test.
+    #[cfg(test)]
+    if policy == POLICY
+        && let Some(unwanted) = tests::policy_override()
+    {
+        return unwanted;
+    }
     let key = CURRENT_USER.open(policy);
     key.and_then(|key| key.get_u32("SaveZoneInformation")) == Ok(1)
 }
@@ -95,10 +103,45 @@ pub fn discard(file: File, _: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::{Kept, Stage, Trouble};
-    use std::process::Command;
+    use std::{cell::Cell, marker::PhantomData, process::Command, rc::Rc};
     use tempfile::tempdir;
 
     const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+
+    thread_local! {
+        static POLICY_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn policy_override() -> Option<bool> {
+        POLICY_OVERRIDE.get()
+    }
+
+    enum SyntheticPolicy {
+        Preserve,
+        DoNotPreserve,
+    }
+
+    // The guard cannot be moved to another thread. Restore both on normal
+    // return and on unwind, including when nested in a separate fixture.
+    #[must_use]
+    struct PolicyOverride {
+        previous: Option<bool>,
+        _thread: PhantomData<Rc<()>>,
+    }
+
+    impl Drop for PolicyOverride {
+        fn drop(&mut self) {
+            POLICY_OVERRIDE.set(self.previous);
+        }
+    }
+
+    fn synthetic_policy(policy: SyntheticPolicy) -> PolicyOverride {
+        PolicyOverride {
+            previous: POLICY_OVERRIDE
+                .replace(Some(matches!(policy, SyntheticPolicy::DoNotPreserve))),
+            _thread: PhantomData,
+        }
+    }
 
     fn mark_of(file: &Path) -> io::Result<Vec<u8>> {
         let mut stream = file.as_os_str().to_owned();
@@ -108,6 +151,7 @@ mod tests {
 
     #[test]
     fn the_mark_is_there_before_the_first_byte_and_after_the_rename() {
+        let _policy = synthetic_policy(SyntheticPolicy::Preserve);
         let folder = tempdir().unwrap();
         let mut stage = Stage::create(folder.path(), 3).unwrap();
         let kept = stage.keep().unwrap();
@@ -121,6 +165,45 @@ mod tests {
         let saved = stage.publish("a.exe").unwrap();
         assert_eq!(mark_of(&saved.path).unwrap(), MARK);
         assert!(saved.certain);
+    }
+
+    #[test]
+    fn opting_out_saves_the_bytes_without_an_internet_mark() {
+        let _policy = synthetic_policy(SyntheticPolicy::DoNotPreserve);
+        let folder = tempdir().unwrap();
+        let mut stage = Stage::create(folder.path(), 3).unwrap();
+        let part = folder.path().join(stage.keep().unwrap().part);
+        // Missing ADS must be caused by policy, not unavailable streams.
+        assert!(shell::has_streams(&File::open(&part).unwrap()));
+        assert_eq!(mark_of(&part).unwrap_err().kind(), ErrorKind::NotFound);
+        stage.append(b"abc").unwrap();
+        let saved = stage.publish("a.txt").unwrap();
+        assert_eq!(fs::read(&saved.path).unwrap(), b"abc");
+        assert_eq!(
+            mark_of(&saved.path).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert!(saved.certain);
+    }
+
+    #[test]
+    fn synthetic_policy_is_thread_local_and_restored_on_unwind() {
+        assert_eq!(policy_override(), None);
+        {
+            let _policy = synthetic_policy(SyntheticPolicy::Preserve);
+            assert_eq!(policy_override(), Some(false));
+            std::thread::spawn(|| assert_eq!(policy_override(), None))
+                .join()
+                .unwrap();
+            let result = std::panic::catch_unwind(|| {
+                let _policy = synthetic_policy(SyntheticPolicy::DoNotPreserve);
+                assert_eq!(policy_override(), Some(true));
+                panic!("synthetic failure");
+            });
+            assert!(result.is_err());
+            assert_eq!(policy_override(), Some(false));
+        }
+        assert_eq!(policy_override(), None);
     }
 
     /// The real key of the computer is left alone.
@@ -139,6 +222,7 @@ mod tests {
 
     #[test]
     fn a_mark_which_a_scanner_holds_up_is_no_missing_stream() {
+        let _policy = synthetic_policy(SyntheticPolicy::Preserve);
         let folder = tempdir().unwrap();
         let file = folder.path().join("a");
         let open = File::create(&file).unwrap();
@@ -152,6 +236,7 @@ mod tests {
 
     #[test]
     fn a_folder_open_to_everybody_and_a_long_path_are_fine() {
+        let _policy = synthetic_policy(SyntheticPolicy::Preserve);
         let root = tempdir().unwrap();
         let everybody = root.path().join("everybody");
         fs::create_dir(&everybody).unwrap();

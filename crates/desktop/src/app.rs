@@ -303,7 +303,31 @@ impl App {
     }
 
     fn chat_modal_blocking(&self) -> bool {
-        self.model.reaction_picker.blocking() || chats::moderation::blocking(&self.model)
+        self.model.reaction_picker.blocking()
+            || chats::moderation::blocking(&self.model)
+            || self.model.forward_selection.blocking()
+    }
+    fn forward_selection_allowed(&self, ctx: &egui::Context) -> bool {
+        self.shared_history_route_allowed()
+            && self.model.shows_chats()
+            && !self.unseen(ctx)
+            && !self.photo_viewer_revoke
+            && !self.self_profile.blocking()
+            && !self.cloud_draft.foreground()
+            && !self.confirm_exit
+    }
+    fn sync_forward_selection(&mut self, ctx: &egui::Context) {
+        let allowed = self.forward_selection_allowed(ctx);
+        let privacy = !self.settings.theme.streamer.on();
+        chats::forward::selection::host::sync_model(&mut self.model, ctx, allowed, privacy);
+        if self.model.forward_selection.blocking() {
+            self.cloud_draft.revoke();
+            chats::calls::hide(&mut self.model);
+            self.model.discard_hidden_chat_reads();
+            self.model.text_selection.cover();
+            self.model.shared_history_cancel();
+            chats::revoke_inline_copy(ctx);
+        }
     }
     fn publish_modal_foregrounds(&self) {
         let Some(client) = &self.client else {
@@ -400,6 +424,7 @@ impl App {
             return;
         }
         if page != self.page {
+            self.model.forward_selection.revoke();
             self.cloud_draft.revoke();
             self.self_profile.revoke();
         }
@@ -514,6 +539,7 @@ impl App {
         }
     }
     fn reset_slot(&mut self, slot: u64) {
+        self.model.forward_selection.revoke();
         self.cloud_draft.reset_identity();
         self.self_profile.forget_identity();
         self.diagnostics = Default::default();
@@ -601,6 +627,7 @@ impl App {
         self.go(Page::Chats);
     }
     fn switch(&mut self, ctx: &egui::Context, slot: u64) {
+        self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
         chats::moderation::cancel(&mut self.model);
@@ -620,6 +647,7 @@ impl App {
         ctx.request_repaint();
     }
     fn defer(&mut self, action: AfterSave) {
+        self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
@@ -835,6 +863,7 @@ impl App {
         submit: impl FnOnce(&Telegram, Scope, Command) -> Result<(), tg::Failure>,
     ) {
         debug_assert!(matches!(action, AfterSave::Lock | AfterSave::Close));
+        self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
@@ -987,8 +1016,10 @@ impl App {
             self.revoke_moderation(ctx);
         }
         let moderation_covered = chats::moderation::blocking(&self.model);
-        let modal_covered =
-            moderation_covered || reaction_covered || self.model.reaction_picker.blocking();
+        let modal_covered = moderation_covered
+            || reaction_covered
+            || self.model.reaction_picker.blocking()
+            || self.model.forward_selection.blocking();
         if modal_covered {
             self.model.discard_hidden_chat_reads();
             self.model.text_selection.cover();
@@ -1778,6 +1809,7 @@ impl App {
     }
 
     fn worker_lost(&mut self, ctx: &egui::Context, error: tg::Failure) {
+        self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         self.model.shared_history_cancel();
         crate::chats::pinned_bar::close_all(&mut self.model);
@@ -1795,6 +1827,7 @@ impl App {
     }
 
     fn receive(&mut self, ctx: &egui::Context, event: tg::Event) {
+        self.sync_forward_selection(ctx);
         self.sync_self_profile(ctx);
         let event = match event {
             // Without chats there is nothing to keep.
@@ -1840,6 +1873,7 @@ impl App {
             ),
             event => self.desk.deliver(&mut self.model, event),
         }
+        self.sync_forward_selection(ctx);
         self.sync_self_profile(ctx);
         // Keep authorization boundaries sticky across the whole poll batch.
         crate::chats::reconcile_inline_copy(ctx, &self.model, true);
@@ -1849,6 +1883,7 @@ impl App {
     /// stays beside an empty page.
     fn change_auth(&mut self, ctx: &egui::Context, auth: Auth) {
         if auth != Auth::Authorized || self.model.auth != Auth::Authorized {
+            self.model.forward_selection.revoke();
             self.cloud_draft.reset_identity();
             self.self_profile.forget_identity();
         }
@@ -1870,6 +1905,7 @@ impl App {
     /// The worker repairs the connection by itself. Whoever writes, reads or
     /// listens to music goes on.
     fn keep_chats(&mut self) {
+        self.model.forward_selection.revoke();
         self.cloud_draft.revoke();
         self.self_profile.forget_identity();
         let signing_out = self.desk.signs_out();
@@ -1882,6 +1918,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.sync_forward_selection(ctx);
         self.cloud_draft_before_poll(ctx);
         self.sync_self_profile(ctx);
         self.sync_reaction_picker(ctx);
@@ -2911,6 +2948,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.sync_forward_selection(ctx);
         self.revoke_call_decline(ctx);
         self.diagnostics.begin_frame();
         self.sync_self_profile(ctx);
@@ -2996,6 +3034,7 @@ impl eframe::App for App {
         }
         crate::chats::global_search::tidy(ctx, &self.model);
         self.sync_self_profile(ctx);
+        self.sync_forward_selection(ctx);
         let account = if self.photo_viewer.is_open()
             || self.chat_modal_blocking()
             || self.self_profile.blocking()
@@ -3007,6 +3046,7 @@ impl eframe::App for App {
         self.revoke_shared_history(ctx);
         self.revoke_call_decline(ctx);
         self.poll(ctx);
+        self.sync_forward_selection(ctx);
         self.sync_self_profile(ctx);
         // Before anything of the new events is drawn.
         if let Some(wait) = self.model.expire() {
@@ -3042,6 +3082,7 @@ impl eframe::App for App {
         self.model.forum_topics.begin_frame();
         chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         let ctx = ui.ctx().clone();
+        self.sync_forward_selection(&ctx);
         self.sync_self_profile(&ctx);
         self.sync_inline_copy(&ctx);
         self.sync_text_selection(&ctx);
@@ -3111,6 +3152,24 @@ impl eframe::App for App {
                 .show(ui, |_| {});
             self.show_self_profile(&ctx);
             self.end_frame(&ctx, true, false);
+            return;
+        }
+        if self.model.forward_selection.blocking() && self.page == Page::Chats {
+            // The source is genuinely rendered by the native selection panel,
+            // but hidden ordinary chats must not publish reads or typing.
+            let p = self
+                .settings
+                .theme
+                .palette(ctx.system_theme().is_none_or(|t| t == egui::Theme::Dark));
+            p.apply(ui);
+            let allowed = self.forward_selection_allowed(&ctx);
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(p.surface).inner_margin(8))
+                .show(ui, |ui| {
+                    chats::forward::selection::host::show_model(ui, &mut self.model, p, allowed);
+                });
+            self.model.drawn = [None; 2];
+            self.end_frame(&ctx, false, false);
             return;
         }
         if self.model.reaction_picker.blocking() && self.page == Page::Chats {
@@ -3358,6 +3417,7 @@ impl eframe::App for App {
             // skinned renderer or accessibility surface (photo/modal included).
             self.revoke_call_decline(&ctx);
             let gate = self.cloud_draft_gate(&ctx);
+            let forward_allowed = self.forward_selection_allowed(&ctx);
             let action = chats::render_with_cloud(
                 ui,
                 &mut self.model,
@@ -3368,7 +3428,13 @@ impl eframe::App for App {
                     host: &mut self.cloud_draft,
                     gate,
                 }),
+                forward_allowed,
             );
+            if self.model.forward_selection.blocking() {
+                self.model.drawn = [None; 2];
+                self.end_frame(&ctx, false, false);
+                return;
+            }
             self.line_pressed(&ctx);
             crate::actions::confirm(&ctx, &mut self.model, p);
             crate::chats::removal::show(&ctx, &mut self.model, p);
@@ -3486,6 +3552,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        chats::forward::selection::host::revoke_model(&mut self.model);
         self.cloud_draft.revoke();
         chats::calls::hide(&mut self.model);
         self.self_profile.revoke();
