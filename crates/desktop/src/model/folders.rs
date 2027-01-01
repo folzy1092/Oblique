@@ -3,7 +3,6 @@
 //! folder still lacks. As in MawGram, nobody has to ask for either.
 use super::*;
 use crate::folder_view::Action;
-use crate::unread_badge::is_unread;
 use oblique_telegram::dialog_mute::UnixTime;
 use oblique_telegram::folder_projection::{
     self, DialogMetadata, FolderSet, Invalid, TabId, Ticket,
@@ -1032,12 +1031,8 @@ impl Model {
         }
         let now = self.folder_time();
         if self.folders.counts_change(now) {
-            let unread = self.dialogs.iter().filter(|dialog| {
-                let lost = matches!(dialog.group.as_deref(), Some(GroupInfo::Unavailable));
-                !lost && is_unread(dialog.unread, dialog.unread_mark)
-            });
             self.folders
-                .count(self.scope, unread, self.notify_defaults, now);
+                .count(self.scope, &self.dialogs, self.notify_defaults, now);
         }
         if self.folders.custom(self.scope) {
             self.folders.release(&[self.primary, self.secondary]);

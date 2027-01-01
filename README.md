@@ -428,10 +428,14 @@ Telegram Oblique сам читает папки ещё не больше дву�
 
 Число на вкладке показывает, сколько в ней непрочитанных чатов, а не сообщений.
 Архив в число на вкладке «Все чаты» не входит. Число серое, если уведомления
-отключены у всех этих чатов. Считаются только чаты, которые Oblique уже
-загрузил. В настройках списка чатов можно считать только чаты с уведомлениями
-и скрыть вкладку «Все чаты», тогда вместо неё откроется первая папка. Обе
-настройки переносятся из MawGram.
+отключены у всех этих чатов. Пока об уведомлениях чата ничего не известно, он
+считается чатом с уведомлениями. Считаются только чаты, которые Oblique уже
+загрузил, и группы, которые ещё доступны. В режиме стримера числа остаются
+видны, как и названия папок.
+
+В «Настройки → Панели и анимация» можно считать только чаты с уведомлениями и
+скрыть вкладку «Все чаты», тогда вместо неё откроется первая папка. Обе настройки
+переносятся из MawGram.
 
 Создавать и менять папки пока нельзя.
 
@@ -670,7 +674,8 @@ Oblique этот файл не откроют. **Экспортировать н
 Тема, фон и время на снимке сообщений выбираются в окне снимка.
 Если вы переносили настройки в более старой версии Oblique, проверьте вручную
 уголок сообщения, параметры снимка, режим стримера, пружинное движение,
-остановку фона в неактивном окне и облегчённый фон. Старая версия могла сохранить их в журнале,
+остановку фона в неактивном окне, облегчённый фон, числа на папках и вкладку
+«Все чаты». Старая версия могла сохранить их в журнале,
 не применяя к оформлению. Экспорт записывает то, что действует сейчас. Чтобы применить
 сохранённые значения, нажмите «Откатить перенос» и откройте тот же файл ещё раз.
 
@@ -864,8 +869,11 @@ unread chats until it is closed. After a refusal Oblique reads the folders at
 most two more times, then a button beside the tabs does. The number on a tab
 counts its unread chats, not messages, among those Oblique has loaded. The tab
 with all chats leaves the archive out. The number is grey if all these chats
-are muted. Settings of the chat list leave muted chats out or hide the tab with
-all chats, then the first folder opens instead. Folders cannot be created or
+are muted. As long as nothing is known about the notifications of a chat, it
+counts as not muted. Groups which are no longer available do not count. The
+numbers stay visible in streamer mode, like the names of the folders. Under
+**Панели и анимация** in the settings you can leave muted chats out or hide the
+tab with all chats, then the first folder opens instead. Folders cannot be created or
 edited here yet. Ctrl+Shift+Down and Ctrl+Shift+Up (Command on a Mac) open the
 next and the previous one unless a text field has the focus.
 
@@ -1167,6 +1175,8 @@ recorded them:
 - streamer mode under **Безопасность сообщений**
 - spring motion, pausing the wallpaper in an inactive window and the light
   wallpaper mode
+- the numbers on the folders and the tab with all chats under **Панели и
+  анимация**
 
 An export writes what is in effect now. To apply the recorded values, choose
 **Откатить перенос** and open the same file again.

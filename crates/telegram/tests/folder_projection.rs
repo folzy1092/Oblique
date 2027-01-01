@@ -848,10 +848,14 @@ fn a_tab_counts_only_the_chats_it_has_for_certain() {
     let chats = [facts(1, Kind::Contact), muted, archived, unknown];
     let count = |chats, muted| Count { chats, muted };
     assert_eq!(
-        book.count(home, &chats),
+        book.count(home, &chats, 4),
         [count(3, 1), count(3, 1), count(1, 0)]
     );
-    assert_eq!(book.count(home, &[]), [Count::default(); 3]);
+    assert_eq!(
+        book.count(home, &chats, 1),
+        [count(3, 1), count(1, 0), count(1, 0)]
+    );
+    assert_eq!(book.count(home, &[], 0), [Count::default(); 3]);
     // The account was changed.
-    assert!(book.count(scope(2, 1), &chats).is_empty());
+    assert!(book.count(scope(2, 1), &chats, 4).is_empty());
 }

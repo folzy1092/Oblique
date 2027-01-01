@@ -6,10 +6,10 @@ use crate::chats::plural;
 use crate::model::dialog_order::Order;
 use crate::model::folders::Plan;
 use crate::theme::{Palette, Theme};
-use crate::unread_badge::{UnreadBadge, badge};
+use crate::unread_badge::{UnreadBadge, badge, is_unread};
 use eframe::egui::{
     Align, Atom, FontId, Id, Layout, Response, Role, ScrollArea, Ui, UiBuilder, WidgetInfo,
-    scroll_area::ScrollBarVisibility, vec2,
+    scroll_area::ScrollBarVisibility, style::ScrollAnimation, vec2,
 };
 use oblique_telegram::dialog_mute::{DialogMute, MuteState, UnixTime};
 use oblique_telegram::folder_projection::{
@@ -225,7 +225,7 @@ impl FolderState {
         })
     }
 
-    /// An event has come, or the tabs are others.
+    /// The chats may have become others, or the tabs.
     pub fn recount(&mut self) {
         self.counts.fresh = false;
     }
@@ -237,11 +237,11 @@ impl FolderState {
         !counts.fresh || now.is_some_and(passed)
     }
 
-    /// The numbers on the tabs. `unread` are the chats with something unread.
-    pub fn count<'a>(
+    /// The numbers on the tabs.
+    pub fn count(
         &mut self,
         scope: Scope,
-        unread: impl Iterator<Item = &'a Dialog>,
+        dialogs: &[Dialog],
         defaults: NotifyDefaults,
         now: Option<UnixTime>,
     ) {
@@ -250,7 +250,13 @@ impl FolderState {
             ..Default::default()
         };
         if surface(&self.book, scope) == Surface::Tabs {
-            let facts = unread.take(MAX_DIALOGS).map(|dialog| {
+            let unread = dialogs.iter().enumerate().filter(|(_, dialog)| {
+                let lost = matches!(dialog.group.as_deref(), Some(GroupInfo::Unavailable));
+                !lost && is_unread(dialog.unread, dialog.unread_mark)
+            });
+            let mut near = 0;
+            let facts = unread.map(|(place, dialog)| {
+                near += usize::from(place < MAX_DIALOGS);
                 let chat = self.describe(dialog, defaults, now);
                 counts.timeless |= chat.timeless;
                 if let Some(MuteState::MutedUntil(end)) = chat.state {
@@ -260,7 +266,7 @@ impl FolderState {
                 chat.facts
             });
             let facts: Vec<_> = facts.collect();
-            counts.tabs = self.book.count(scope, &facts);
+            counts.tabs = self.book.count(scope, &facts, near);
         }
         self.counts = counts;
     }
@@ -461,6 +467,11 @@ fn strip(
     // The open tab also stays in view when the button takes some room.
     let shown = (selected, ui.available_width() as i32);
     let moved = ui.data(|data| data.get_temp(centred)) != Some(shown);
+    // Where the open tab and the focused one stood in the strip if they were
+    // seen. The numbers in front of them may not push them out of view.
+    let places = strip.with("places");
+    let before: [Option<[i32; 2]>; 2] = ui.data(|data| data.get_temp(places)).unwrap_or_default();
+    let mut places_now = [None; 2];
     ui.scope_builder(UiBuilder::new().scope_id(strip), |ui| {
         // The ordinary wheel turns the strip too, there is no bar.
         ui.style_mut().always_scroll_the_only_direction = true;
@@ -488,6 +499,21 @@ fn strip(
                         if response.gained_focus() {
                             response.scroll_to_me(None);
                         }
+                        let start = ui.min_rect().left();
+                        let place = [response.rect.left(), response.rect.right()];
+                        let place = place.map(|x| (x - start).round() as i32);
+                        let view = ui.clip_rect().x_range().expand(0.5);
+                        let seen = view.contains(response.rect.left())
+                            && view.contains(response.rect.right());
+                        for (i, held) in [chosen, response.has_focus()].into_iter().enumerate() {
+                            if held {
+                                let pushed = before[i].is_some_and(|old| old != place);
+                                if pushed && !seen {
+                                    response.scroll_to_me_animation(None, ScrollAnimation::none());
+                                }
+                                places_now[i] = (seen || pushed).then_some(place);
+                            }
+                        }
                         if chosen && moved {
                             response.scroll_to_me(Some(Align::Center));
                             ui.data_mut(|data| data.insert_temp(centred, shown));
@@ -498,6 +524,7 @@ fn strip(
                     }
                 })
             });
+        ui.data_mut(|data| data.insert_temp(places, places_now));
         action
     })
     .inner
@@ -519,7 +546,7 @@ fn label(
         return ui.selectable_label(chosen, title);
     };
     let (fill, text) = match quiet {
-        true => (p.highest, p.text),
+        true => (p.muted, p.surface),
         false => (p.primary, p.on_primary),
     };
     let font = FontId::proportional(12.);

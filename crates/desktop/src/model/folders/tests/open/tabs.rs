@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the chat list and the tabs above it do on the screen.
-use super::reading::all_chats;
+use super::reading::{all_chats, text};
 use super::*;
 use eframe::egui::{
     Context, Event as Input, FullOutput, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2,
@@ -483,7 +483,7 @@ fn a_number_is_grey_until_one_of_its_chats_gets_the_sound_back() {
     let mut screen = Screen::new();
     let p = screen.s.theme.palette(false);
     let out = screen.settle(&mut m);
-    assert_eq!(fill(&out), Some(p.highest));
+    assert_eq!(fill(&out), Some(p.muted));
     screen.s.theme.loud_folders = true;
     assert_eq!(tabs(&mut screen, &mut m)[0], "Все чаты");
     // No event tells this, only the time.
@@ -591,4 +591,75 @@ fn the_keyboard_goes_from_one_folder_to_the_next() {
     m.select_folder(true);
     assert_eq!(go(&mut screen, &mut m, DOWN), (work, None));
     assert!(!m.archived);
+}
+
+/// Nothing of this comes as an event.
+#[test]
+fn a_number_goes_when_the_chat_is_read_here_or_its_message_expires() {
+    const END: i32 = 1_900_000_010;
+    for way in 0..3 {
+        let mut m = people(3);
+        all_chats(&mut m);
+        m.primary = None;
+        let peer = PeerId(1);
+        if way == 2 {
+            let Event::Message(mut message) = text(peer, 500, 950_000) else {
+                unreachable!()
+            };
+            message.extra.expires = Some(END);
+            m.ingest(SCOPE, Event::Message(message));
+            m.clock.set(END - 10, Instant::now());
+        } else {
+            // It stands for a message which has gone meanwhile.
+            let i = m.indices[&peer];
+            m.dialogs[i].read_inbox_max_id = m.dialogs[i].top_message;
+            unread(&mut m, 1, 1);
+        }
+        let mut screen = Screen::new();
+        assert_eq!(
+            tabs(&mut screen, &mut m),
+            ["Все чаты, 1 непрочитанный чат"],
+            "{way}"
+        );
+        match way {
+            0 => m.mark_read(peer, m.dialog(peer).unwrap().top_message),
+            1 => m.open(peer),
+            _ => {
+                m.clock.set(END, Instant::now());
+                m.expire();
+            }
+        }
+        assert_eq!(tabs(&mut screen, &mut m), ["Все чаты"], "{way}");
+    }
+}
+
+#[test]
+fn numbers_do_not_push_a_tab_out_of_view() {
+    let titles: Vec<_> = (2..22).map(|i| format!("Папка {i:02}")).collect();
+    let set: Vec<_> = titles
+        .iter()
+        .map(|t| (t.as_str(), &[][..], PEOPLE))
+        .collect();
+    for id in [2, 11, 21] {
+        let mut m = people(30);
+        open(&mut m, lab_folders(&set), id);
+        m.primary = None;
+        let mut screen = Screen::new();
+        let held = if id == 2 {
+            // Here the focus is somewhere behind the open tab.
+            screen.settle(&mut m);
+            let seven = |_| screen.press(&mut m, Key::Tab).0 == titles[5];
+            assert!((0..60).any(seven));
+            &titles[5]
+        } else {
+            &titles[id as usize - 2]
+        };
+        for read in [0, 1, 12, 30, 1, 0] {
+            for peer in 1..=30 {
+                unread(&mut m, peer, u32::from(peer <= read));
+            }
+            let out = screen.settle(&mut m);
+            assert!(sees(&out, held), "{held} with {read}");
+        }
+    }
 }

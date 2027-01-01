@@ -1438,6 +1438,8 @@ impl Model {
             return;
         }
         let was_unread = has_unread(dialog);
+        // The menu and the view come here without an event.
+        self.folders.recount();
         dialog.read_inbox_max_id = through;
         if let Some(count) = unread {
             dialog.unread = count;

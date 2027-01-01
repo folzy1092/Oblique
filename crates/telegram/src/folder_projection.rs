@@ -667,15 +667,21 @@ impl FolderBook {
     }
 
     /// How many of these chats each tab has, in the order of `tabs`, and how
-    /// many of them are muted. Only what is known for certain counts.
-    pub fn count(&self, scope: Scope, chats: &[DialogFacts]) -> Vec<Count> {
+    /// many of them are muted. Only what is known for certain counts. A folder
+    /// shows no chats beyond its limit, so only the first `near` count there.
+    pub fn count(&self, scope: Scope, chats: &[DialogFacts], near: usize) -> Vec<Count> {
         let has = |tab: &Tab, chat: DialogFacts| match tab {
             Tab::All => chat.archived == Some(false),
             Tab::Folder(folder) => folder.membership(chat) == Membership::Included,
         };
-        let count = |tab| {
+        let count = |tab: &Tab| {
             let mut count = Count::default();
-            for chat in chats.iter().filter(|chat| has(tab, **chat)) {
+            let limit = if matches!(tab, Tab::All) {
+                chats.len()
+            } else {
+                near
+            };
+            for chat in chats.iter().take(limit).filter(|chat| has(tab, **chat)) {
                 count.chats += 1;
                 count.muted += u32::from(chat.muted == Some(true));
             }
