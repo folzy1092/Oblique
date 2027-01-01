@@ -487,7 +487,9 @@ Oblique хранит загруженные фотографии только в
 Когда папку изменили на другом устройстве, вкладки обновятся сами. Закреплённые
 в папке чаты стоят первыми, поиск и фильтр над списком действуют внутри
 открытой папки. Полоса вкладок прокручивается колесом мыши. С клавиатуры
-вкладку выбирают клавишей Tab и открывают клавишей Enter.
+вкладку выбирают клавишей Tab и открывают клавишей Enter, а Ctrl+Shift+↓ и
+Ctrl+Shift+↑ открывают соседнюю (на Mac Command вместо Ctrl). В полях ввода эти
+клавиши выделяют текст, но в пустом поле над списком чатов тоже меняют папку.
 
 Чаты, которые добавлены в папку по одному, Oblique читает сразу. Остальные
 берутся из загруженного списка, поэтому при открытой папке Oblique догружает его
@@ -502,8 +504,18 @@ Telegram Oblique сам читает папки ещё не больше дву�
 рядом с вкладками затем появляется кнопка «Повторить», а если нет, она видна
 сразу.
 
-Создавать и менять папки, переходить между ними сочетаниями клавиш и видеть
-на вкладке число непрочитанных пока нельзя.
+Число на вкладке показывает, сколько в ней непрочитанных чатов, а не сообщений.
+Архив в число на вкладке «Все чаты» не входит. Если уведомления отключены у всех
+этих чатов, у числа вместо цветного фона только контур. Пока об уведомлениях
+чата ничего не известно, он считается чатом с уведомлениями. Считаются только чаты, которые Oblique уже
+загрузил, и группы, которые ещё доступны. В режиме стримера числа остаются
+видны, как и названия папок.
+
+В «Настройки → Панели и анимация» можно считать только чаты с уведомлениями и
+скрыть вкладку «Все чаты», тогда вместо неё откроется первая папка. Обе настройки
+переносятся из MawGram.
+
+Создавать и менять папки пока нельзя.
 
 ## Контакты
 
@@ -733,14 +745,15 @@ Oblique этот файл не откроют. **Экспортировать н
 Оба варианта показывают состав файла перед сохранением. Файл не зашифрован.
 В него не входят аккаунты, переписка, адрес прокси и сохранённая коллекция.
 
-Для 222 настроек есть правила переноса. С интерфейсом связан 61 параметр, включая
+Для 222 настроек есть правила переноса. С интерфейсом связаны 63 параметра, включая
 режим, акцент имени, точный счётчик непрочитанных, форму и скругление аватара,
 некоторые размеры, прозрачность и параметры
 анимированных обоев. В разделе «Ввод и правки» можно убрать уголок сообщения.
 Тема, фон и время на снимке сообщений выбираются в окне снимка.
 Если вы переносили настройки в более старой версии Oblique, проверьте вручную
 уголок сообщения, параметры снимка, режим стримера, пружинное движение,
-остановку фона в неактивном окне и облегчённый фон. Старая версия могла сохранить их в журнале,
+остановку фона в неактивном окне, облегчённый фон, числа на папках и вкладку
+«Все чаты». Старая версия могла сохранить их в журнале,
 не применяя к оформлению. Экспорт записывает то, что действует сейчас. Чтобы применить
 сохранённые значения, нажмите «Откатить перенос» и откройте тот же файл ещё раз.
 
@@ -930,9 +943,17 @@ folder needs them. It is made of 10,000 chats at most. A line below the tabs
 says so, and also when some chats cannot be sorted yet or Telegram has not
 answered about some which the folder names. An open chat stays in a folder of
 unread chats until it is closed. After a refusal Oblique reads the folders at
-most two more times, then a button beside the tabs does. Folders cannot be
-created or edited here yet, and there are no unread counters on the tabs and no
-shortcuts between them.
+most two more times, then a button beside the tabs does. The number on a tab
+counts its unread chats, not messages, among those Oblique has loaded. The tab
+with all chats leaves the archive out. If all these chats are
+muted, the number has only an outline instead of a coloured fill. As long as nothing is known about the notifications of a chat, it
+counts as not muted. Groups which are no longer available do not count. The
+numbers stay visible in streamer mode, like the names of the folders. Under
+**Панели и анимация** in the settings you can leave muted chats out or hide the
+tab with all chats, then the first folder opens instead. Folders cannot be created or
+edited here yet. Ctrl+Shift+Down and Ctrl+Shift+Up (Command on a Mac) open the
+next and the previous one unless a text field has the focus. The empty field
+above the chats does not stop them.
 
 **Удалить…** in the menu of a message deletes it, whoever has written it and
 whatever kind it is. In a supergroup or a channel the messages of others need
@@ -1275,7 +1296,7 @@ set or the current appearance, including manual edits. The new v3 display file
 is unencrypted. It excludes the account roster, network address, local history
 and separate presets. Older builds cannot read v3. Use separate test OS users
 across versions. Older readers may reject an overlay journal from this build.
-61 of the 222 typed preferences have runtime bindings. If you imported
+63 of the 222 typed preferences have runtime bindings. If you imported
 settings with an older build, check these manually. That build may have only
 recorded them:
 
@@ -1284,6 +1305,8 @@ recorded them:
 - streamer mode under **Безопасность сообщений**
 - spring motion, pausing the wallpaper in an inactive window and the light
   wallpaper mode
+- the numbers on the folders and the tab with all chats under **Панели и
+  анимация**
 
 An export writes what is in effect now. To apply the recorded values, choose
 **Откатить перенос** and open the same file again.

@@ -1477,6 +1477,8 @@ impl Model {
             return;
         }
         let was_unread = has_unread(dialog);
+        // The menu and the view come here without an event.
+        self.folders.recount();
         dialog.read_inbox_max_id = through;
         if let Some(count) = unread {
             dialog.unread = count;
@@ -1700,6 +1702,7 @@ impl Model {
         if self.scope != scope {
             return;
         }
+        self.folders.recount();
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);

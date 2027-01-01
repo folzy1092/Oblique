@@ -26,7 +26,7 @@ pub(super) enum Form {
 }
 
 /// Russian forms for 1, 2 and 5.
-pub(super) fn plural(n: u32, forms: [&'static str; 3]) -> &'static str {
+pub(crate) fn plural(n: u32, forms: [&'static str; 3]) -> &'static str {
     match (n % 100, n % 10) {
         (11..=14, _) => forms[2],
         (_, 1) => forms[0],
