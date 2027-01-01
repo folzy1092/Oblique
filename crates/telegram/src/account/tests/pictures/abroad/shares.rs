@@ -71,6 +71,27 @@ async fn the_first_picture_of_the_window_gets_the_room() {
     visit(&town, ui).await;
 }
 
+/// Its connection is closed meanwhile.
+#[tokio::test(start_paused = true)]
+async fn an_overtaken_picture_keeps_its_parts() {
+    let town = town(200);
+    let seen = town.clone();
+    let ui = async move |w: &mut Window| {
+        enter(w).await;
+        *seen.slow.lock().unwrap() = Some((File, 11_990));
+        let (parts, opens) = (seen.count(4, File), seen.count(4, Open));
+        w.want(&[ten_parts(1, 4)]);
+        w.rest(90).await;
+        // Newer ones come below it and go first, for 240 seconds.
+        let all = [(2, 1), (3, 1), (1, 4)].map(|(id, dc)| ten_parts(id, dc));
+        let came = arrivals(w, &all).await;
+        assert_eq!(came.last().unwrap().0, 1);
+        assert_eq!(seen.count(4, File) - parts, 10);
+        assert!(seen.count(4, Open) - opens <= 2);
+    };
+    visit(&town, ui).await;
+}
+
 /// Data centre 4 falls silent. So many milliseconds later a picture comes from
 /// another one, while an answer from home takes `home`.
 async fn beside_a_silent_one(home: Option<u64>) -> u64 {

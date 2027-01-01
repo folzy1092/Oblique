@@ -2,7 +2,7 @@
 //! How many connections there are and how long, what is kept of them, and the
 //! waits which Telegram demands.
 use super::*;
-use PictureFailure::{Elsewhere, Wait};
+use PictureFailure::{Elsewhere, Later, Wait};
 
 #[tokio::test(start_paused = true)]
 async fn an_idle_connection_is_closed_and_opens_again_without_an_import() {
@@ -132,6 +132,77 @@ async fn a_wait_concerns_its_data_centre_alone_and_outlives_a_restart() {
     };
     visit_with(&vault, &again, |_| None, ui).await;
     assert_eq!(again.did(4), []);
+}
+
+/// The same file at home or elsewhere, in twelve parts. An answer takes 1.5
+/// seconds, and `waits` says which of them demand a wait of three seconds.
+/// Returns how often a part has been asked for.
+async fn with_short_waits(
+    dc: i32,
+    waits: fn(usize) -> bool,
+    ui: impl AsyncFnOnce(&mut Window) + 'static,
+) -> usize {
+    const SIZE: usize = 12 * FIRST;
+    let refuse = move |before| {
+        let wait = RpcFailure::Other(Failure::FloodWait(3));
+        waits(before).then_some((0, Err(wait)))
+    };
+    let town = Town::on(None, SIZE, move |_, did, before| {
+        (did == File).then(|| refuse(before)).flatten()
+    });
+    *town.slow.lock().unwrap() = Some((File, 1_500));
+    let asked = Rc::new(Cell::new(0));
+    let count = asked.clone();
+    let home = move |call: &[u8]| {
+        (method(call) == FILE).then(|| {
+            count.set(count.get() + 1);
+            let answer = refuse(count.get() - 1);
+            (1_500, answer.map_or_else(|| good(call, SIZE), |(_, no)| no))
+        })
+    };
+    let ui = async move |w: &mut Window| {
+        w.want(&[want_from(PeerId(6), 1, dc, SIZE)]);
+        ui(w).await;
+    };
+    visit_with(&Default::default(), &town, home, ui).await;
+    asked.get() + town.count(dc, File)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_loaded_parts_outlive_a_short_wait() {
+    for dc in [2, 4] {
+        let ui = async |w: &mut Window| assert!(w.picture().await.1.is_ok());
+        let asked = with_short_waits(dc, |before| before % 8 == 7, ui).await;
+        assert_eq!(asked, 12 + 1, "{dc}");
+    }
+}
+
+/// Each of them is short, but nothing comes any more.
+#[tokio::test(start_paused = true)]
+async fn short_waits_without_an_end_are_a_failure() {
+    for dc in [2, 4] {
+        let ui = async |w: &mut Window| {
+            let begun = Now::now();
+            assert_eq!(w.picture().await.1.err(), Some(Later));
+            assert!(begun.elapsed() < Duration::from_secs(30));
+            w.rest(300).await;
+        };
+        let asked = with_short_waits(dc, |before| before > 2, ui).await;
+        assert_eq!(asked, 3 + 5, "{dc}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_goes_on_after_a_short_wait_which_nobody_sees() {
+    for dc in [2, 4] {
+        let ui = async |w: &mut Window| {
+            w.rest(6).await;
+            w.want(&[]);
+            w.rest(30).await;
+        };
+        let asked = with_short_waits(dc, |before| before == 2, ui).await;
+        assert_eq!(asked, 3, "{dc}");
+    }
 }
 
 /// It concerns those which still need an authorization.

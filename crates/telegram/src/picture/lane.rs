@@ -50,6 +50,9 @@ const QUICK: Duration = Duration::from_secs(1);
 pub(super) const SLOW: Duration = Duration::from_secs(5);
 /// During a longer wait the window hears that it goes on later.
 const LONG: Duration = Duration::from_secs(5);
+/// So many short waits in a row without an answer are a failure. The window
+/// tries such a picture again a few times only, so this has an end.
+const WAITS: usize = 5;
 /// The seconds after which the window asks again at the latest.
 const RARELY: u32 = 900;
 /// After this time without an answer a picture which nobody sees loses its
@@ -137,7 +140,10 @@ pub enum PictureFailure {
 enum Trouble {
     Failed(PictureFailure),
     Expired,
-    /// It has left the list, or the server demands a wait. Nobody is told.
+    /// Nothing may be asked there now.
+    Paused,
+    /// It has left the list, or it has to wait for long. Nobody is told here,
+    /// see `Lane::start`.
     Stopped,
 }
 
@@ -153,7 +159,7 @@ impl From<RpcFailure> for Trouble {
             RpcFailure::File(FileRefusal::Expired) => return Self::Expired,
             RpcFailure::File(FileRefusal::Elsewhere) => PictureFailure::Elsewhere(RARELY),
             RpcFailure::File(FileRefusal::Invalid) => PictureFailure::Gone,
-            RpcFailure::Other(Failure::FloodWait(_)) => return Self::Stopped,
+            RpcFailure::Other(Failure::FloodWait(_)) => return Self::Paused,
             RpcFailure::Other(Failure::Denied) => PictureFailure::Gone,
             // A refused session: see `Shared::learn`.
             _ => PictureFailure::Later,
@@ -165,7 +171,8 @@ impl From<Refusal> for Trouble {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Rpc(error) => error.into(),
-            Refusal::Shut | Refusal::Unseen | Refusal::SignedOut => Self::Stopped,
+            Refusal::Shut => Self::Paused,
+            Refusal::Unseen | Refusal::SignedOut | Refusal::Closed => Self::Stopped,
         }
     }
 }
@@ -423,7 +430,7 @@ impl Lane {
                 _room: Some(room),
             }),
             // If it is still in the list, it begins again.
-            Err(Trouble::Stopped) => return,
+            Err(Trouble::Stopped | Trouble::Paused) => return,
             Err(Trouble::Failed(failure)) => Err(failure),
             Err(Trouble::Expired) => Err(PictureFailure::Gone),
         };
@@ -526,8 +533,33 @@ impl Order {
         share.filter(|_| !self.stop.get()).ok_or(Trouble::Stopped)
     }
 
-    /// One part of the file, from wherever it is kept.
+    /// One part of the file. The others stay where they are during a short
+    /// wait: with a wait after every few parts a picture which begins anew
+    /// would never come.
     async fn part(&self, request: &f::upload::GetFile) -> Result<e::upload::File, Trouble> {
+        for _ in 0..WAITS {
+            match self.ask(request).await {
+                Err(Trouble::Paused) => (),
+                answer => return answer,
+            }
+            let until = match self.far {
+                Some(dc) => self.guests.shut(dc).map(|shut| shut.until),
+                None => self.courier.ready_at(FILE),
+            };
+            let until = until.unwrap_or_else(Instant::now);
+            if until - Instant::now() > LONG {
+                return Err(Trouble::Stopped);
+            }
+            sleep_until(until).await;
+            if self.stop.get() {
+                return Err(Trouble::Stopped);
+            }
+        }
+        Err(PictureFailure::Later.into())
+    }
+
+    /// Wherever the picture is kept.
+    async fn ask(&self, request: &f::upload::GetFile) -> Result<e::upload::File, Trouble> {
         let Some(dc) = self.far else {
             let start = Instant::now();
             let answer = self.courier.ask(request).await;
@@ -546,12 +578,15 @@ impl Order {
             }
             return Ok(answer?);
         };
-        // Once more after a new authorization.
-        for _ in 0..2 {
+        let mut signed_out = false;
+        loop {
             self.guests.enter(dc, &self.stop).await?;
             let share = self.share().await?;
             match self.guests.ask(dc, request).await {
-                Err(Refusal::SignedOut) => (),
+                // Other pictures went first for so long that it was closed.
+                Err(Refusal::Closed) => (),
+                // Once more after a new authorization.
+                Err(Refusal::SignedOut) if !signed_out => signed_out = true,
                 answer => {
                     if let Ok(e::upload::File::File(file)) = &answer {
                         share.answered(file.bytes.len());
@@ -560,7 +595,6 @@ impl Order {
                 }
             }
         }
-        Err(Trouble::Stopped)
     }
 
     async fn fetch(&self) -> Result<Zeroizing<Vec<u8>>, Trouble> {

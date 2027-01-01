@@ -70,7 +70,9 @@ pub(crate) enum Refusal {
     Shut,
     /// Nobody needs the answer any more.
     Unseen,
-    /// `Guests::enter` has to be called again.
+    /// `Guests::enter` has to be called again: the connection was idle for long.
+    Closed,
+    /// The same, for a new authorization.
     SignedOut,
     /// The answer to this request.
     Rpc(RpcFailure),
@@ -212,9 +214,8 @@ impl Guests {
         if self.shut(dc).is_some() {
             return Err(Refusal::Shut);
         }
-        // It may have been closed meanwhile.
         let Some(line) = place.line.as_ref().filter(|_| place.heard.is_some()) else {
-            return Err(Refusal::SignedOut);
+            return Err(Refusal::Closed);
         };
         let begun = Instant::now();
         let error = match courier.ask_there(line, ANSWER, request).await {
@@ -409,7 +410,7 @@ impl Guests {
                 }
             };
         let Some(line) = &place.line else {
-            return Err(Refusal::SignedOut);
+            return Err(Refusal::Closed);
         };
         self.know(dc, |known| known.spent.push(Instant::now()));
         let mut import = f::auth::ImportAuthorization {
