@@ -537,6 +537,40 @@ fn a_held_key_does_not_play_with_the_box() {
     assert!(!x.others());
 }
 
+/// For egui it is a click on the button which has the focus.
+#[test]
+fn a_shortcut_is_no_answer() {
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    for key in [Key::Enter, Key::Space] {
+        for held in [
+            ctrl,
+            Modifiers::ALT,
+            Modifiers::MAC_CMD | Modifiers::COMMAND,
+        ] {
+            for (steps, label) in [CANCEL, DELETE, ALSO].into_iter().enumerate() {
+                let mut x = asked();
+                for _ in 0..steps {
+                    x.tap(Key::Tab);
+                }
+                assert_eq!(x.focus(), Some(x.area(label).center()));
+                x.draw(keys(&[(key, held)]));
+                x.settle();
+                let name = format!("{key:?} {held:?} {label}");
+                assert!(x.asking() && x.m.commands.is_empty(), "{name}");
+                assert!(x.on(), "{name}");
+                // The key alone answers at once.
+                x.draw(keys(&[(key, Modifiers::NONE)]));
+                x.settle();
+                match label {
+                    CANCEL => assert!(!x.asking() && x.m.commands.is_empty(), "{name}"),
+                    DELETE => assert!(x.sent().1, "{name}"),
+                    _ => assert!(x.asking() && !x.on(), "{name}"),
+                }
+            }
+        }
+    }
+}
+
 /// The window stands still from the first look at the question.
 #[test]
 fn a_click_from_before_the_button_was_ready_answers_nothing() {

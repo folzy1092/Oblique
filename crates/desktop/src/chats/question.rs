@@ -137,7 +137,7 @@ fn click(response: &Response, control: Control) -> Click {
     });
     // How often the main button was let go here, and what else it has done.
     let (mut here, mut beside, mut pointer) = (0, false, false);
-    let (mut fresh, mut repeated, mut moved) = (0, false, false);
+    let (mut fresh, mut stray, mut moved) = (0, false, false);
     // What a screen reader asks for says itself which control it is about.
     let (mut asked, mut focused) = (0, false);
     response.ctx.input(|i| {
@@ -161,9 +161,14 @@ fn click(response: &Response, control: Control) -> Click {
                     key,
                     pressed: true,
                     repeat,
+                    modifiers: held,
                     ..
                 } => match key {
-                    Key::Enter | Key::Space if *repeat => repeated = true,
+                    // For egui these are clicks, too. But a held key repeats,
+                    // and with Ctrl or Alt it is a shortcut.
+                    Key::Enter | Key::Space if *repeat || held.ctrl || held.alt || held.command => {
+                        stray = true;
+                    }
                     Key::Enter | Key::Space => fresh += 1,
                     Key::Tab | Key::Escape => moved = true,
                     Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight => {
@@ -195,9 +200,9 @@ fn click(response: &Response, control: Control) -> Click {
     if lost || mixed || clicked && (beside || moved || twice) {
         return Click::Unclear;
     }
-    // A held key repeats, and a repeated press is not an answer.
-    let held = repeated && fresh == 0 && !response.clicked_by(PointerButton::Primary);
-    if clicked && !held {
+    // Another press in the same frame can still be an answer.
+    let stray = stray && fresh == 0 && !response.clicked_by(PointerButton::Primary);
+    if clicked && !stray {
         Click::Own
     } else {
         Click::No
