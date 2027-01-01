@@ -414,6 +414,8 @@ pub struct Model {
     pub offline_fixture: bool,
     pub change: Option<crate::actions::Change>,
     pub details: Option<(PeerId, eframe::egui::Id)>,
+    pub(crate) forum_topics: crate::chats::forum_topics::TopicPanel,
+    pub(crate) forum_history: crate::chats::forum_history::HistoryPanel,
     pub save_document: Option<crate::attachment::Save>,
     pub forward: Option<crate::chats::forward::Forward>,
     /// Their answers may still come.
@@ -536,6 +538,8 @@ impl Model {
             offline_fixture: false,
             change: None,
             details: None,
+            forum_topics: Default::default(),
+            forum_history: Default::default(),
             save_document: None,
             forward: None,
             forwards_closed: vec![],
@@ -1703,6 +1707,7 @@ impl Model {
             return;
         }
         self.folders.recount();
+        crate::chats::forum_topics::before_event(self, &event);
         let recovered = matches!(&event, Event::RecoveredMessage(_));
         if let Event::Message(row) | Event::RecoveredMessage(row) = &event {
             crate::chats::poll::row_changed(self, row.peer, row.id);
@@ -2296,6 +2301,15 @@ impl Model {
                 peer,
                 result,
             } => self.receive_answered(peer, request, result),
+            Event::ForumUnavailable(peer) | Event::ForumTopicsInvalidated(peer) => {
+                crate::chats::forum_topics::invalidate_peer(self, peer)
+            }
+            Event::ForumTopics { key, result } => {
+                crate::chats::forum_topics::receive(self, key, result.ok())
+            }
+            Event::ForumHistory { key, result } => {
+                crate::chats::forum_topics::receive_history(self, key, result.ok())
+            }
             Event::DialogUnreadMark { peer, marked } => self.unread_marked(peer, marked),
             Event::UnreadMarked {
                 request,
@@ -2568,6 +2582,7 @@ impl Model {
         self.trim_timelines();
         crate::actions::revoke(self);
         crate::attachment::revoke_if_stale(self);
+        crate::chats::forum_topics::revoke_if_stale(self);
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);

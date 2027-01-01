@@ -319,6 +319,7 @@ impl App {
             self.model.qr = None;
         }
         if page != Page::Chats {
+            chats::forum_topics::close(&mut self.model);
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
             crate::chats::pinned_bar::close_all(&mut self.model);
@@ -518,6 +519,7 @@ impl App {
         // Revoke an unfinished document transfer as soon as the user
         // requests a lock, account change or exit, before the save barrier.
         if action != AfterSave::ConfirmProfile {
+            chats::forum_topics::close(&mut self.model);
             self.photo_viewer_revoke = true;
             crate::chats::global_search::cancel(&mut self.model);
             crate::chats::pinned_bar::close_all(&mut self.model);
@@ -746,6 +748,7 @@ impl App {
         crate::chats::revoke_inline_copy(ctx);
         crate::actions::lock(&mut self.model);
         self.model.save_document = None;
+        chats::forum_topics::close(&mut self.model);
         self.model.typing.clear();
         self.model.profile.forget();
         self.model.shot = None;
@@ -853,6 +856,18 @@ impl App {
     fn end_frame(&mut self, ctx: &egui::Context, covered: bool) {
         self.ask_about_chats(ctx);
         self.tell_drawn(ctx);
+        if self.photo_viewer.is_open() {
+            chats::forum_topics::close(&mut self.model);
+        } else {
+            chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
+            chats::forum_topics::check_surface(&mut self.model, self.settings.profile, true);
+        }
+        self.model.commands.retain(|cmd| match cmd {
+            Command::ForumTopics { ticket, .. } | Command::ForumHistory { ticket, .. } => {
+                ticket.strong_count() > 0
+            }
+            _ => true,
+        });
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             match command {
@@ -929,6 +944,15 @@ impl App {
         });
     }
     fn submit(&mut self, command: Command) {
+        if self.photo_viewer.is_open()
+            && matches!(
+                &command,
+                Command::ForumTopics { .. } | Command::ForumHistory { .. }
+            )
+        {
+            chats::forum_topics::close(&mut self.model);
+            return;
+        }
         // Every command of the chats comes through here. While they are only
         // held on the screen none may wait anywhere for the next connection.
         if self.model.held.is_some()
@@ -1361,6 +1385,16 @@ impl App {
                     ref query,
                     before,
                 } => self.model.fixture_find(peer, request, Some(query), before),
+                Command::ForumTopics { key, ref ticket } => {
+                    let result = chats::forum_topics::lab::reply(&self.model, key, ticket);
+                    self.model
+                        .ingest(scope, tg::Event::ForumTopics { key, result });
+                }
+                Command::ForumHistory { key, ref ticket } => {
+                    let result = chats::forum_topics::lab::reply_history(&self.model, key, ticket);
+                    self.model
+                        .ingest(scope, tg::Event::ForumHistory { key, result });
+                }
                 Command::SearchContext {
                     peer,
                     request,
@@ -1462,6 +1496,26 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
+        // Raw Escape/focus/close revokes history before worker ingress, even
+        // if another widget consumes Escape later this frame.
+        if !ctx.input(chats::forum_history::active_frame) {
+            self.model.forum_history.close();
+        }
+        // Never publish late topic labels while the protected UI is covered,
+        // unfocused, or not showing this feature.
+        if self.page != Page::Chats
+            || self.pending.is_some()
+            || self.protection.is_some()
+            || self.shield.is_some()
+            || self.joining
+            || self.photo_viewer.is_open()
+            || !ctx.input(chats::forum_topics::active_frame)
+        {
+            chats::forum_topics::close(&mut self.model);
+        } else {
+            chats::forum_topics::check_surface(&mut self.model, self.settings.profile, false);
+        }
         if let Some(rx) = &self.job {
             let res = match rx.try_recv() {
                 Ok(res) => Some(res),
@@ -2563,6 +2617,8 @@ impl eframe::App for App {
         self.settings.theme.streamer.protect(ctx);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.model.forum_topics.begin_frame();
+        chats::forum_topics::revoke_hidden(&mut self.model, self.settings.theme.streamer);
         let ctx = ui.ctx().clone();
         self.sync_inline_copy(&ctx);
         crate::chats::global_search::scrub_retired_model(&mut self.model, &ctx);
@@ -2575,6 +2631,7 @@ impl eframe::App for App {
             self.photo_viewer
                 .draw(&ctx, &mut self.model, self.settings.theme.streamer, allowed);
         if outcome != crate::photo_viewer_egui::Outcome::Hidden {
+            chats::forum_topics::close(&mut self.model);
             crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
             crate::chats::pinned_bar::close_all(&mut self.model);
             self.model.typing.clear();
@@ -2591,6 +2648,7 @@ impl eframe::App for App {
         // Not under an open photograph, so that the list behind it stays ready.
         self.model.previews.begin();
         if self.pending.is_some() || self.protection.is_some() || self.joining {
+            chats::forum_topics::close(&mut self.model);
             self.tell_drawn(&ctx);
             // A panicking worker may not get to issue a repaint.
             ctx.request_repaint_after(Duration::from_millis(150));
@@ -2600,11 +2658,13 @@ impl eframe::App for App {
             return;
         }
         if let Some(action) = self.shield {
+            chats::forum_topics::close(&mut self.model);
             self.tell_drawn(&ctx);
             self.shield_ui(ui, action);
             return;
         }
         if self.skip_picture(&ctx) {
+            chats::forum_topics::close(&mut self.model);
             return;
         }
         #[cfg(feature = "lab")]
@@ -2716,6 +2776,16 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Синтетический стенд   •   сеть отключена");
+                        #[cfg(feature = "lab")]
+                        if self.page == Page::Chats
+                            && self.model.offline_fixture
+                            && self.model.auth == Auth::Authorized
+                        {
+                            let button = ui.small_button("Тестовый форум");
+                            if button.clicked() && ui.input(chats::forum_topics::active_frame) {
+                                chats::forum_topics::lab::open(&mut self.model, button.id);
+                            }
+                        }
                     });
                 });
         }
@@ -2768,6 +2838,7 @@ impl eframe::App for App {
         }
         // A retry in the banner can start a barrier during this frame.
         if self.pending == Some(AfterSave::ConfirmProfile) {
+            chats::forum_topics::close(&mut self.model);
             ui.label("Сохранение…");
             ctx.request_repaint();
             return;
@@ -2833,6 +2904,8 @@ impl eframe::App for App {
                 .photo_viewer
                 .begin(&ctx, &mut self.model, self.settings.theme.streamer, allowed)
             {
+                // The new modal covers forum details; revoke before dispatch.
+                chats::forum_topics::close(&mut self.model);
                 // A full photo modal hides the global-search list. Revoke
                 // its lease and editor before any subsequent worker poll.
                 crate::chats::global_search::cancel_with_context(&mut self.model, &ctx);
@@ -2920,6 +2993,7 @@ impl eframe::App for App {
 
 #[cfg(all(test, feature = "lab"))]
 mod tests {
+    mod forum;
     use super::*;
     use eframe::App as _;
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
