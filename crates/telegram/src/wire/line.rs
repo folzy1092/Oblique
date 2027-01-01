@@ -4,10 +4,11 @@
 //! in one connection ends all of them.
 use super::{Call, Courier, Failure, Reply, RpcFailure, Way, decode, failure, params};
 use grammers_client::{
-    SenderPool,
+    InvocationError, SenderPool,
     sender::SenderPoolHandle,
     tl::{Identifiable, RemoteCall},
 };
+use grammers_mtproto::{mtp::DeserializeError, transport};
 use grammers_session::{Session, SessionData, storages::MemorySession};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -68,7 +69,10 @@ impl Line {
                     timeout(limit, handle.raw_invoke_in_dc(dc, request))
                         .await
                         .map_err(|_| RpcFailure::Other(Failure::Timeout))?
-                        .map_err(|error| failure(error, proxy, method))
+                        .map_err(|error| match unknown_key(&error) {
+                            true => RpcFailure::Other(Failure::ConflictingSession),
+                            false => failure(error, proxy, method),
+                        })
                 })
             }
             #[cfg(test)]
@@ -108,6 +112,16 @@ impl Drop for Line {
             End::Town(..) => self.rest(),
         }
     }
+}
+
+/// Telegram does not know the key of this connection. Grammers wants to make a
+/// new one then, but it looks for this error in another place.
+fn unknown_key(error: &InvocationError) -> bool {
+    use InvocationError::{Deserialize, Transport};
+    let (Transport(error) | Deserialize(DeserializeError::Transport(error))) = error else {
+        return false;
+    };
+    *error == transport::Error::BadStatus { status: 404 }
 }
 
 /// The waits of a data centre are kept by its number. No method has so small a

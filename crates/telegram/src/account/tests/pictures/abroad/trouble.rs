@@ -2,7 +2,12 @@
 //! Whatever another data centre says or does not say, the account stays online
 //! and nothing else waits.
 use super::*;
+use crate::{Network, guest::Guests};
 use PictureFailure::{Elsewhere, Gone, Later, Wait};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 type Error = fn() -> RpcFailure;
 
@@ -171,6 +176,49 @@ async fn an_ended_key_is_replaced_at_once() {
     restarted.signed.lock().unwrap().insert(50);
     visit_with(&vault, &restarted, |_| None, load).await;
     assert_eq!(restarted.did(4), [Open, Ping, File, Closed]);
+}
+
+/// The real connection to somebody who knows no key. He cannot make one
+/// either, so here it ends with the first word about a new one.
+#[tokio::test]
+async fn a_key_which_telegram_does_not_know_is_forgotten() {
+    for (status, known) in [(404i32, false), (429, true)] {
+        let vault = Arc::new(TestVault::default());
+        let place = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (a, _events) = account(vault.clone());
+        let c = authorized_fixture(&a, scripted(vec![])).await;
+        let session = c.wire.session.clone();
+        drop(c);
+        let mut option = session.dc_option(4).unwrap().unwrap();
+        option.ipv4 = place.local_addr().unwrap().to_string().parse().unwrap();
+        option.auth_key = Some([7; 256]);
+        session.set_dc_option(&option).await.unwrap();
+        session.checkpoint(vault.as_ref()).unwrap();
+
+        let wire = Wire::open(session, 1, Network::default());
+        let guests = Guests::new(vault.clone());
+        guests.attach(Some(wire.courier()));
+        let stop = Cell::new(false);
+        let mut keys = Vec::new();
+        let answer = async {
+            loop {
+                let (mut stream, _) = place.accept().await.unwrap();
+                // The length, a number and the name of the key.
+                let mut start = [0; 16];
+                stream.read_exact(&mut start).await.unwrap();
+                keys.push(start[8..] != [0; 8]);
+                let status = (-status).to_le_bytes();
+                stream.write_all(&status).await.unwrap();
+            }
+        };
+        tokio::select! {
+            result = guests.enter(4, &stop) => assert!(result.is_err()),
+            () = answer => (),
+        }
+        assert_eq!(keys, if known { vec![true] } else { vec![true, false] });
+        let kept = AccountSession::open(vault.as_ref(), AccountId(2), 1).unwrap();
+        assert_eq!(kept.has_key(4), known, "{status}");
+    }
 }
 
 /// The transport has made a new key by itself.
