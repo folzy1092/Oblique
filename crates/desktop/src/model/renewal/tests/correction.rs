@@ -183,6 +183,20 @@ fn a_correction_in_a_group_waits_until_the_group_is_described_again() {
         }
         assert!(s.find(TYPED).is_none() && s.find("Обновляем чат…").is_some());
         assert!(s.m.change.is_some() && s.m.notice.is_none());
+        // Neither by a click which egui gives to the place where the pointer
+        // has gone since.
+        let head = s.find("Изменить сообщение").unwrap();
+        for end in [s.find("Отмена").unwrap(), egui::pos2(6., 6.)] {
+            let part = |pressed| Event::PointerButton {
+                pos: head,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            let goes = Event::PointerMoved;
+            draw(&mut s, vec![goes(head), part(true), part(false), goes(end)]);
+            assert!(s.m.change.is_some() && s.m.notice.is_none());
+        }
         let mut told = s.m.dialog(CHAT).unwrap().clone();
         told.group = group(protected);
         let page = Reply::Dialogs {

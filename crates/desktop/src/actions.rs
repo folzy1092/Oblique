@@ -1,7 +1,7 @@
 //! A message mutation targets one visible revision. The connection performs
 //! a second check against Telegram before attempting the write.
 use crate::{
-    chats::indicators,
+    chats::{indicators, question::meant},
     model::{Model, held::Waits},
     theme::Palette,
 };
@@ -27,7 +27,6 @@ pub enum Operation {
     Edit,
     // An empty editor keeps protected history out of egui's clipboard and undo state.
     Replace,
-    Delete,
 }
 
 /// What has become of the message since the person began.
@@ -54,7 +53,7 @@ pub struct Change {
     expected: String,
     /// The same text without the words which nobody has uncovered.
     shown: String,
-    replacement: Option<String>,
+    replacement: String,
     operation: Operation,
     fresh: bool,
     sensitive: bool,
@@ -66,23 +65,18 @@ pub struct Change {
 
 impl Change {
     // The worker remembers durably acknowledged sends and performs a fresh
-    // peer, author, content and text check before any edit or deletion.
-    pub fn eligible(row: &Message, operation: Operation) -> bool {
+    // peer, author, content and text check before any edit. An edit of a text
+    // with a look of its own would lose that look.
+    pub fn eligible(row: &Message) -> bool {
         row.outgoing
-            && match row.text_kind {
-                TextKind::Plain | TextKind::Acknowledged => true,
-                // Its look would get lost.
-                TextKind::Formatted => operation == Operation::Delete,
-                TextKind::Poll | TextKind::Other => false,
-            }
+            && matches!(row.text_kind, TextKind::Plain | TextKind::Acknowledged)
             && row.document.is_none()
             && crate::chats::content::free(row)
             && row.id.0 > 0
-            && (operation != Operation::Delete || row.peer.0 > -1_000_000_000_000)
     }
 
     pub fn new(scope: Scope, row: &Message, operation: Operation) -> Option<Self> {
-        if !Self::eligible(row, operation) {
+        if !Self::eligible(row) {
             return None;
         }
         Some(Self {
@@ -92,9 +86,8 @@ impl Change {
             expected: row.text.clone(),
             shown: row.uncovered().into_owned(),
             replacement: match operation {
-                Operation::Edit => Some(row.text.clone()),
-                Operation::Replace => Some(String::new()),
-                Operation::Delete => None,
+                Operation::Edit => row.text.clone(),
+                Operation::Replace => String::new(),
             },
             operation,
             fresh: true,
@@ -126,9 +119,7 @@ impl Change {
         let same = match t.rows.binary_search_by_key(&self.id.0, |m| m.id.0) {
             Ok(i) => {
                 let row = &t.rows[i];
-                Self::eligible(row, self.operation)
-                    && row.peer == self.peer
-                    && row.text == self.expected
+                Self::eligible(row) && row.peer == self.peer && row.text == self.expected
             }
             // The loaded history does not reach so far back any more. The
             // worker looks at the message before it changes anything.
@@ -170,30 +161,28 @@ impl Change {
                 ticket,
             });
         }
-        match self.replacement.as_ref() {
-            Some(text)
-                if !text.trim().is_empty()
-                    && text.trim() != expected.trim()
-                    && indicators::excess(text) == 0
-                    && (!matches!(self.state, EditState::Verified) || self.confirmed)
-                    && (!model.guard.enabled
-                        || self.confirmed
-                        || !(self.sensitive || crate::paste_guard::looks_like_secret(text))) =>
-            {
-                let request = model.next_edit_request();
-                self.state = EditState::Saving(request);
-                self.confirmed = false;
-                Some(Command::Edit {
-                    request,
-                    peer,
-                    id,
-                    expected,
-                    text: text.clone(),
-                })
-            }
-            Some(_) => None,
-            None => Some(Command::DeleteForMe { peer, id, expected }),
+        let text = &self.replacement;
+        let ready = !text.trim().is_empty()
+            && text.trim() != expected.trim()
+            && indicators::excess(text) == 0
+            && (!matches!(self.state, EditState::Verified) || self.confirmed)
+            && (!model.guard.enabled
+                || self.confirmed
+                || !(self.sensitive || crate::paste_guard::looks_like_secret(text)));
+        if !ready {
+            return None;
         }
+        let text = text.clone();
+        let request = model.next_edit_request();
+        self.state = EditState::Saving(request);
+        self.confirmed = false;
+        Some(Command::Edit {
+            request,
+            peer,
+            id,
+            expected,
+            text,
+        })
     }
 }
 
@@ -261,10 +250,7 @@ pub(crate) fn lock(m: &mut Model) {
     };
     if change.unconfirmed_write || matches!(change.state, EditState::Saving(_)) {
         m.say(UNKNOWN);
-    } else if let Some(text) = &change.replacement
-        && !text.is_empty()
-        && *text != change.expected
-    {
+    } else if !change.replacement.is_empty() && change.replacement != change.expected {
         m.say(LOST);
     }
 }
@@ -272,13 +258,15 @@ pub(crate) fn lock(m: &mut Model) {
 /// The window goes with its text, and the person has to know it. The new words
 /// of the message, if there are any, can be the ones which were typed here.
 fn lose(m: &mut Model, change: &Change, now: Option<&str>) {
-    let Some(typed) = change.replacement.as_deref().map(str::trim) else {
-        return;
-    };
-    let begun = !typed.is_empty() && typed != change.expected.trim();
-    if begun && now.map(str::trim) != Some(typed) {
+    if begun(change) && now.map(str::trim) != Some(change.replacement.trim()) {
         m.warn(GONE);
     }
+}
+
+/// Whether the window holds words which would be lost with it.
+fn begun(change: &Change) -> bool {
+    let typed = change.replacement.trim();
+    !typed.is_empty() && typed != change.expected.trim()
 }
 
 /// The message has gone or may not be read here any more.
@@ -321,9 +309,7 @@ impl Drop for Change {
     fn drop(&mut self) {
         self.expected.zeroize();
         self.shown.zeroize();
-        if let Some(value) = &mut self.replacement {
-            value.zeroize();
-        }
+        self.replacement.zeroize();
     }
 }
 
@@ -340,7 +326,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
         let now = row_text(m, &change);
         return lose(m, &change, now.as_deref());
     }
-    // A deletion, revocation or disconnect can remove the old modal without
+    // A revocation or disconnect can remove the old modal without
     // a cancel click. Never inherit its selection or undo history on reopening.
     if std::mem::take(&mut change.fresh) {
         forget();
@@ -350,12 +336,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
     let result = egui::Modal::new(dialog).show(ctx, |ui| {
         let screen = ctx.content_rect();
         ui.set_width((screen.width() - 64.).clamp(210., 396.));
-        let editing = change.replacement.is_some();
-        ui.heading(if editing {
-            "Изменить сообщение"
-        } else {
-            "Удалить у себя?"
-        });
+        ui.heading("Изменить сообщение");
         let chat = m.dialog(change.peer);
         let hide = p
             .streamer
@@ -375,7 +356,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
                 ui.label("Обновляем чат…");
             });
             ui.label("Начатая правка сохранилась. Продолжить можно, когда чат обновится.");
-            cancel = ui.button("Отмена").clicked();
+            cancel = meant(&ui.button("Отмена"));
             return;
         }
         if change.pending().is_some() {
@@ -389,7 +370,7 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
             } else {
                 "Проверка не изменяет сообщение. При закрытии окна текст правки исчезнет из редактора."
             });
-            cancel = ui.button("Закрыть").clicked();
+            cancel = meant(&ui.button("Закрыть"));
             return;
         }
         let rejected = matches!(change.state, EditState::Rejected(_));
@@ -414,7 +395,6 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
         };
         let body_height = (screen.height() - 268. - warning_height).clamp(96., 320.);
         let preview_height = match change.operation {
-            Operation::Delete => body_height,
             Operation::Replace => body_height * 0.32,
             Operation::Edit => 0.,
         };
@@ -431,7 +411,8 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
         if change.operation == Operation::Replace {
             ui.label("Копирование недоступно. Введите новый текст сообщения.");
         }
-        let valid = if let Some(value) = &mut change.replacement {
+        let valid = {
+            let value = &mut change.replacement;
             let edit = egui::ScrollArea::vertical()
                 .id_salt("replacement")
                 .min_scrolled_height(42.)
@@ -473,26 +454,23 @@ pub fn confirm(ctx: &egui::Context, m: &mut Model, p: Palette) {
                 && excess == 0
                 && (!verified || change.confirmed)
                 && (!m.guard.enabled || !change.sensitive || change.confirmed)
-        } else {
-            ui.label("Это сообщение исчезнет из вашей истории на всех устройствах. У собеседника оно останется. Отменить удаление нельзя.");
-            true
         };
         ui.horizontal_wrapped(|ui| {
-            cancel = ui.button("Отмена").clicked();
+            cancel = meant(&ui.button("Отмена"));
             let action = if rejected {
                 "Проверить сообщение"
-            } else if editing {
-                "Сохранить изменения"
             } else {
-                "Удалить у меня"
+                "Сохранить изменения"
             };
             let waits = m.waits_for(change.peer, change.id);
             let ready = waits.is_none() && (rejected || valid);
             let button = ui.add_enabled(ready, Button::new(action));
-            ok = Waits::over(waits, button).clicked();
+            ok = meant(&Waits::over(waits, button));
         });
     });
-    if ok || cancel || (change.pending().is_none() && result.should_close()) {
+    // A pointer which has only left a button or the text ends beside it, too.
+    let beside = result.backdrop_response.clicked() && begun(&change);
+    if ok || cancel || (change.pending().is_none() && !beside && result.should_close()) {
         forget();
         if !ok && change.unconfirmed_write {
             m.warn(LATE_WRITE);
@@ -522,7 +500,6 @@ mod tests {
     fn long_multiline_content_keeps_actions_and_warnings_visible_in_small_window() {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 480.));
         for (operation, state) in [
-            (Operation::Delete, EditState::Ready),
             (Operation::Replace, EditState::Ready),
             (Operation::Edit, EditState::Ready),
             (Operation::Replace, EditState::Rejected(Failure::Timeout)),
@@ -543,16 +520,13 @@ mod tests {
             row.text = format!("А{}Б", "\n".repeat(120));
             let original = row.text.clone();
             m.change = Change::new(m.scope, row, operation);
-            let editing = operation != Operation::Delete;
             let rejected = matches!(state, EditState::Rejected(_));
             let uncertain = !matches!(state, EditState::Ready);
-            if editing {
-                let change = m.change.as_mut().unwrap();
-                change.replacement = Some(format!("{}{}", "\n".repeat(90), "👋".repeat(2049)));
-                change.sensitive = true;
-                change.unconfirmed_write = uncertain;
-                change.state = state;
-            }
+            let change = m.change.as_mut().unwrap();
+            change.replacement = format!("{}{}", "\n".repeat(90), "👋".repeat(2049));
+            change.sensitive = true;
+            change.unconfirmed_write = uncertain;
+            change.state = state;
             let p = crate::theme::Theme::default().palette(false);
             let mut render = || {
                 ctx.run_ui(
@@ -614,22 +588,18 @@ mod tests {
             };
             visible(&format!("Аккаунт №1 · Студия {title}"));
             let cancel = button("Отмена", false);
-            let action = if editing {
-                visible(
-                    "Сообщение может содержать пароль или ключ. Все участники чата увидят изменения.",
-                );
-                assert!(visible("−92").bottom() < cancel.top());
-                if uncertain {
-                    visible(LATE_WRITE);
-                }
-                if rejected {
-                    button("Проверить сообщение", false)
-                } else {
-                    visible("Я проверил чат и хочу сохранить изменения");
-                    button("Сохранить изменения", true)
-                }
+            visible(
+                "Сообщение может содержать пароль или ключ. Все участники чата увидят изменения.",
+            );
+            assert!(visible("−92").bottom() < cancel.top());
+            if uncertain {
+                visible(LATE_WRITE);
+            }
+            let action = if rejected {
+                button("Проверить сообщение", false)
             } else {
-                button("Удалить у меня", false)
+                visible("Я проверил чат и хочу сохранить изменения");
+                button("Сохранить изменения", true)
             };
             assert!(!cancel.intersects(action));
             out.drop_without_applying_deltas();
@@ -664,7 +634,7 @@ mod tests {
                 Some("Превышение лимита в единицах UTF-16 — 2"),
             ),
         ] {
-            m.change.as_mut().unwrap().replacement = Some(value);
+            m.change.as_mut().unwrap().replacement = value;
             p.chars_counter = enabled;
             let out = ctx.run_ui(Default::default(), |_| confirm(&ctx, &mut m, p));
             let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
@@ -676,13 +646,9 @@ mod tests {
             assert_eq!(node.description(), expected);
             out.drop_without_applying_deltas();
         }
-        assert!(
-            m.change
-                .as_mut()
-                .unwrap()
-                .replacement
-                .as_ref()
-                .is_some_and(|v| indicators::excess(v) == 2)
+        assert_eq!(
+            indicators::excess(&m.change.as_ref().unwrap().replacement),
+            2
         );
         assert!(m.change.take().unwrap().command(&mut m).is_none());
         assert!(m.commands.is_empty());
@@ -735,10 +701,7 @@ mod tests {
         };
         m.change = Change::new(m.scope, &row, Operation::Edit);
         frame(&mut m, vec![]);
-        assert_eq!(
-            m.change.as_ref().unwrap().replacement.as_ref(),
-            Some(&row.text)
-        );
+        assert_eq!(m.change.as_ref().unwrap().replacement, row.text);
         let mut state = TextEdit::load_state(&ctx, editor).unwrap();
         state
             .cursor
@@ -757,14 +720,14 @@ mod tests {
         assert!(m.change.is_none() && TextEdit::load_state(&ctx, editor).is_none());
         assert!(m.commands.is_empty());
         let mut stale = Change::new(m.scope, &row, Operation::Edit).unwrap();
-        stale.replacement = Some("changed".into());
+        stale.replacement = "changed".into();
         assert!(stale.command(&mut m).is_none());
         m.change = Change::new(m.scope, &row, Operation::Replace);
         frame(&mut m, vec![]);
-        assert_eq!(m.change.as_ref().unwrap().replacement.as_deref(), Some(""));
+        assert_eq!(m.change.as_ref().unwrap().replacement, "");
         let mut update = m.change.take().unwrap();
         assert!(update.command(&mut m).is_none());
-        update.replacement = Some("replacement".into());
+        update.replacement = "replacement".into();
         assert!(
             matches!(update.command(&mut m).as_ref(), Some(Command::Edit {text, expected, ..}) if text == "replacement" && expected == &row.text)
         );
@@ -782,12 +745,10 @@ mod tests {
         for kind in [TextKind::Plain, TextKind::Acknowledged] {
             row.text_kind = kind;
             model.ingest(model.scope, Event::Message(row.clone()));
-            let mut changes = [Operation::Edit, Operation::Replace, Operation::Delete]
+            let mut changes = [Operation::Edit, Operation::Replace]
                 .map(|op| Change::new(model.scope, &row, op).unwrap());
             for change in &mut changes {
-                if let Some(text) = &mut change.replacement {
-                    *text = "new text".into();
-                }
+                change.replacement = "new text".into();
                 assert!(change.command(&mut model).is_some());
             }
             row.text_kind = TextKind::Other;
@@ -811,19 +772,16 @@ mod tests {
         let row = model.timelines[&peer].rows[1].clone();
         let mut edit = Change::new(model.scope, &row, Operation::Edit).unwrap();
         assert!(edit.command(&mut model).is_none());
-        edit.replacement = Some("one".into());
+        edit.replacement = "one".into();
+        model.scope.generation += 1;
+        assert!(edit.command(&mut model).is_none());
+        model.scope.generation -= 1;
         assert!(matches!(
             edit.command(&mut model),
             Some(Command::Edit { .. })
         ));
-        let mut delete = Change::new(model.scope, &row, Operation::Delete).unwrap();
-        assert!(matches!(
-            delete.command(&mut model),
-            Some(Command::DeleteForMe { .. })
-        ));
-        model.scope.generation += 1;
-        assert!(delete.command(&mut model).is_none());
-        model.scope.generation -= 1;
+        let mut again = Change::new(model.scope, &row, Operation::Edit).unwrap();
+        again.replacement = "one".into();
         let mut changed = row.clone();
         changed.text = "different".into();
         model
@@ -834,13 +792,10 @@ mod tests {
             .push(row.clone());
         model.ingest(model.scope, Event::Message(changed));
         assert!(model.timelines[&peer].results.is_empty());
-        assert!(delete.command(&mut model).is_none());
+        assert!(again.command(&mut model).is_none());
         assert!(edit.command(&mut model).is_none());
-        let mut incoming = row.clone();
+        let mut incoming = row;
         incoming.outgoing = false;
         assert!(Change::new(model.scope, &incoming, Operation::Edit).is_none());
-        let mut channel = row;
-        channel.peer = PeerId(-1_000_000_000_003);
-        assert!(Change::new(model.scope, &channel, Operation::Delete).is_none());
     }
 }

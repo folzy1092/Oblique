@@ -1024,3 +1024,17 @@ fn streamer_mode_hides_the_people_and_the_group_in_every_step() {
     assert!(shows(&mut lab, "Никто не добавлен"));
     assert!(hidden(&mut lab), "the report");
 }
+
+/// The window was busy, and egui gives the click to the place where the pointer
+/// has gone in the meantime.
+#[test]
+fn a_click_on_something_else_adds_nobody() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = confirmed(&temp, &[FAR]);
+    for label in ["Отмена", "Назад", TITLE] {
+        super::chat_removal::drift(&mut lab, label, "Добавить");
+        assert_eq!(lab.app.model.invite.step(), Step::Confirm, "{label}");
+    }
+    click(&mut lab, "Добавить");
+    assert_ne!(lab.app.model.invite.step(), Step::Confirm);
+}

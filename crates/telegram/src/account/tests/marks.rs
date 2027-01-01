@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Links and formatting on the way of a message: rows, edits, deletions,
-//! forwards and own messages.
+//! Links and formatting on the way of a message: rows, edits, forwards and
+//! own messages.
 use super::*;
 use crate::{Marks, Message, Style, TextKind};
-use mutations::{ID, PEER};
+use mutations::PEER;
 
 const GET: u32 = f::messages::GetMessages::CONSTRUCTOR_ID;
 const EDIT: u32 = f::messages::EditMessage::CONSTRUCTOR_ID;
@@ -137,24 +137,14 @@ async fn an_edit_never_takes_the_look_from_a_message() {
     let mut formatted = mutations::own();
     formatted.entities = Some(vec![bold()]);
     assert!(row(formatted.clone()).text_kind == TextKind::Formatted);
-    // Known here: not even a request. It can still be deleted.
-    let (a, mut events) = account(Arc::new(TestVault::default()));
-    let (rpc, calls) = mutations::trace(vec![
-        (GET, Ok(mutations::rows(vec![formatted.clone()]))),
-        (
-            f::messages::DeleteMessages::CONSTRUCTOR_ID,
-            Ok(mutations::affected(1)),
-        ),
-    ]);
-    let mut c = authorized_fixture(&a, rpc).await;
+    // Known here: not even a request.
+    let (a, _events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
     c.targets.observe(&formatted.clone().into(), 5).unwrap();
     assert_eq!(
         c.command(mutations::edit(PEER)).await,
         Err(Failure::Changed)
     );
-    assert!(calls.borrow().is_empty());
-    c.command(mutations::delete(PEER, "test")).await.unwrap();
-    assert!(matches!(events.try_recv(), Ok(Event::Deleted { ids, .. }) if ids == [ID]));
     // Another device has made it bold since then.
     let reply = Ok(mutations::rows(vec![formatted]));
     let mut c = authorized_fixture(&a, scripted(vec![(GET, reply)])).await;

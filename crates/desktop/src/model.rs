@@ -418,6 +418,9 @@ pub struct Model {
     pub poll: Option<crate::chats::poll::Panel>,
     pub(crate) removal: Option<crate::chats::removal::Removal>,
     pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
+    pub(crate) deletion: Option<crate::chats::deletion::Deletion>,
+    /// The messages which `deletion::UNKNOWN` is about. None after a lock.
+    pub(crate) deletion_doubts: Vec<Option<(PeerId, MessageId)>>,
     pub auth: Auth,
     /// The chats are on the screen while the worker repairs the connection,
     /// since this moment. Only with `Auth::Offline`.
@@ -535,6 +538,8 @@ impl Model {
             poll: None,
             removal: None,
             removal_doubts: vec![],
+            deletion: None,
+            deletion_doubts: vec![],
             auth: Auth::Offline,
             held: None,
             line: Default::default(),
@@ -1124,7 +1129,17 @@ impl Model {
         self.error &= !rest.is_empty();
         self.notice = (!rest.is_empty()).then_some(rest);
     }
-    const DOUBTS: [&str; 15] = [
+    /// Another attempt gets a notice of its own, so this one goes together with
+    /// its reason. What is still in doubt stays.
+    pub(crate) fn drop_notice(&mut self, text: &str) {
+        if self.notice.as_deref().is_some_and(|s| s.contains(text)) {
+            let rest = self.with_advice(String::new()).trim_start().to_owned();
+            self.error = Self::doubtful(&rest);
+            self.notice = (!rest.is_empty()).then_some(rest);
+            self.drop_advice(text);
+        }
+    }
+    const DOUBTS: [&str; 18] = [
         crate::chats::forward::UNCERTAIN,
         crate::chats::removal::LEAVE_UNKNOWN,
         crate::chats::removal::DELETE_UNKNOWN,
@@ -1132,6 +1147,9 @@ impl Model {
         crate::chats::removal::REST_UNKNOWN,
         crate::chats::removal::NOT_DELETED,
         crate::chats::removal::NOT_LEFT,
+        crate::chats::deletion::UNKNOWN,
+        crate::chats::deletion::COPY_LEFT,
+        crate::chats::deletion::NOT_DELETED,
         new_group::UNCERTAIN,
         new_group::NOT_CREATED,
         new_channel::UNCERTAIN,
@@ -1687,7 +1705,7 @@ impl Model {
                     self.muting.clear();
                     self.marking.clear();
                     crate::chats::forward::cancel(self);
-                    crate::chats::removal::cancel(self);
+                    crate::chats::question::cancel(self);
                     crate::chats::poll::cancel(self);
                     crate::chats::message_link::cancel(self);
                     crate::chats::shot::cancel(self);
@@ -2250,6 +2268,16 @@ impl Model {
                 peer,
                 result,
             } => crate::chats::removal::finished(self, request, peer, result),
+            Event::DeletionOffer {
+                request,
+                peer,
+                result,
+            } => crate::chats::deletion::offered(self, request, peer, result),
+            Event::MessagesDeleted {
+                request,
+                peer,
+                result,
+            } => crate::chats::deletion::finished(self, request, peer, result),
             Event::Muted {
                 request,
                 peer,
@@ -2499,7 +2527,7 @@ impl Model {
         crate::chats::shot::revoke(self);
         crate::chats::forward::revoke(self);
         crate::chats::poll::revoke(self);
-        crate::chats::removal::revoke(self);
+        crate::chats::question::revoke(self);
     }
 }
 

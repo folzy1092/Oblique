@@ -798,9 +798,13 @@ fn a_report_waits_for_its_reader_during_a_break_too() {
 
 #[test]
 fn a_reason_to_wait_fits_the_way_to_the_import_too() {
-    use crate::{chats::removal, model};
+    use crate::{
+        chats::{deletion, removal},
+        model,
+    };
     let others = [
         removal::WAIT,
+        deletion::WAIT,
         model::new_group::WAIT,
         model::new_channel::WAIT,
     ];

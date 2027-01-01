@@ -537,20 +537,17 @@ fn a_report_waits_for_another_window_and_then_takes_the_keyboard() {
     click(&mut lab, "К списку чатов");
     let m = &mut lab.app.model;
     m.open(PeerId(1));
-    let mut rows = m.timelines[&PeerId(1)].rows.iter();
-    let plain =
-        |r: &&tg::Message| r.outgoing && r.document.is_none() && r.text_kind == tg::TextKind::Plain;
-    let row = rows.find(plain).cloned().unwrap();
-    m.change = crate::actions::Change::new(m.scope, &row, crate::actions::Operation::Delete);
-    assert!(m.change.is_some());
+    let id = m.timelines[&PeerId(1)].rows[1].id;
+    crate::chats::deletion::ask(m, PeerId(1), id);
+    assert!(m.deletion.is_some());
     lab.draw(vec![]);
     let outcome = crate::model::fixture::group(request, TITLE, &[PeerId(900_002)]);
     answer(&mut lab, request, outcome);
     // Neither the screen nor a key press is taken from the open question.
     assert!(lab.app.model.new_group.report().is_some());
-    assert!(!reports(&mut lab) && shows(&mut lab, "Удалить у себя?"));
+    assert!(!reports(&mut lab) && shows(&mut lab, "Удалить сообщение?"));
     press(&mut lab, Key::Escape);
-    assert!(lab.app.model.change.is_none());
+    assert!(lab.app.model.deletion.is_none());
     lab.draw(vec![]);
     assert!(reports(&mut lab) && shows(&mut lab, &format!("Группа «{TITLE}» создана")));
     assert_eq!(focused(&mut lab).as_deref(), Some("Понятно"));
@@ -704,7 +701,8 @@ fn signing_out_revokes_the_permission_and_says_what_is_unknown() {
     // The worker is idle and never told to connect.
     network::attach_idle_worker(&mut lab);
     lab.app.go(Page::SignOut);
-    lab.click("Завершить этот сеанс");
+    lab.draw(vec![]);
+    click(&mut lab, "Завершить этот сеанс");
     assert_eq!(ticket.strong_count(), 0);
     let m = &lab.app.model;
     assert!(m.new_group.chosen().is_empty() && m.new_group.title.is_empty());
@@ -912,4 +910,20 @@ fn a_removed_contact_leaves_the_choice_at_once() {
     lab.draw(vec![]);
     assert_eq!(chosen(&lab), before[1..]);
     assert!(shows(&mut lab, "Больше нет в контактах и в выборе: 1."));
+}
+
+/// The window was busy, and egui gives the click to the place where the pointer
+/// has gone in the meantime.
+#[test]
+fn a_click_on_cancel_creates_no_group() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = stand(&temp, vec2(1340., 950.));
+    named(&mut lab, &[FAR]);
+    let made = |lab: &Lab| lab.app.model.dialogs.iter().any(|d| d.title == TITLE);
+    super::chat_removal::drift(&mut lab, "Отмена", "Создать");
+    lab.draw(vec![]);
+    assert!(!made(&lab));
+    click(&mut lab, "Создать");
+    lab.draw(vec![]);
+    assert!(made(&lab));
 }

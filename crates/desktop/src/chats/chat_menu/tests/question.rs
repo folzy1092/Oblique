@@ -163,17 +163,90 @@ fn a_held_key_answers_nothing() {
     assert!(x.asking() && x.m.commands.is_empty());
 }
 
+/// While the window is busy, several inputs pile up for one frame, and egui
+/// gives all of them to one button.
+#[test]
+fn an_answer_which_was_meant_for_another_button_counts_for_none() {
+    let part = |pos, pressed| Input::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |key, pressed| Input::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let asked = || {
+        let mut x = Screen::new();
+        x.ask(PERSON, DELETE);
+        x
+    };
+    let x = asked();
+    let (cancel, danger) = (x.area(CANCEL).center(), x.area(ERASE).center());
+    let outside = Pos2::new(5., 690.);
+    let click = |pos| [Input::PointerMoved(pos), part(pos, true), part(pos, false)];
+    let keys = [Key::Enter, Key::Tab].map(|k| [key(k, true), key(k, false)]);
+    // A screen reader moves the focus without a key.
+    let goes = |target: Id| {
+        Input::AccessKitActionRequest(accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: target.accesskit_id(),
+            data: None,
+        })
+    };
+    let mut x = asked();
+    x.tap(Key::Tab);
+    assert_eq!(x.focus(), Some(x.area(ERASE)));
+    let erase = x.ctx.memory(|m| m.focused()).unwrap();
+    for events in [
+        [&click(outside)[..], &[Input::PointerMoved(danger)]].concat(),
+        [&click(danger)[..], &[Input::PointerMoved(cancel)]].concat(),
+        keys.concat(),
+        [&keys[0][..], &[goes(erase)]].concat(),
+    ] {
+        let mut x = asked();
+        x.draw(events);
+        x.draw(vec![]);
+        assert_eq!(x.enabled(ERASE), Some(false));
+        // Nor does the next click, which comes before anybody could look.
+        x.click(danger, PointerButton::Primary);
+        x.settle();
+        assert!(x.asking() && x.m.commands.is_empty());
+        x.wait();
+        x.choose(ERASE);
+        assert_eq!(x.sent().peer, PERSON);
+    }
+    // Whoever wants out gets out.
+    for events in [
+        [&click(cancel)[..], &[Input::PointerMoved(danger)]].concat(),
+        [click(cancel), click(danger)].concat(),
+    ] {
+        let mut x = asked();
+        x.draw(events);
+        x.settle();
+        assert!(!x.asking() && x.m.removal.is_none() && x.m.commands.is_empty());
+    }
+}
+
 type Act = fn(&mut Screen);
 
 #[test]
 fn everything_else_withdraws_the_question() {
-    let withdraw: [(&str, Act); 11] = [
+    let withdraw: [(&str, Act); 12] = [
         ("button", |x| x.choose(CANCEL)),
         ("escape", |x| x.tap(Key::Escape)),
         ("outside", |x| {
             x.click(Pos2::new(5., 690.), PointerButton::Primary)
         }),
         ("window", |x| x.focused = false),
+        ("window comes back", |x| {
+            x.draw([false, true].map(Input::WindowFocused).to_vec())
+        }),
         ("title", |x| x.row(SUPERGROUP).title = "Чужая группа".into()),
         ("owner", |x| {
             x.row(SUPERGROUP).group =

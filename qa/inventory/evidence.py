@@ -95,7 +95,7 @@ def progress(features, project):
            "RPC.api.messages.setTyping",
            "crates/telegram/src/chats.rs", "transport code, no live acceptance")
     record("RPC.api.channels.getMessages RPC.api.messages.getMessages RPC.api.messages.editMessage "
-           "RPC.api.messages.deleteMessages RPC.api.messages.toggleDialogPin RPC.api.folders.editPeerFolders",
+           "RPC.api.messages.toggleDialogPin RPC.api.folders.editPeerFolders",
            "crates/telegram/src/actions.rs", "synthetic action checks, no live acceptance")
     record("CFG.md3", "crates/desktop/src/wizard.rs", "local style resolution")
     record("CFG.maw_rail_items CFG.maw_rail_bottom_items CFG.maw_rail_nav_pos CFG.maw_rail_show_theme",
@@ -122,6 +122,13 @@ def progress(features, project):
            "own membership only after a confirmation, owners refused, scripted replies, no live acceptance")
     record("RPC.api.messages.deleteHistory", "crates/telegram/src/account/chat_removal.rs",
            "one private chat for this account only after a confirmation, scripted replies, no live acceptance")
+    record("RPC.api.help.getConfig", "crates/telegram/src/account/message_delete.rs",
+           "limits for deleting on both sides, once for each connection, also the clock of a QR login in "
+           "crates/telegram/src/auth.rs, scripted replies only")
+    record("RPC.api.messages.deleteMessages RPC.api.channels.deleteMessages",
+           "crates/telegram/src/account/message_delete.rs",
+           "up to a hundred messages after one offer and one confirmation, one at a time in "
+           "crates/desktop/src/chats/deletion.rs, scripted replies, no live acceptance")
     record("RPC.api.contacts.getContacts", "crates/telegram/src/contacts.rs",
            "read-only list in memory, search and opening a chat, scripted replies, no live acceptance")
     record("RPC.api.contacts.resolveUsername", "crates/telegram/src/people_search.rs",
