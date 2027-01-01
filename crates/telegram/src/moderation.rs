@@ -10,7 +10,7 @@ use grammers_session::types::PeerId as TelegramPeer;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
@@ -58,6 +58,78 @@ impl ModerationTicket {
         self.0
             .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
+    }
+}
+/// The UI creates this immutable packet at confirmation. It is the only
+/// production input for a removal: a dispatcher cannot substitute a roster,
+/// member index, or ticket after final panel admission.
+pub struct RemovalIntent<T, V = ModerationView>(Arc<Selection<T, V>>);
+
+struct Selection<T, V> {
+    request: u64,
+    target: T,
+    view: V,
+    index: usize,
+    ticket: ModerationTicket,
+}
+
+/// Pending panel state keeps identity, not a second copy of the roster.
+/// Even a packet with the same live ticket and request is not this selection.
+pub struct RemovalSeal<T, V = ModerationView>(Weak<Selection<T, V>>);
+
+impl ModerationConsent {
+    pub fn select_removal<T, V>(
+        &self,
+        request: u64,
+        target: T,
+        view: V,
+        index: usize,
+    ) -> (RemovalSeal<T, V>, RemovalIntent<T, V>) {
+        RemovalIntent::issue(request, target, view, index, self.ticket())
+    }
+}
+
+impl<T, V> RemovalIntent<T, V> {
+    fn issue(
+        request: u64,
+        target: T,
+        view: V,
+        index: usize,
+        ticket: ModerationTicket,
+    ) -> (RemovalSeal<T, V>, Self) {
+        let selection = Arc::new(Selection {
+            request,
+            target,
+            view,
+            index,
+            ticket,
+        });
+        (RemovalSeal(Arc::downgrade(&selection)), Self(selection))
+    }
+
+    pub fn request(&self) -> u64 {
+        self.0.request
+    }
+    pub fn target(&self) -> &T {
+        &self.0.target
+    }
+
+    // Fixtures may reuse an existing ticket to test one-shot and revocation.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        request: u64,
+        target: T,
+        view: V,
+        index: usize,
+        ticket: &ModerationTicket,
+    ) -> Self {
+        Self::issue(request, target, view, index, ticket.clone()).1
+    }
+}
+
+impl<T, V> RemovalSeal<T, V> {
+    pub fn admits(&self, intent: &RemovalIntent<T, V>, consent: &ModerationConsent) -> bool {
+        self.0.as_ptr() == Arc::as_ptr(&intent.0) && consent.owns_pending(&intent.0.ticket)
     }
 }
 /// The ordered worker supplies the actual current view/account and group
@@ -493,23 +565,26 @@ pub(crate) async fn open(
 /// Call only after a deliberate UI confirmation of this exact view/index.
 /// The one-shot ticket is claimed atomically with the final dispatch fence;
 /// no bulk removal or automatic retry is supported.
-pub(crate) async fn remove(
+pub(crate) async fn remove<T>(
     wire: &Wire,
-    shown: &ModerationView,
-    index: usize,
-    ticket: &ModerationTicket,
+    intent: &RemovalIntent<T>,
     admission: Admission,
 ) -> Result<ModerationOutcome, Failure> {
-    remove_with(wire, shown, index, ticket, admission, || {}).await
+    remove_with(wire, intent, admission, || {}).await
 }
-pub(crate) async fn remove_with(
+pub(crate) async fn remove_with<T>(
     wire: &Wire,
-    shown: &ModerationView,
-    index: usize,
-    ticket: &ModerationTicket,
+    intent: &RemovalIntent<T>,
     admission: Admission,
     before_claim: impl FnOnce(),
 ) -> Result<ModerationOutcome, Failure> {
+    let Selection {
+        view: shown,
+        index,
+        ticket,
+        ..
+    } = intent.0.as_ref();
+    let index = *index;
     if !ticket.pending() || shown.scope != admission.scope || shown.peer != admission.peer {
         return Err(Failure::Stale);
     }

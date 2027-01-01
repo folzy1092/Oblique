@@ -8,6 +8,7 @@ use oblique_telegram::{
     Failure, PeerId, Scope,
     moderation::{
         MemberRole, ModerationConsent, ModerationOutcome, ModerationTicket, ModerationView,
+        RemovalIntent, RemovalSeal,
     },
 };
 
@@ -26,13 +27,7 @@ pub(crate) enum Action<V = ModerationView> {
         target: Target,
         ticket: ModerationTicket,
     },
-    Remove {
-        request: u64,
-        target: Target,
-        view: V,
-        index: usize,
-        ticket: ModerationTicket,
-    },
+    Remove(RemovalIntent<Target, V>),
 }
 
 pub(crate) trait Roster: Clone {
@@ -110,6 +105,7 @@ enum State<V> {
     },
     Removing {
         request: u64,
+        selection: RemovalSeal<Target, V>,
         _consent: ModerationConsent,
     },
     Finished(Notice),
@@ -206,19 +202,19 @@ impl<V: Roster> Panel<V> {
                         request: own,
                         _consent: consent,
                     },
-                )
-                | (
-                    Action::Remove {
-                        request,
-                        target,
-                        ticket,
-                        ..
-                    },
+                ) => *target == p.target && request == own && consent.owns_pending(ticket),
+                (
+                    Action::Remove(intent),
                     State::Removing {
-                        request: own,
+                        request,
+                        selection,
                         _consent: consent,
                     },
-                ) => *target == p.target && request == own && consent.owns_pending(ticket),
+                ) => {
+                    intent.target() == &p.target
+                        && intent.request() == *request
+                        && selection.admits(intent, consent)
+                }
                 _ => false,
             });
         (admitted, notice)
@@ -284,19 +280,21 @@ impl<V: Roster> Panel<V> {
         if !view.can_remove(*index) || view.identity(*index).is_none() {
             return None;
         }
-        let consent = ModerationConsent::default();
-        let action = Action::Remove {
-            request,
-            target: self.target,
-            view: view.clone(),
-            index: *index,
-            ticket: consent.ticket(),
+        // Move the confirmed roster into the packet. Only the worker-bound
+        // action retains it; the pending panel keeps a weak identity seal.
+        let State::Asking { view, index, .. } =
+            std::mem::replace(&mut self.state, State::Finished(Notice::Unavailable))
+        else {
+            unreachable!("confirmation already checked the asking state")
         };
+        let consent = ModerationConsent::default();
+        let (selection, intent) = consent.select_removal(request, self.target, view, index);
         self.state = State::Removing {
             request,
+            selection,
             _consent: consent,
         };
-        Some(action)
+        Some(Action::Remove(intent))
     }
     fn finished_inner(
         &mut self,
@@ -531,6 +529,7 @@ mod tests {
     struct View {
         target: Target,
         eligible: bool,
+        swapped: bool,
     }
     impl Roster for View {
         fn scope(&self) -> Scope {
@@ -543,16 +542,25 @@ mod tests {
             "Synthetic group"
         }
         fn members(&self) -> impl Iterator<Item = (&str, MemberRole)> {
-            [("Owner", MemberRole::Owner), ("Member", MemberRole::Member)].into_iter()
+            [
+                ("Owner", MemberRole::Owner),
+                ("Member", MemberRole::Member),
+                ("Other", MemberRole::Member),
+            ]
+            .into_iter()
         }
         fn username(&self, index: usize) -> Option<&str> {
-            (index == 1).then_some("member")
+            match (index, self.swapped) {
+                (1, false) | (2, true) => Some("member"),
+                (2, false) | (1, true) => Some("other"),
+                _ => None,
+            }
         }
         fn identity(&self, index: usize) -> Option<String> {
             self.username(index).map(|u| format!("@{u}"))
         }
         fn can_remove(&self, index: usize) -> bool {
-            index == 1 && self.eligible
+            matches!(index, 1 | 2) && self.eligible
         }
         fn uncertain(&self, _: usize) -> bool {
             false
@@ -579,6 +587,7 @@ mod tests {
             Ok(View {
                 target: t,
                 eligible: true,
+                swapped: false,
             }),
         );
         p
@@ -596,7 +605,7 @@ mod tests {
         };
         *armed = true;
         assert!(
-            matches!(p.confirm(Some(t), 2), Some(Action::Remove { request: 2, target, index: 1, .. }) if target == t)
+            matches!(p.confirm(Some(t), 2), Some(Action::Remove(intent)) if intent.request() == 2 && *intent.target() == t)
         );
         assert!(p.confirm(Some(t), 3).is_none());
         p.finished_inner(Some(t), 2, Err(Failure::Unconfirmed));
@@ -627,6 +636,7 @@ mod tests {
             Ok(View {
                 target: t,
                 eligible: true,
+                swapped: false,
             }),
         );
         assert!(matches!(p.state, State::Loading { .. }));
@@ -639,6 +649,7 @@ mod tests {
                     ..t
                 },
                 eligible: true,
+                swapped: false,
             }),
         );
         assert!(matches!(p.state, State::Finished(Notice::Unavailable)));
@@ -727,10 +738,7 @@ mod tests {
             egui::Event::WindowFocused(true),
         ]);
         drop(frame);
-        assert!(matches!(
-            actions.as_slice(),
-            [Action::Remove { index: 1, .. }]
-        ));
+        assert!(matches!(actions.as_slice(), [Action::Remove(_)]));
         assert_eq!(notices, [Notice::Unknown]);
         assert!(panel.is_none());
     }
@@ -816,6 +824,13 @@ mod tests {
             };
             *armed = true;
             let act = p.confirm(Some(t), 2).unwrap();
+            #[cfg(feature = "lab")]
+            let ticket = match &p.state {
+                State::Removing {
+                    _consent: consent, ..
+                } => consent.ticket(),
+                _ => panic!("missing pending consent"),
+            };
             let mut panel = Some(p);
             let mut raw = RawInput {
                 focused: true,
@@ -865,9 +880,7 @@ mod tests {
                 );
                 assert!(panel.is_none());
                 #[cfg(feature = "lab")]
-                if let Action::Remove { ticket, .. } = &act {
-                    assert!(ticket.canceled());
-                }
+                assert!(ticket.canceled());
                 assert_eq!(
                     Panel::sync_input(ui.ctx(), &mut panel, Some(t)),
                     (false, None)
@@ -915,6 +928,59 @@ mod tests {
                     (false, None)
                 );
                 assert!(panel.is_none());
+            },
+        );
+        output.textures_delta.clear();
+    }
+    #[test]
+    fn same_pending_ticket_cannot_replace_the_confirmed_member_or_roster() {
+        let t = target();
+        let mut p = ready();
+        let State::Ready(shown) = &p.state else {
+            panic!()
+        };
+        let view = shown.clone();
+        let swapped = View {
+            swapped: true,
+            ..view.clone()
+        };
+        assert_eq!(view.identity(1).as_deref(), Some("@member"));
+        assert_eq!(view.identity(2).as_deref(), Some("@other"));
+        assert_eq!(swapped.identity(1).as_deref(), Some("@other"));
+        assert!(view.can_remove(1) && view.can_remove(2) && swapped.can_remove(1));
+        p.ask(Some(t), 1);
+        let State::Asking { armed, .. } = &mut p.state else {
+            panic!()
+        };
+        *armed = true;
+        let exact = p.confirm(Some(t), 2).unwrap();
+        let State::Removing {
+            _consent: consent, ..
+        } = &p.state
+        else {
+            panic!()
+        };
+        let wrong_index = Action::Remove(consent.select_removal(2, t, view.clone(), 2).1);
+        let wrong_view = Action::Remove(consent.select_removal(2, t, swapped, 1).1);
+        let reconstructed = Action::Remove(consent.select_removal(2, t, view, 1).1);
+        let mut panel = Some(p);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                for foreign in [&wrong_index, &wrong_view, &reconstructed] {
+                    assert_eq!(
+                        Panel::admit_action(ui.ctx(), &mut panel, Some(t), foreign),
+                        (false, None)
+                    );
+                }
+                assert_eq!(
+                    Panel::admit_action(ui.ctx(), &mut panel, Some(t), &exact),
+                    (true, None)
+                );
             },
         );
         output.textures_delta.clear();

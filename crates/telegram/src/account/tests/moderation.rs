@@ -30,6 +30,13 @@ async fn open(
 ) -> Result<m::ModerationView, Failure> {
     m::open(wire, admitted(scope, peer), ticket).await
 }
+fn selected(
+    view: &m::ModerationView,
+    index: usize,
+    ticket: &m::ModerationTicket,
+) -> m::RemovalIntent<()> {
+    m::RemovalIntent::for_test(1, (), view.clone(), index, ticket)
+}
 async fn remove(
     wire: &Wire,
     view: &m::ModerationView,
@@ -38,9 +45,7 @@ async fn remove(
 ) -> Result<m::ModerationOutcome, Failure> {
     m::remove(
         wire,
-        view,
-        index,
-        ticket,
+        &selected(view, index, ticket),
         admitted(view.scope(), view.peer()),
     )
     .await
@@ -54,9 +59,7 @@ async fn remove_with(
 ) -> Result<m::ModerationOutcome, Failure> {
     m::remove_with(
         wire,
-        view,
-        index,
-        ticket,
+        &selected(view, index, ticket),
         admitted(view.scope(), view.peer()),
         before,
     )
@@ -495,16 +498,14 @@ async fn explicit_current_scope_and_ordered_admission_required_before_any_rpc() 
         },
     ] {
         assert!(matches!(
-            m::remove(&c.wire, &view, 1, &ticket, stale).await,
+            m::remove(&c.wire, &selected(&view, 1, &ticket), stale).await,
             Err(Failure::Stale)
         ));
     }
     assert!(matches!(
         m::remove(
             &c.wire,
-            &view,
-            1,
-            &ticket,
+            &selected(&view, 1, &ticket),
             m::Admission {
                 allowed: false,
                 ..yes
