@@ -312,23 +312,45 @@ fn photo_open_revokes_docked_forum_before_ingress_and_command_drain() {
         }),
     );
     lab.app.model.commands.clear();
+    // Use the current real renderer, as the photo-viewer Lab does. A
+    // successful answer alone does not prove a decoded texture is drawn.
+    let started = Instant::now();
+    let at = loop {
+        let out = lab.draw(vec![]);
+        if let Some(pos) = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Загрузить" => {
+                let pos = crate::text_layout_bounds(t).center();
+                s.clip_rect.contains(pos).then_some(pos)
+            }
+            _ => None,
+        }) {
+            break pos;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "photo button absent"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
     lab.click("Загрузить");
     lab.app.model.loads.ahead = Duration::from_secs(2);
     let started = Instant::now();
     loop {
-        lab.draw(vec![]);
-        let row = lab.app.model.timelines[&peer]
-            .rows
+        let out = lab.draw(vec![]);
+        let texture_present = lab
+            .ctx
+            .tessellate(out.shapes, out.pixels_per_point)
             .iter()
-            .find(|row| row.id == id)
-            .unwrap();
-        if App::photo_texture(
-            &lab.app.model,
-            (peer, id),
-            row.extra.picture.as_ref().unwrap(),
-        )
-        .is_some()
-        {
+            .any(|p| {
+                let egui::epaint::Primitive::Mesh(mesh) = &p.primitive else {
+                    return false;
+                };
+                mesh.texture_id != egui::TextureId::default()
+                    && p.clip_rect.contains(at)
+                    && Rect::from_points(&mesh.vertices.iter().map(|v| v.pos).collect::<Vec<_>>())
+                        .contains(at)
+            });
+        if texture_present && lab.app.model.loads.answered() > 0 {
             break;
         }
         assert!(
