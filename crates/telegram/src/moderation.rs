@@ -76,6 +76,66 @@ impl Target {
             && chat_id(self.peer).is_ok()
     }
 }
+/// Independent modal visibility; owning a foreground roster never publishes
+/// a chat as visible to unrelated message, picture, typing or read paths.
+#[derive(Clone)]
+pub struct Foreground {
+    target: Target,
+    pending: Option<(u64, ModerationTicket)>,
+    seal: Option<RemovalSeal<Target>>,
+}
+impl Foreground {
+    pub fn visible(target: Target) -> Self {
+        Self {
+            target,
+            pending: None,
+            seal: None,
+        }
+    }
+    pub fn pending(target: Target, request: u64, consent: &ModerationConsent) -> Self {
+        Self {
+            target,
+            pending: Some((request, consent.ticket())),
+            seal: None,
+        }
+    }
+    pub fn removing(
+        target: Target,
+        request: u64,
+        consent: &ModerationConsent,
+        seal: &RemovalSeal<Target>,
+    ) -> Self {
+        Self {
+            target,
+            pending: Some((request, consent.ticket())),
+            seal: Some(seal.clone()),
+        }
+    }
+    pub fn target(&self) -> Target {
+        self.target
+    }
+    fn matches_pending(&self, target: Target, request: u64, ticket: &ModerationTicket) -> bool {
+        self.target == target
+            && self.pending.as_ref().is_some_and(|(own, owned)| {
+                *own == request && Arc::ptr_eq(&owned.0, &ticket.0) && ticket.pending()
+            })
+    }
+    pub(crate) fn admits_open(
+        &self,
+        target: Target,
+        request: u64,
+        ticket: &ModerationTicket,
+    ) -> bool {
+        self.seal.is_none() && self.matches_pending(target, request, ticket)
+    }
+    pub(crate) fn admits_remove(&self, intent: &RemovalIntent<Target>) -> bool {
+        self.matches_pending(*intent.target(), intent.request(), &intent.0.ticket)
+            && self
+                .seal
+                .as_ref()
+                .is_some_and(|s| s.0.as_ptr() == Arc::as_ptr(&intent.0))
+    }
+}
 /// The UI creates this immutable packet at confirmation. It is the only
 /// production input for a removal: a dispatcher cannot substitute a roster,
 /// member index, or ticket after final panel admission.
@@ -93,6 +153,11 @@ struct Selection<T, V> {
 /// Even a packet with the same live ticket and request is not this selection.
 pub struct RemovalSeal<T, V = ModerationView>(Weak<Selection<T, V>>);
 
+impl<T, V> Clone for RemovalSeal<T, V> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 impl ModerationConsent {
     pub fn select_removal<T, V>(
         &self,

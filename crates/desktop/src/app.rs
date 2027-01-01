@@ -826,6 +826,9 @@ impl App {
         &mut self,
         ctx: &egui::Context,
     ) -> ([Option<tg::PeerId>; 2], Vec<tg::WantedPicture>) {
+        if chats::moderation::blocking(&self.model) {
+            return Default::default();
+        }
         let mut pictures = if self.unseen(ctx) {
             Vec::new()
         } else {
@@ -854,6 +857,7 @@ impl App {
         if let Some(client) = &self.client {
             client.show(self.model.scope, drawn);
             client.want(self.model.scope, pictures);
+            client.show_moderation(self.model.scope, chats::moderation::foreground(&self.model));
         }
     }
     /// Whatever is on the screen, the account goes on. Nobody sees a chat which
@@ -864,7 +868,12 @@ impl App {
         } else {
             self.revoke_moderation(ctx);
         }
-        self.ask_about_chats(ctx);
+        let moderation_covered = chats::moderation::blocking(&self.model);
+        if moderation_covered {
+            self.model.discard_moderation_reads();
+        } else {
+            self.ask_about_chats(ctx);
+        }
         self.tell_drawn(ctx);
         if self.photo_viewer.is_open() {
             chats::forum_topics::close(&mut self.model);
@@ -883,10 +892,14 @@ impl App {
         self.diagnostics.commands(self.model.commands.len());
         for command in std::mem::take(&mut self.model.commands) {
             match command {
-                Command::Typing(_) if covered => (),
+                Command::Typing(_) if covered || moderation_covered => (),
                 Command::Read { .. } if covered => self.model.commands.push(command),
                 command => self.submit(command),
             }
+        }
+        if moderation_covered && self.model.moderation.is_none() {
+            self.model.moderation_covered = false;
+            ctx.request_repaint();
         }
         if self.local.is_some() {
             self.model.capture_view();
@@ -982,6 +995,14 @@ impl App {
             chats::moderation::cancel(&mut self.model);
         } else {
             chats::moderation::sync(ctx, &mut self.model, self.settings.theme.streamer);
+        }
+        // Revoke foreground publication even in a logic-only frame.
+        if let Some(client) = &self.client {
+            if chats::moderation::blocking(&self.model) {
+                client.show(self.model.scope, [None; 2]);
+                client.want(self.model.scope, Vec::new());
+            }
+            client.show_moderation(self.model.scope, chats::moderation::foreground(&self.model));
         }
     }
     fn submit(&mut self, command: Command) {
@@ -1145,13 +1166,20 @@ impl App {
                         owner: Some(tg::PeerId(900_000)),
                     }),
                 ),
-                Command::OpenModeration { request, .. } => self.model.ingest(
-                    scope,
-                    tg::Event::ModerationViewed {
-                        request,
-                        result: Err(tg::Failure::Unsupported),
-                    },
-                ),
+                Command::OpenModeration {
+                    request, target, ..
+                } => {
+                    let result = if cfg!(test) && !self.model.offline_fixture {
+                        Ok(tg::moderation::ModerationView::lab_fixture(
+                            scope,
+                            target.peer,
+                        ))
+                    } else {
+                        Err(tg::Failure::Unsupported)
+                    };
+                    self.model
+                        .ingest(scope, tg::Event::ModerationViewed { request, result })
+                }
                 Command::RemoveBasicMember { ref intent } => self.model.ingest(
                     scope,
                     tg::Event::ModerationRemoved {
@@ -2784,6 +2812,16 @@ impl eframe::App for App {
             self.model.shared_history_cancel();
             return;
         }
+        if chats::moderation::blocking(&self.model) && self.page == Page::Chats {
+            chats::forum_topics::close(&mut self.model);
+            self.model.shared_history_cancel();
+            chats::pinned_bar::close_all(&mut self.model);
+            self.model.typing.clear();
+            egui::CentralPanel::default().show(ui, |_| {});
+            chats::moderation::present(&ctx, &mut self.model, self.settings.theme.streamer);
+            self.end_frame(&ctx, false);
+            return;
+        }
         #[cfg(feature = "lab")]
         if self.startup.lab && self.page == Page::Chats {
             use egui::Key;
@@ -3088,7 +3126,9 @@ impl eframe::App for App {
         crate::attachment::revoke_if_stale(&mut self.model);
         crate::chats::poll::revoke(&mut self.model);
         self.sync_inline_copy(&ctx);
-        let pin_visible = self.photo_can_show(&ctx) && !self.photo_viewer.is_open();
+        let pin_visible = self.photo_can_show(&ctx)
+            && !self.photo_viewer.is_open()
+            && !chats::moderation::blocking(&self.model);
         crate::chats::pinned_bar::auto_load_drawn(
             &ctx,
             &mut self.model,
@@ -3102,6 +3142,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        chats::moderation::cancel(&mut self.model);
+        if let Some(client) = &self.client {
+            client.show_moderation(self.model.scope, None);
+        }
         self.wallpaper.on_exit(gl);
         self.player = Default::default();
         if let Some(c) = self.client.take() {
@@ -3137,6 +3181,7 @@ mod tests {
     mod invite;
     mod login;
     mod migration_layout;
+    mod moderation_foreground;
     mod network;
     mod new_channel;
     mod new_forms;

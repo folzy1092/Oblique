@@ -49,6 +49,7 @@ pub(crate) struct Account {
     common_retry: std::cell::Cell<Option<CommonRetry>>,
     pub(crate) login: LoginControl,
     pub(crate) shown: Arc<watch::Sender<crate::profile::Shown>>,
+    pub(crate) moderation_view: Arc<watch::Sender<Option<crate::moderation::Foreground>>>,
     pub(crate) wanted: Arc<watch::Sender<Vec<crate::WantedPicture>>>,
     pub(crate) link: Arc<watch::Sender<Link>>,
     pub(crate) clock: crate::ServerClock,
@@ -213,6 +214,7 @@ impl Account {
             common_retry: Default::default(),
             login: LoginControl::new(),
             shown: Default::default(),
+            moderation_view: Default::default(),
             wanted: Default::default(),
             link: Default::default(),
             clock: Default::default(),
@@ -1183,7 +1185,7 @@ impl<'a> Connected<'a> {
             return Err(Failure::Stale);
         }
         let allowed=self.auth==Auth::Authorized
-            && self.account.shown.borrow()[usize::from(target.secondary)]==Some(target.peer)
+            && self.account.moderation_view.borrow().as_ref().is_some_and(|v|v.target()==target)
             && self.groups.get(target.peer).is_some_and(|group| matches!(group,crate::GroupInfo::Active(g)
                 if g.kind==crate::GroupKind::Group && !g.protected && !g.community && g.role.is_some()
                     && (!removal || g.role==Some(crate::GroupRole::Owner))
@@ -1231,12 +1233,29 @@ impl<'a> Connected<'a> {
                 ref ticket,
             } => {
                 let admission = self.moderation_admission(target, false)?;
+                if !self
+                    .account
+                    .moderation_view
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|v| v.admits_open(target, request, ticket))
+                {
+                    return Err(Failure::Stale);
+                }
                 let result = Box::pin(crate::moderation::open(&self.wire, admission, ticket)).await;
                 if let Err(Failure::FloodWait(seconds)) = result {
                     self.scoped_wait(seconds, Some(target.peer))?;
                 }
                 let current = self.moderation_admission(target, false)?;
-                let result = if current.allowed && current.ordered {
+                let result = if current.allowed
+                    && current.ordered
+                    && self
+                        .account
+                        .moderation_view
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|v| v.admits_open(target, request, ticket))
+                {
                     result
                 } else {
                     Err(Failure::Stale)
@@ -1247,13 +1266,23 @@ impl<'a> Connected<'a> {
                 let target = *intent.target();
                 let request = intent.request();
                 let admission = self.moderation_admission(target, true)?;
+                let owns = || {
+                    self.account
+                        .moderation_view
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|v| v.admits_remove(intent))
+                };
+                if !owns() {
+                    return Err(Failure::Stale);
+                }
                 let result = Box::pin(crate::moderation::remove_with(
                     &self.wire,
                     intent,
                     admission,
                     || {
                         let current = self.moderation_admission(target, true)?;
-                        Ok(current.allowed && current.ordered)
+                        Ok(current.allowed && current.ordered && owns())
                     },
                 ))
                 .await;

@@ -1224,6 +1224,9 @@ fn show_answered(
 }
 
 fn history(ui: &mut Ui, m: &mut Model, peer: PeerId, p: Palette, theme: crate::theme::Theme) {
+    if moderation::background_blocked(m) {
+        return;
+    }
     if m.group_unavailable(peer) {
         ui.centered_and_justified(|ui| {
             ui.colored_label(p.danger, "Доступ к сообщениям ограничен");

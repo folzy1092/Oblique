@@ -544,7 +544,7 @@ fn current(m: &Model, target: Target) -> Option<Target> {
         m.primary
     };
     (m.scope == target.scope
-        && m.drawn[pane] == Some(target.peer)
+        && (m.drawn[pane] == Some(target.peer) || m.moderation_source == Some(target))
         && selected == Some(target.peer)
         && m.details.is_none()
         && allowed_group(m, target.peer))
@@ -557,6 +557,44 @@ pub(crate) fn available(m: &Model, peer: PeerId, streamer: Streamer) -> bool {
     }
     m.moderation.is_none() && allowed_group(m, peer) && streamer_allowed(m, peer, streamer)
 }
+pub(crate) fn blocking(m: &Model) -> bool {
+    m.moderation_covered || m.moderation.is_some() || m.moderation_wanted.is_some()
+}
+pub(crate) fn background_blocked(m: &Model) -> bool {
+    blocking(m)
+        || m.details.is_some_and(|(peer, _)| {
+            m.dialog(peer)
+                .and_then(|d| d.group.as_deref())
+                .is_some_and(|g| matches!(g,GroupInfo::Active(g) if g.kind==GroupKind::Group))
+        })
+}
+pub(crate) fn foreground(m: &Model) -> Option<oblique_telegram::moderation::Foreground> {
+    use oblique_telegram::moderation::Foreground;
+    let panel = m.moderation.as_ref()?;
+    current(m, panel.target())?;
+    Some(match &panel.state {
+        State::Loading { request, _consent } => {
+            Foreground::pending(panel.target(), *request, _consent)
+        }
+        State::Removing {
+            request,
+            _consent,
+            selection,
+        } => Foreground::removing(panel.target(), *request, _consent, selection),
+        _ => Foreground::visible(panel.target()),
+    })
+}
+pub(crate) fn dialogs(m: &mut Model, dialogs: &[oblique_telegram::Dialog]) {
+    if let Some(p) = m.moderation.as_ref() {
+        let peer = p.target().peer;
+        if dialogs.iter().filter(|d| d.peer == peer).any(|fresh| {
+            m.dialog(peer)
+                .is_none_or(|old| old.group != fresh.group || old.title != fresh.title)
+        }) {
+            cancel(m);
+        }
+    }
+}
 fn report(m: &mut Model, notice: Option<Notice>) {
     if let Some(notice) = notice {
         // Never preserve the roster, selected identity, or peer in a notice.
@@ -564,6 +602,10 @@ fn report(m: &mut Model, notice: Option<Notice>) {
     }
 }
 pub(crate) fn cancel(m: &mut Model) {
+    if m.moderation.is_some() {
+        m.moderation_covered = true;
+    }
+    m.moderation_source = None;
     let notice = m.moderation.take().and_then(Panel::close);
     m.moderation_wanted = None;
     m.commands.retain(|c| {
@@ -601,7 +643,12 @@ pub(crate) fn sync(ctx: &egui::Context, m: &mut Model, streamer: Streamer) {
         cancel(m)
     }
     let target = m.moderation.as_ref().and_then(|p| current(m, p.target()));
+    let was_active = m.moderation.is_some();
     let (active, notice) = Panel::sync_input(ctx, &mut m.moderation, target);
+    if was_active && !active {
+        m.moderation_source = None;
+        m.moderation_covered = true;
+    }
     if !active {
         m.commands.retain(|c| {
             !matches!(
@@ -655,7 +702,7 @@ pub(crate) fn removed(m: &mut Model, request: u64, result: Result<ModerationOutc
         p.finished(Some(p.target()), request, result);
     }
 }
-pub(super) fn present(ctx: &egui::Context, m: &mut Model, streamer: Streamer) {
+pub(crate) fn present(ctx: &egui::Context, m: &mut Model, streamer: Streamer) {
     if let Some(peer) = m.moderation_wanted.take() {
         if available(m, peer, streamer)
             && focused_root(ctx)
@@ -672,6 +719,8 @@ pub(super) fn present(ctx: &egui::Context, m: &mut Model, streamer: Streamer) {
             if current(m, target) == Some(target) {
                 let (panel, action) = Panel::begin(target, request);
                 m.moderation = Some(panel);
+                m.moderation_source = Some(target);
+                m.moderation_covered = true;
                 m.moderation_width = ctx.content_rect().width();
                 queue(m, action);
             }
@@ -682,7 +731,11 @@ pub(super) fn present(ctx: &egui::Context, m: &mut Model, streamer: Streamer) {
     }
     sync(ctx, m, streamer);
     let target = m.moderation.as_ref().and_then(|p| current(m, p.target()));
+    m.moderation_covered = true;
     let (action, notice) = show(ctx, &mut m.moderation, target, serial);
+    if m.moderation.is_none() {
+        m.moderation_source = None;
+    }
     if let Some(action) = action {
         queue(m, action);
     }
@@ -1232,6 +1285,7 @@ mod tests {
         for bits in [1u32 | 4 | (1 << 9), 1 | 4 | (1 << 10), 1 | 4 | (1 << 11)] {
             assert!(!streamer_allowed(&m, peer, bits.into()));
         }
+        assert!(streamer_allowed(&m, peer, (1u32 | (1 << 10)).into()));
         let view = ModerationView::lab_fixture(scope, peer);
         let target = Target { peer, ..target() };
         let make = || {
@@ -1285,8 +1339,36 @@ mod tests {
             out.drop_without_applying_deltas();
             (painted, spoken)
         };
+        assert!(allowed_group(&m, peer), "fixture group not admitted");
+        assert_eq!(current(&m, target), Some(target));
+        // egui places a newly-created modal in its first sizing pass.
+        let _ = draw(&mut m, false);
+        assert!(
+            m.moderation.is_some(),
+            "fixture panel canceled on first pass"
+        );
         assert_eq!(draw(&mut m, false), (true, true));
         assert_eq!(draw(&mut m, true), (false, false));
+        assert!(m.moderation.is_none());
+        let mut pending = make();
+        let Action::Remove(intent) = pending.confirm(Some(target), 12).unwrap() else {
+            panic!()
+        };
+        m.moderation = Some(pending);
+        let command = Command::RemoveBasicMember { intent };
+        assert!(admits_command(&m, &command, Streamer::default()));
+        assert_eq!(draw(&mut m, true), (false, false));
+        let Command::RemoveBasicMember { ref intent } = command else {
+            panic!()
+        };
+        assert!(intent.canceled());
+        m.ingest(
+            scope,
+            Event::ModerationViewed {
+                request: 10,
+                result: Ok(view.clone()),
+            },
+        );
         assert!(m.moderation.is_none());
         let mut panel = make();
         let Action::Remove(intent) = panel.confirm(Some(target), 11).unwrap() else {

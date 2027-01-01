@@ -1283,6 +1283,7 @@ pub struct Telegram {
     history_seen: u64,
     login: account::LoginControl,
     shown: Arc<watch::Sender<profile::Shown>>,
+    moderation_view: Arc<watch::Sender<Option<moderation::Foreground>>>,
     wanted: Arc<watch::Sender<Vec<WantedPicture>>>,
     link: Arc<watch::Sender<Link>>,
     closed: sharing::Earlier,
@@ -1348,6 +1349,7 @@ impl Telegram {
         actor.wake = Some(wake.clone());
         let login = actor.login.clone();
         let shown = actor.shown.clone();
+        let moderation_view = actor.moderation_view.clone();
         let wanted = actor.wanted.clone();
         let link = actor.link.clone();
         let closed = actor.sharing.earlier.clone();
@@ -1381,6 +1383,7 @@ impl Telegram {
             history_seen: 0,
             login,
             shown,
+            moderation_view,
             wanted,
             link,
             closed,
@@ -1404,6 +1407,19 @@ impl Telegram {
         }
     }
 
+    pub fn show_moderation(&self, scope: Scope, view: Option<moderation::Foreground>) {
+        if scope == self.scope {
+            self.moderation_view
+                .send_replace(view.filter(|v| v.target().scope == scope));
+        }
+    }
+    #[cfg(feature = "lab")]
+    pub fn shown_moderation(&self) -> Option<moderation::Target> {
+        self.moderation_view
+            .borrow()
+            .as_ref()
+            .map(moderation::Foreground::target)
+    }
     /// The private chats which an earlier worker of this account has named in
     /// `Event::Sharing` as closed. This one says it when they are open.
     pub fn closed(&self, scope: Scope, chats: impl IntoIterator<Item = PeerId>) {

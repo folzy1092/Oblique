@@ -682,7 +682,7 @@ async fn registered_actor_scopes_and_dispatch_history_barriers_preserve_other_ch
     owner.generation = Some(1);
     let id = 71115;
     let peer = PeerId(-id);
-    owner.shown.send_replace([Some(peer), None]);
+    owner.shown.send_replace([None, None]);
     let target = m::Target {
         scope: scope(1),
         peer,
@@ -716,6 +716,18 @@ async fn registered_actor_scopes_and_dispatch_history_barriers_preserve_other_ch
         archived: false,
     }]);
     let consent = m::ModerationConsent::default();
+    owner
+        .moderation_view
+        .send_replace(Some(m::Foreground::pending(target, 1, &consent)));
+    let buffered_open = Dispatch {
+        observed: 0,
+        history_seen: 0,
+        command: Command::OpenModeration {
+            request: 1,
+            target,
+            ticket: consent.ticket(),
+        },
+    };
     let open = Command::OpenModeration {
         request: 1,
         target,
@@ -739,9 +751,11 @@ async fn registered_actor_scopes_and_dispatch_history_barriers_preserve_other_ch
         command,
     };
     c.reads.reset(Some(PeerId(-id - 1))).unwrap();
-    assert!(!c.reads.stale(&dispatch));
+    assert!(!c.reads.stale(&dispatch) && !c.reads.stale(&buffered_open));
     c.reads.reset(Some(peer)).unwrap();
-    assert!(c.reads.stale(&dispatch));
+    assert!(c.reads.stale(&dispatch) && c.reads.stale(&buffered_open));
+    c.reads.reset(None).unwrap();
+    assert!(c.reads.stale(&dispatch) && c.reads.stale(&buffered_open));
     let removed = dispatch.command.failure_scope();
     c.process(Input::Stale(removed)).await.unwrap();
     assert!(matches!(
@@ -764,6 +778,9 @@ async fn registered_actor_scopes_and_dispatch_history_barriers_preserve_other_ch
     // New explicit roster and newly selected participant after the reset.
     let consent = m::ModerationConsent::default();
     let target = m::Target { epoch: 3, ..target };
+    owner
+        .moderation_view
+        .send_replace(Some(m::Foreground::pending(target, 3, &consent)));
     c.command(Command::OpenModeration {
         request: 3,
         target,
@@ -778,7 +795,32 @@ async fn registered_actor_scopes_and_dispatch_history_barriers_preserve_other_ch
     else {
         panic!("new roster missing")
     };
-    let (_seal, intent) = consent.select_removal(4, target, view, 1);
+    let (seal, intent) = consent.select_removal(4, target, view.clone(), 1);
+    owner
+        .moderation_view
+        .send_replace(Some(m::Foreground::removing(target, 4, &consent, &seal)));
+    // Raw focus or a closed modal can clear only the dedicated foreground
+    // while leaving the exact ticket temporarily live. The command must fail
+    // before contacting the transport. Put a deliberate new grant back for
+    // the immediately following valid operation.
+    owner.moderation_view.send_replace(None);
+    let (_wrong, blocked) = consent.select_removal(4, target, view.clone(), 1);
+    assert_eq!(
+        c.command(Command::RemoveBasicMember { intent: blocked })
+            .await,
+        Err(Failure::Stale)
+    );
+    owner
+        .moderation_view
+        .send_replace(Some(m::Foreground::removing(target, 4, &consent, &seal)));
+    // A packet reconstructed with an identical request, target, live consent
+    // and eligible member cannot match the exact foreground allocation.
+    let (_wrong, blocked) = consent.select_removal(4, target, view, 1);
+    assert_eq!(
+        c.command(Command::RemoveBasicMember { intent: blocked })
+            .await,
+        Err(Failure::Stale)
+    );
     let dispatch = Dispatch {
         observed: 0,
         history_seen: c.reads.issued,

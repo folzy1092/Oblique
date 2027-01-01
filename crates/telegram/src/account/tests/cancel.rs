@@ -19,6 +19,7 @@ pub(super) fn handle(
         history_seen: 0,
         login: actor.login.clone(),
         shown: actor.shown.clone(),
+        moderation_view: actor.moderation_view.clone(),
         wanted: Default::default(),
         link: actor.link.clone(),
         closed: Default::default(),

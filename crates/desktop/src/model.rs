@@ -428,6 +428,8 @@ pub struct Model {
     pub(crate) moderation: Option<crate::chats::moderation::Panel>,
     pub(crate) moderation_wanted: Option<PeerId>,
     pub(crate) moderation_width: f32,
+    pub(crate) moderation_source: Option<oblique_telegram::moderation::Target>,
+    pub(crate) moderation_covered: bool,
     pub(crate) removal: Option<crate::chats::removal::Removal>,
     pub(crate) removal_doubts: Vec<(Option<PeerId>, &'static str)>,
     pub(crate) deletion: Option<crate::chats::deletion::Deletion>,
@@ -555,6 +557,8 @@ impl Model {
             moderation: None,
             moderation_wanted: None,
             moderation_width: 0.,
+            moderation_source: None,
+            moderation_covered: false,
             removal: None,
             removal_doubts: vec![],
             deletion: None,
@@ -1440,6 +1444,19 @@ impl Model {
             self.made_up(peer);
         }
     }
+    pub(crate) fn discard_moderation_reads(&mut self) {
+        self.commands.retain(|c| {
+            if let Command::Read { peer, request, .. } = c {
+                if self.reads.get(peer).is_some_and(|r| r.request == *request) {
+                    self.reads.remove(peer);
+                }
+                false
+            } else {
+                !matches!(c, Command::Typing(_))
+            }
+        });
+        self.typing.clear();
+    }
     pub fn read_failed(&self, peer: PeerId) -> bool {
         self.reads.get(&peer).is_some_and(|r| r.failed)
             && self.dialog(peer).is_some_and(|d| d.unread > 0)
@@ -1749,6 +1766,9 @@ impl Model {
                 }
             }
             _ => (),
+        }
+        if let Event::Dialogs { dialogs, .. } = &event {
+            crate::chats::moderation::dialogs(self, dialogs);
         }
         match &event {
             Event::Auth(auth) if *auth != Auth::Authorized => {
