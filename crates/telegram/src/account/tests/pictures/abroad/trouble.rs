@@ -132,7 +132,7 @@ async fn a_short_trouble_is_waited_out() {
     }
     for error in [offline, late, proxy] {
         // Telegram may have done it, so nothing is imported again.
-        let first = [Open, Ping, Export, Import, Closed, Open, Ping, File];
+        let first = [Open, Ping, Export, Import, Closed, Open, Ping, Verify];
         let steps = [&first[..], &[Export, Import, File]].concat();
         check(Import, error, None, &steps).await;
         let steps = [Open, Closed, Open, Ping, Export, Import, File];
@@ -175,7 +175,7 @@ async fn an_ended_key_is_replaced_at_once() {
     let restarted = Town::new(|_, _, _| None);
     restarted.signed.lock().unwrap().insert(50);
     visit_with(&vault, &restarted, |_| None, load).await;
-    assert_eq!(restarted.did(4), [Open, Ping, File, Closed]);
+    assert_eq!(restarted.did(4), [Open, Ping, Verify, File, Closed]);
 }
 
 /// The real connection to somebody who knows no key. He cannot make one

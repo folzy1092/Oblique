@@ -91,11 +91,19 @@ struct Known {
     guessed: bool,
 }
 
+/// A stored transport key alone proves no account identity.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum GuestAuth {
+    #[default]
+    New,
+    Unverified,
+    Verified,
+}
+
 #[derive(Default)]
 struct Place {
     line: Option<Line>,
-    /// A key from the disk counts as well, until Telegram denies it.
-    signed: bool,
+    auth: GuestAuth,
     /// Telegram has denied it, and no good answer has come since.
     doubted: bool,
     /// A good answer has come.
@@ -194,8 +202,17 @@ impl Guests {
             return Err(Refusal::Shut);
         }
         self.open(&courier, dc, &mut place).await?;
-        if place.signed {
+        if place.auth == GuestAuth::Verified {
             return Ok(());
+        }
+        if stop.get() {
+            return Err(Refusal::Unseen);
+        }
+        if place.auth == GuestAuth::Unverified {
+            self.verify_restored(&courier, dc, &mut place).await?;
+            if place.auth == GuestAuth::Verified {
+                return Ok(());
+            }
         }
         if stop.get() {
             return Err(Refusal::Unseen);
@@ -214,7 +231,11 @@ impl Guests {
         if self.shut(dc).is_some() {
             return Err(Refusal::Shut);
         }
-        let Some(line) = place.line.as_ref().filter(|_| place.heard.is_some()) else {
+        let Some(line) = place
+            .line
+            .as_ref()
+            .filter(|_| place.heard.is_some() && place.auth == GuestAuth::Verified)
+        else {
             return Err(Refusal::Closed);
         };
         let begun = Instant::now();
@@ -230,7 +251,7 @@ impl Guests {
         match error {
             RpcFailure::Other(Failure::Revoked) => {
                 place.heard = Some(Instant::now());
-                place.signed = false;
+                place.auth = GuestAuth::New;
                 if std::mem::replace(&mut place.doubted, true) {
                     self.refuse(dc, REFUSED);
                     return Err(Refusal::Shut);
@@ -243,7 +264,7 @@ impl Guests {
                     && !self.know(dc, |known| std::mem::replace(&mut known.guessed, true)) =>
             {
                 place.heard = Some(Instant::now());
-                place.signed = false;
+                place.auth = GuestAuth::New;
                 Err(Refusal::SignedOut)
             }
             RpcFailure::Other(
@@ -298,7 +319,10 @@ impl Guests {
                 if place.line.is_none() {
                     place.line = courier.line(dc).await;
                 }
-                if let Some(line) = &place.line {
+                if let Some(line) = &place.line
+                    && (place.auth == GuestAuth::Verified
+                        || self_identity(&courier, line, LEAVE).await == Ok(Some(true)))
+                {
                     let _ = courier.ask_there(line, LEAVE, &f::auth::LogOut {}).await;
                 }
             }));
@@ -323,9 +347,13 @@ impl Guests {
         let courier = self.courier.borrow().clone()?;
         let mut places = self.places.borrow_mut();
         let place = places.entry(dc).or_insert_with(|| {
-            let signed = courier.session.has_key(dc);
+            let auth = if courier.session.has_key(dc) {
+                GuestAuth::Unverified
+            } else {
+                GuestAuth::New
+            };
             Rc::new(Mutex::new(Place {
-                signed,
+                auth,
                 ..Default::default()
             }))
         });
@@ -362,7 +390,7 @@ impl Guests {
                 place.heard = Some(Instant::now());
                 let key = line.key();
                 if key.is_some_and(|key| courier.session.learn_key(dc, &key)) {
-                    place.signed = false;
+                    place.auth = GuestAuth::New;
                 }
                 return Ok(());
             };
@@ -383,6 +411,44 @@ impl Guests {
         }
     }
 
+    /// Recheck a restored key or an import whose answer was lost. Keep the key
+    /// on transient errors, without exporting again or reading any pictures.
+    async fn verify_restored(
+        &self,
+        courier: &Courier,
+        dc: i32,
+        place: &mut Place,
+    ) -> Result<(), Refusal> {
+        let line = place.line.as_ref().ok_or(Refusal::Closed)?;
+        let begun = Instant::now();
+        match self_identity(courier, line, ANSWER).await {
+            Ok(Some(true)) => {
+                place.auth = GuestAuth::Verified;
+                place.heard = Some(Instant::now());
+                Ok(())
+            }
+            Ok(Some(false)) => {
+                self.forget(courier, dc, place);
+                self.refuse(dc, EVER);
+                Err(Refusal::Shut)
+            }
+            Ok(None) => {
+                self.refuse(dc, GARBLED);
+                Err(Refusal::Shut)
+            }
+            // Only a definitive refusal of this authorization allows a fresh
+            // import; a failed/unsupported identity query does not.
+            Err(RpcFailure::Other(Failure::Revoked)) => {
+                place.auth = GuestAuth::New;
+                Ok(())
+            }
+            Err(error) => {
+                self.trouble(courier, dc, place, begun, &error);
+                Err(Refusal::Shut)
+            }
+        }
+    }
+
     /// Home gives out an authorization, which is good for one import.
     async fn sign_in(&self, courier: &Courier, dc: i32, place: &mut Place) -> Result<(), Refusal> {
         if self.exhausted(dc) {
@@ -398,7 +464,7 @@ impl Guests {
         }
         let begun = Instant::now();
         let export = f::auth::ExportAuthorization { dc_id: dc };
-        let e::auth::ExportedAuthorization::Authorization(exported) =
+        let e::auth::ExportedAuthorization::Authorization(mut exported) =
             match courier.ask(&export).await {
                 Ok(exported) => exported,
                 Err(error) => {
@@ -417,7 +483,16 @@ impl Guests {
                     return Err(Refusal::Shut);
                 }
             };
+        let owner = courier.session.owner().ok().flatten().filter(|id| *id > 0);
+        // auth.exportedAuthorization.id is the current user, not an opaque
+        // token. Refuse an inconsistent response before sending any bytes.
+        if Some(exported.id) != owner {
+            exported.bytes.zeroize();
+            self.refuse(dc, EVER);
+            return Err(Refusal::Shut);
+        }
         let Some(line) = &place.line else {
+            exported.bytes.zeroize();
             return Err(Refusal::Closed);
         };
         self.know(dc, |known| known.spent.push(Instant::now()));
@@ -433,9 +508,8 @@ impl Guests {
         match answer {
             Ok(e::auth::Authorization::Authorization(mut done)) => {
                 done.future_auth_token.zeroize();
-                let owner = courier.session.owner().ok().flatten();
-                // An empty user without a number names nobody.
-                if done.user.id() != 0 && Some(done.user.id()) != owner {
+                // A zero or missing identity is not positive confirmation.
+                if done.user.id() <= 0 || Some(done.user.id()) != owner {
                     self.forget(courier, dc, place);
                     self.refuse(dc, EVER);
                     return Err(Refusal::Shut);
@@ -451,14 +525,14 @@ impl Guests {
                     error
                 {
                     // Telegram may have done it. If not, the next request says so.
-                    place.signed = true;
+                    place.auth = GuestAuth::Unverified;
                     self.keep(courier);
                 }
                 self.trouble(courier, dc, place, begun, &error);
                 return Err(Refusal::Shut);
             }
         }
-        (place.signed, place.heard) = (true, Some(Instant::now()));
+        (place.auth, place.heard) = (GuestAuth::Verified, Some(Instant::now()));
         self.keep(courier);
         Ok(())
     }
@@ -535,7 +609,7 @@ impl Guests {
     /// The key is worth nothing any more.
     fn forget(&self, courier: &Courier, dc: i32, place: &mut Place) {
         place.close();
-        place.signed = false;
+        place.auth = GuestAuth::New;
         if courier.session.has_key(dc) {
             self.know(dc, |known| known.spent.push(Instant::now()));
             courier.session.forget_key(dc);
@@ -569,4 +643,29 @@ impl Guests {
             place.rest();
         }
     }
+}
+
+/// Read self on the *foreign* line, never through the home connection.
+async fn self_identity(
+    courier: &Courier,
+    line: &Line,
+    limit: Duration,
+) -> Result<Option<bool>, RpcFailure> {
+    let owner = courier.session.owner().ok().flatten().filter(|id| *id > 0);
+    let users = courier
+        .ask_there(
+            line,
+            limit,
+            &f::users::GetUsers {
+                id: vec![e::InputUser::UserSelf],
+            },
+        )
+        .await?;
+    let [e::User::User(user)] = &users[..] else {
+        return Ok(None);
+    };
+    if !user.is_self || user.id <= 0 || user.bot || user.deleted || user.min {
+        return Ok(None);
+    }
+    Ok(owner.map(|owner| owner == user.id))
 }

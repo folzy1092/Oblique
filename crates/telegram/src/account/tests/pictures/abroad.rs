@@ -26,6 +26,7 @@ enum Did {
     Ping,
     Export,
     Import,
+    Verify,
     File,
     LogOut,
     Closed,
@@ -188,6 +189,7 @@ impl Centres for Town {
             f::Ping::CONSTRUCTOR_ID => Ping,
             f::auth::ImportAuthorization::CONSTRUCTOR_ID => Import,
             f::auth::LogOut::CONSTRUCTOR_ID => LogOut,
+            f::users::GetUsers::CONSTRUCTOR_ID => Verify,
             FILE => File,
             _ => panic!("an unexpected request to another data centre"),
         };
@@ -215,6 +217,11 @@ impl Centres for Town {
                         user: self.user.lock().unwrap().clone(),
                     };
                     Ok(e::auth::Authorization::Authorization(done).to_bytes())
+                }
+                Verify if signed.contains(&key) => {
+                    let who = f::users::GetUsers::from_boxed_bytes(&call).unwrap();
+                    assert!(matches!(&who.id[..], [e::InputUser::UserSelf]));
+                    Ok(vec![self.user.lock().unwrap().clone()].to_bytes())
                 }
                 LogOut => {
                     signed.remove(&key);
@@ -394,7 +401,7 @@ async fn a_picture_of_another_data_centre_is_loaded_there() {
         assert!(w.picture().await.1.is_ok());
     };
     visit_with(&vault, &town, |_| None, ui).await;
-    assert_eq!(town.did(4), [Open, Ping, File, File, File, Closed]);
+    assert_eq!(town.did(4), [Open, Ping, Verify, File, File, File, Closed]);
 }
 
 #[tokio::test(start_paused = true)]

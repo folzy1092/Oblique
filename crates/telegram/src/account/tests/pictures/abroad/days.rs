@@ -149,7 +149,7 @@ async fn an_authorization_of_somebody_else_is_thrown_away() {
         (user(6, true), false),
         (empty(6), false),
         (empty(5), true),
-        (empty(0), true),
+        (empty(0), false),
     ];
     for (user, good) in users {
         let vault = Arc::new(TestVault::default());
@@ -301,4 +301,114 @@ async fn the_key_of_home_is_never_touched() {
     assert!(!session.abroad().contains(&2) && !session.knows(77));
     assert!(session.learn_key(4, &[9; 256]) && !session.learn_key(4, &[9; 256]));
     assert!(session.has_key(4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreign_authorization_export_is_bound_to_the_home_owner() {
+    for id in [0, 6] {
+        let town = Town::new(move |_, step, _| {
+            (step == Export).then(|| {
+                let exported = t::auth::ExportedAuthorization {
+                    id,
+                    bytes: SECRET.to_vec(),
+                };
+                (
+                    10,
+                    Ok(e::auth::ExportedAuthorization::Authorization(exported).to_bytes()),
+                )
+            })
+        });
+        let guest = Guest::new(&Default::default(), &town).await;
+        assert!(guest.load(4).await.is_some());
+        assert_eq!(town.count(4, Import), 0);
+        assert_eq!(town.count(4, File), 0);
+        guest.home().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_persisted_foreign_key_is_never_an_identity() {
+    let vault = Arc::new(TestVault::default());
+    let disk = vault.clone();
+    let town = Town::new(move |_, step, _| {
+        if step == Import {
+            disk.reject.store(true, Ordering::Relaxed);
+        }
+        None
+    });
+    *town.user.lock().unwrap() = user(6, true);
+    let guest = Guest::new(&vault, &town).await;
+    assert!(guest.load(4).await.is_some());
+    assert_eq!(town.count(4, File), 0);
+    // The failed cleanup did not remove the earlier durable but unverified key.
+    assert!(
+        AccountSession::open(vault.as_ref(), AccountId(2), 1)
+            .unwrap()
+            .has_key(4)
+    );
+    drop(guest);
+    vault.reject.store(false, Ordering::Relaxed);
+    let guest = Guest::new(&vault, &town).await;
+    assert!(guest.load(4).await.is_some());
+    assert_eq!(town.count(4, Verify), 1);
+    assert_eq!(town.count(4, File), 0);
+    assert_eq!(town.count(4, Import), 1);
+    guest.home().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn signing_out_never_sends_logout_to_an_unconfirmed_foreign_user() {
+    for (response, allowed) in [(user(5, true), true), (user(6, true), false)] {
+        let vault = Arc::new(TestVault::default());
+        let town = Town::new(|_, _, _| None);
+        let guest = Guest::new(&vault, &town).await;
+        assert_eq!(guest.load(4).await, None);
+        drop(guest);
+        *town.user.lock().unwrap() = response;
+        let guest = Guest::new(&vault, &town).await;
+        guest.guests.sign_out().await;
+        assert_eq!(town.count(4, Verify), 1);
+        assert_eq!(town.count(4, LogOut), usize::from(allowed));
+        assert_eq!(town.count(4, Import), 1);
+        assert_eq!(town.count(4, File), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn inconclusive_foreign_identity_keeps_the_key_but_delivers_no_files() {
+    for denied in [true, false] {
+        let vault = Arc::new(TestVault::default());
+        let town = Town::new(move |_, step, before| {
+            (step == Verify && before == 0).then(|| {
+                if denied {
+                    (10, Err(RpcFailure::Other(Failure::Denied)))
+                } else {
+                    (
+                        10,
+                        Ok(vec![e::User::Empty(t::UserEmpty { id: 0 })].to_bytes()),
+                    )
+                }
+            })
+        });
+        let guest = Guest::new(&vault, &town).await;
+        assert_eq!(guest.load(4).await, None);
+        drop(guest);
+        let guest = Guest::new(&vault, &town).await;
+        let pause = guest
+            .load(4)
+            .await
+            .expect("unverified identity is not authorization");
+        assert!(pause > 0 && pause <= 900);
+        assert_eq!(town.count(4, File), 1);
+        assert_eq!(town.count(4, Import), 1);
+        assert!(
+            AccountSession::open(vault.as_ref(), AccountId(2), 1)
+                .unwrap()
+                .has_key(4)
+        );
+        guest.home().await;
+        pass(pause + 1).await;
+        assert_eq!(guest.load(4).await, None);
+        assert_eq!(town.count(4, Import), 1);
+    }
 }

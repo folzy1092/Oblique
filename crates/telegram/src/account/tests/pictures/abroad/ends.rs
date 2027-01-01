@@ -204,7 +204,7 @@ async fn a_new_connection_of_the_account_uses_the_same_key() {
     };
     visit_with(&Default::default(), &town, home, ui).await;
     let all = [
-        Open, Ping, Export, Import, File, Closed, Open, Ping, File, Closed,
+        Open, Ping, Export, Import, File, Closed, Open, Ping, Verify, File, Closed,
     ];
     assert_eq!(town.did(4), all);
 }
@@ -252,7 +252,9 @@ async fn no_authorization_is_lost_when_home_breaks() {
         assert!(w.picture().await.1.is_ok());
     };
     visit_with(&Default::default(), &town, home, ui).await;
-    let all = [Open, Ping, Export, Import, Closed, Open, Ping, File, Closed];
+    let all = [
+        Open, Ping, Export, Import, Closed, Open, Ping, Verify, File, Closed,
+    ];
     assert_eq!(town.did(4), all);
 }
 
