@@ -194,7 +194,8 @@ pub(super) struct Recovery {
     gaps: BTreeMap<Stream, Gap>,
     held: usize,
     // Grammers forwards new socket rows unconditionally while fetching.
-    // For a promoted gap, let the authoritative pages supply those rows.
+    // For a promoted gap and after a lost connection, let the authoritative
+    // pages supply those rows. Else they come twice and before the missed ones.
     fetching: HashSet<Stream>,
     pub(super) denied: u8,
     pub(super) warned: bool,
@@ -411,9 +412,18 @@ impl Recovery {
         }
         let sequenced = matches!(&input, UpdatesLike::Updates(e::Updates::Updates(u)) if u.seq > 0)
             || matches!(&input, UpdatesLike::Updates(e::Updates::Combined(u)) if u.seq_start > 0);
+        // A gap is not asked for at once, its packets can still come.
+        let missing = boxes.get_difference().is_some() || self.gaps.contains_key(&Stream::Common);
         self.observe(&input, now);
+        if missing {
+            input = keep_date(input);
+        }
         let Ok(mut batch) = boxes.process_updates(input) else {
             self.missing_seq |= sequenced;
+            if boxes.get_difference().is_some() {
+                self.clear(Stream::Common);
+                self.fetching.insert(Stream::Common);
+            }
             return Ok(None);
         };
         batch.0.retain(|(_, state)| {
@@ -490,6 +500,40 @@ impl Recovery {
         });
         self.gaps.values().map(|g| g.until).min()
     }
+}
+
+/// What has no pts is asked for by the date. While something is missing, a later
+/// packet must not move that date on.
+fn keep_date(mut input: UpdatesLike) -> UpdatesLike {
+    let packet = match &mut input {
+        UpdatesLike::Updates(u) => Some(u),
+        UpdatesLike::InvitedUsers(u) => Some(&mut u.updates),
+        UpdatesLike::ChatInviteJoinResult(u) => Some(&mut u.updates),
+        UpdatesLike::ShortSentMessage { .. } => None,
+        _ => return input,
+    };
+    // Grammers leaves its own date alone if there is none.
+    match packet {
+        Some(e::Updates::UpdateShort(u)) => u.date = 0,
+        Some(e::Updates::Updates(u)) => u.date = 0,
+        Some(e::Updates::Combined(u)) => u.date = 0,
+        Some(e::Updates::TooLong) => (),
+        // One message with a pts. Its date is also the one of the packet, so an
+        // empty box of Grammers has to take the message out.
+        _ => {
+            let (rows, ..) = MessageBoxes::new()
+                .process_updates(input)
+                .unwrap_or_default();
+            return UpdatesLike::Updates(e::Updates::Updates(t::Updates {
+                updates: rows.into_iter().map(|(update, _)| update).collect(),
+                users: Vec::new(),
+                chats: Vec::new(),
+                date: 0,
+                seq: 0,
+            }));
+        }
+    }
+    input
 }
 
 fn channel_hint(channel_id: i64) -> UpdatesLike {

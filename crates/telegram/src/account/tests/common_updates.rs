@@ -2,6 +2,7 @@
 //! CR-T30 and CR-T36. Exercise the real common difference path with scripted TL only.
 use super::super::common_updates::NewIncoming;
 use super::*;
+use crate::wire::ROOM;
 
 const COMMON: u32 = f::updates::GetDifference::CONSTRUCTOR_ID;
 
@@ -421,4 +422,311 @@ fn an_oversized_page_cannot_supply_partial_evidence() {
         super::super::common_updates::reconcile(&mut page),
         Err(Failure::Protocol)
     );
+}
+
+/// While the worker waits for a slow answer, Grammers goes on receiving.
+#[tokio::test]
+async fn a_message_which_found_no_room_comes_with_the_missed_updates() {
+    let (a, mut events) = account(Arc::new(TestVault::default()));
+    let mut c = authorized_fixture(&a, scripted(vec![])).await;
+    let (tx, updates) = mpsc::channel(ROOM);
+    let missed = vec![text(62).into(), text(63).into()];
+    let script = scripted(vec![(COMMON, Ok(reply(false, missed, vec![])))]);
+    c.wire = Wire::fixture_with(c.wire.session.clone(), script, updates);
+    let packet = |update: e::Update| {
+        let date = state().date;
+        UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date }))
+    };
+    let send = |update| tx.try_send(packet(update)).is_ok();
+    async fn take(c: &mut Connected<'_>) -> bool {
+        let update = c.wire.next().await.unwrap();
+        let closed = matches!(update, UpdatesLike::ConnectionClosed);
+        c.process(Input::Update(Box::new(update))).await.unwrap();
+        closed
+    }
+    // Almost full, nothing is lost and nothing is asked for.
+    for _ in 0..ROOM - 1 {
+        assert!(send(e::Update::Config));
+    }
+    for _ in 0..ROOM - 1 {
+        assert!(!take(&mut c).await);
+    }
+    assert!(c.boxes.get_difference().is_none());
+
+    for _ in 0..ROOM {
+        assert!(send(e::Update::Config));
+    }
+    assert!(!send(new(62, 14)));
+    for _ in 0..ROOM {
+        assert!(!take(&mut c).await);
+        assert!(c.boxes.get_difference().is_none());
+        // Nobody takes this state for the current one.
+        assert_ne!(c.wire.waiting(), 0);
+    }
+    // These have room again, and the gap is asked for all the same.
+    assert!(send(new(63, 15)));
+    assert!(send(e::Update::Config));
+    assert!(take(&mut c).await);
+    assert!(!take(&mut c).await);
+    assert!(
+        events.try_recv().is_err(),
+        "it would overtake the missed one"
+    );
+    c.recover().await.unwrap();
+    for id in [62, 63] {
+        assert!(matches!(events.try_recv(), Ok(Event::Message(m)) if m.id == MessageId(id)));
+    }
+    assert!(events.try_recv().is_err());
+    // Once is enough.
+    assert!(!take(&mut c).await);
+    assert_eq!(c.wire.waiting(), 0);
+    assert!(c.boxes.get_difference().is_none());
+}
+
+fn short(date: i32, update: e::Update) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::UpdateShort(t::UpdateShort { update, date }))
+}
+
+/// The form in which Telegram sends most private messages.
+fn short_message(id: i32, pts: i32, date: i32) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::UpdateShortMessage(t::UpdateShortMessage {
+        out: false,
+        mentioned: false,
+        media_unread: false,
+        silent: false,
+        id,
+        user_id: 100_001,
+        message: "test".into(),
+        pts,
+        pts_count: 1,
+        date,
+        fwd_from: None,
+        via_bot_id: None,
+        reply_to: None,
+        entities: None,
+        ttl_period: None,
+    }))
+}
+
+/// The same message as a packet with a part for everything.
+fn long_message(id: i32, pts: i32, date: i32) -> UpdatesLike {
+    UpdatesLike::Updates(e::Updates::Updates(t::Updates {
+        updates: vec![new(id, pts)],
+        users: vec![],
+        chats: vec![],
+        date,
+        seq: 0,
+    }))
+}
+
+fn told(events: &mut mpsc::Receiver<Event>) -> Vec<i32> {
+    let rows = std::iter::from_fn(|| events.try_recv().ok());
+    rows.filter_map(|event| match event {
+        Event::Message(row) => Some(row.id.0),
+        _ => None,
+    })
+    .collect()
+}
+
+/// Grammers asks for missed updates after every start and after a quiet quarter
+/// of an hour as well. If Telegram refuses that, the live messages still come.
+#[tokio::test]
+async fn short_messages_do_not_wait_if_nothing_is_known_to_be_lost() {
+    for start in [true, false] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let refused = Box::new(|_| Err(RpcFailure::Other(Failure::FloodWait(3600))));
+        let mut c = authorized_fixture(&a, refused).await;
+        if start {
+            c.boxes = MessageBoxes::load(c.boxes.session_state());
+            c.recovery = Default::default();
+        } else {
+            // The deadline of Grammers cannot be moved. This asks as well.
+            let chat = t::EncryptedMessageService {
+                random_id: 1,
+                chat_id: 1,
+                date: 5,
+                bytes: vec![],
+            };
+            let secret = t::UpdateNewEncryptedMessage {
+                message: chat.into(),
+                qts: 9,
+            };
+            let input = Input::Update(Box::new(short(6, secret.into())));
+            c.process(input).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        c.next_difference = Instant::now();
+        c.sync().await.unwrap();
+        assert!(c.boxes.get_difference().is_some());
+        let before = c.boxes.session_state().date;
+        for n in 0..3 {
+            let (id, pts) = (70 + 2 * n, 11 + 2 * n);
+            for packet in [
+                short_message(id, pts, 90),
+                long_message(id + 1, pts + 1, 90),
+            ] {
+                c.process(Input::Update(Box::new(packet))).await.unwrap();
+            }
+            assert_eq!(told(&mut events), [id, id + 1], "{start}");
+            let now = c.boxes.session_state();
+            assert_eq!(
+                (now.pts, now.date),
+                (if start { 10 } else { pts + 1 }, before)
+            );
+        }
+    }
+}
+
+/// For half a second a gap only waits for its packets. What has no pts can be
+/// lost with them.
+#[tokio::test]
+async fn a_gap_which_is_still_open_does_not_move_the_date_either() {
+    for closes in [true, false] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let mut c = authorized_fixture(&a, scripted(vec![])).await;
+        for packet in [long_message(62, 12, 6), short(90, e::Update::Config)] {
+            c.process(Input::Update(Box::new(packet))).await.unwrap();
+        }
+        assert!(told(&mut events).is_empty());
+        let now = c.boxes.session_state();
+        assert_eq!((now.pts, now.date), (10, 5));
+        if closes {
+            for packet in [short_message(61, 11, 91), short(92, e::Update::Config)] {
+                c.process(Input::Update(Box::new(packet))).await.unwrap();
+            }
+            assert_eq!(told(&mut events), [61, 62]);
+            let now = c.boxes.session_state();
+            assert_eq!((now.pts, now.date), (12, 92));
+        } else {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            c.difference_deadline();
+            let asked = c.boxes.get_difference().unwrap();
+            assert_eq!((asked.pts, asked.date), (10, 5));
+        }
+    }
+}
+
+/// What has no pts is found by the date alone, and a channel by its hint.
+#[tokio::test]
+async fn later_packets_do_not_move_the_place_from_which_missed_updates_are_asked() {
+    const CHANNEL: i64 = 42;
+    // Either of two chats is marked as unread.
+    let mark = |user_id| -> e::Update {
+        t::UpdateDialogUnreadMark {
+            peer: t::DialogPeer {
+                peer: t::PeerUser { user_id }.into(),
+            }
+            .into(),
+            unread: true,
+            saved_peer_id: None,
+        }
+        .into()
+    };
+    for lost_connection in [false, true] {
+        let (a, mut events) = account(Arc::new(TestVault::default()));
+        let list = e::messages::Dialogs::Slice(paging::slice(1..=2)).to_bytes();
+        let list = (f::messages::GetDialogs::CONSTRUCTOR_ID, Ok(list));
+        let mut c = authorized_fixture(&a, scripted(vec![list])).await;
+        let hash = grammers_session::types::PeerAuth::from_hash(1);
+        c.wire
+            .session
+            .cache_peer(PeerInfo::Channel {
+                id: CHANNEL,
+                auth: Some(hash),
+                kind: Some(grammers_session::types::ChannelKind::Megagroup),
+            })
+            .await
+            .unwrap();
+        c.boxes.try_set_channel_state(CHANNEL, 100);
+        let (mut dialogs, _) = chats::dialogs(&c.wire, false, Cursor::Start, &mut c.boxes)
+            .await
+            .unwrap();
+        let start = std::time::SystemTime::UNIX_EPOCH;
+        c.unread_marks
+            .watch(&mut dialogs, crate::mute::Stamp::uncertain(start));
+        let hint = t::UpdateChannelTooLong {
+            channel_id: CHANNEL,
+            pts: Some(103),
+        };
+        let mut page = common_page(
+            false,
+            vec![text(62).into(), text(63).into()],
+            vec![mark(100_001), mark(100_002), hint.into()],
+        );
+        let e::updates::Difference::Difference(d) = &mut page else {
+            panic!()
+        };
+        let e::updates::State::State(last) = &mut d.state;
+        (last.date, last.seq) = (60, 4);
+        let script: Script = Box::new(move |bytes| {
+            let from_before = f::updates::GetDifference {
+                pts: 10,
+                pts_limit: None,
+                pts_total_limit: None,
+                date: 6,
+                qts: 0,
+                qts_limit: None,
+            };
+            assert_eq!(bytes, from_before.to_bytes());
+            Ok(page.to_bytes())
+        });
+        let (tx, updates) = mpsc::channel(ROOM);
+        c.wire = Wire::fixture_with(c.wire.session.clone(), script, updates);
+        let mut before = 1;
+        tx.try_send(short(6, e::Update::Config)).unwrap();
+        if lost_connection {
+            tx.try_send(UpdatesLike::ConnectionClosed).unwrap();
+        } else {
+            while tx.try_send(short(6, e::Update::Config)).is_ok() {
+                before += 1;
+            }
+            // The first mark is lost, a message and the last one of the channel.
+        }
+        for _ in 0..=before {
+            let update = c.wire.next().await.unwrap();
+            c.process(Input::Update(Box::new(update))).await.unwrap();
+        }
+        assert!(c.boxes.get_difference().is_some());
+        assert!(events.try_recv().is_err());
+
+        // All these are newer than the gap.
+        let row = e::Updates::Combined(t::UpdatesCombined {
+            updates: vec![new(63, 15), mark(100_002)],
+            users: vec![],
+            chats: vec![],
+            date: 40,
+            seq_start: 4,
+            seq: 4,
+        });
+        for later in [UpdatesLike::Updates(row), short_message(63, 15, 50)] {
+            c.process(Input::Update(Box::new(later))).await.unwrap();
+        }
+        c.process(Input::Update(Box::new(short(55, e::Update::Config))))
+            .await
+            .unwrap();
+        let mut seen = vec![];
+        let mut take = |events: &mut mpsc::Receiver<Event>| {
+            while let Ok(event) = events.try_recv() {
+                seen.push(match event {
+                    Event::Message(m) => i64::from(m.id.0),
+                    // A difference only says that the mark has changed.
+                    Event::DialogUnreadMark { peer, marked } => match marked {
+                        Some(true) => peer.0,
+                        _ => -peer.0,
+                    },
+                    _ => panic!(),
+                });
+            }
+        };
+        take(&mut events);
+        c.recover().await.unwrap();
+        take(&mut events);
+        // The mark of the later packet does not wait. The lost one is found.
+        assert_eq!(seen, [100_002, -100_001, -100_002, 62, 63]);
+        let asked = c.boxes.get_channel_difference().unwrap();
+        assert_eq!(asked.pts, 100, "from the last known place of the channel");
+        assert!(c.boxes.get_difference().is_none());
+        let now = c.boxes.session_state();
+        assert_eq!((now.pts, now.date, now.seq), (15, 60, 4));
+    }
 }
