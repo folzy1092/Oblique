@@ -1327,6 +1327,7 @@ impl App {
                     ..
                 } if self.model.offline_fixture && ticket.strong_count() > 0 => {
                     let answer = tg::Event::GlobalSearch {
+                        redactions: Default::default(),
                         request,
                         rows: self.model.stand_found(query),
                         end: tg::GlobalSearchEnd::Complete,

@@ -71,6 +71,7 @@ fn page(lab: &mut Lab, rows: Vec<FoundMessage>, end: End, hidden: bool, count: O
     let request = waits(lab).expect("a request");
     let scope = lab.app.model.scope;
     let answer = tg::Event::GlobalSearch {
+        redactions: Default::default(),
         request,
         rows,
         end,
@@ -515,6 +516,47 @@ fn the_panel_says_whether_the_results_are_everything() {
     lab.click("Ещё сообщения");
     answer(&mut lab, vec![], End::Complete);
     assert!(says(&mut lab, hidden));
+}
+
+#[test]
+fn the_next_page_can_withdraw_a_rendered_and_keyboard_selected_hit() {
+    for invalidated in [false, true] {
+        let (_dir, mut lab) = fixture();
+        ask(&mut lab, "чай");
+        answer(
+            &mut lab,
+            vec![found(1, 3, "первый чай"), found(2, 7, "второй чай")],
+            more(),
+        );
+        assert!(says(&mut lab, "первый чай"));
+        plain(&mut lab, Key::ArrowDown);
+        let hit = (CHAT, MessageId(3));
+        assert_eq!(lab.app.model.global_search.chosen, Some(hit));
+        lab.click("Ещё сообщения");
+        let request = waits(&lab).unwrap();
+        let scope = lab.app.model.scope;
+        lab.app.model.ingest(
+            scope,
+            tg::Event::GlobalSearch {
+                request,
+                rows: vec![],
+                end: if invalidated {
+                    End::Invalidated
+                } else {
+                    End::Complete
+                },
+                redactions: tg::SearchRedactions {
+                    messages: vec![hit],
+                    peers: vec![],
+                },
+                hidden: true,
+                count: None,
+            },
+        );
+        assert!(!says(&mut lab, "первый чай"));
+        assert_eq!(says(&mut lab, "второй чай"), !invalidated);
+        assert!(lab.app.model.global_search.chosen.is_none() && waits(&lab).is_none());
+    }
 }
 
 /// Tab does not get to the button behind fifty rows.

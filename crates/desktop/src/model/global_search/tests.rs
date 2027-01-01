@@ -74,6 +74,7 @@ fn search(m: &mut Model, query: &str) -> u64 {
 
 fn answer(m: &mut Model, request: u64, rows: Vec<FoundMessage>, end: GlobalSearchEnd) {
     let answer = Event::GlobalSearch {
+        redactions: Default::default(),
         request,
         rows,
         end,
@@ -115,6 +116,96 @@ fn ten_chats_of_which_one_is_loaded_give_ten_rows() {
     let row = &m.global_search.rows[9];
     assert_eq!((&*row.title, &*row.line), ("Чат 1000", "зелёный чай"));
     assert!(matches!(m.global_search.stage, Stage::Complete));
+}
+
+/// A malformed hit can be a deletion of any displayed result. It cannot
+/// identify a channel by the message ID alone.
+#[test]
+fn nameless_page_withdraws_only_the_active_query_and_pending_open() {
+    let mut m = model();
+    let request = search(&mut m, "чай");
+    let rows = vec![found(1, 40), found(CHANNEL, 40)];
+    answer(
+        &mut m,
+        request,
+        rows,
+        GlobalSearchEnd::More(next(CHANNEL, 40)),
+    );
+    let key = (PeerId(CHANNEL), MessageId(40));
+    m.open_found(key);
+    assert_eq!(m.global_search.opening, Some(key));
+    let history = m.timelines[&PeerId(1)].rows.len();
+    m.search_on();
+    let later = asked(&mut m).0;
+    answer(&mut m, request, vec![], GlobalSearchEnd::Invalidated);
+    assert_eq!(keys(&m), [(1, 40), (CHANNEL, 40)], "late page is inert");
+    answer(&mut m, later, vec![], GlobalSearchEnd::Invalidated);
+    assert!(matches!(m.global_search.stage, Stage::Outdated));
+    assert!(m.global_search.rows.is_empty() && m.global_search.ends.is_empty());
+    assert_eq!(
+        (
+            m.global_search.chosen,
+            m.global_search.opening,
+            m.global_search.count
+        ),
+        (None, None, None)
+    );
+    assert_eq!(m.auth, Auth::Authorized);
+    assert_eq!(m.timelines[&PeerId(1)].rows.len(), history);
+    assert_eq!(*m.global_search.query, "чай");
+    m.search_on();
+    assert!(m.commands.is_empty(), "no read, retry, or continuation");
+}
+
+/// Restricted, deleted and revoked IDs beat older rows, siblings and future
+/// stale pages, but an identical message number in another channel stays.
+#[test]
+fn stricter_continuation_removes_earlier_selection_without_crossing_namespaces() {
+    let mut m = model();
+    let req = search(&mut m, "чай");
+    let other = CHANNEL - 1;
+    let key = (PeerId(CHANNEL), MessageId(7));
+    let old = vec![found(CHANNEL, 7), found(other, 7), found(1, 40)];
+    answer(&mut m, req, old, GlobalSearchEnd::More(next(other, 7)));
+    m.open_found(key);
+    m.search_on();
+    let req = asked(&mut m).0;
+    m.ingest(
+        SCOPE,
+        Event::GlobalSearch {
+            request: req,
+            rows: vec![found(CHANNEL, 7), found(1, 41)],
+            redactions: SearchRedactions {
+                messages: vec![key],
+                peers: vec![PeerId(1)],
+            },
+            end: GlobalSearchEnd::More(next(other, 6)),
+            hidden: true,
+            count: None,
+        },
+    );
+    assert_eq!(keys(&m), [(other, 7)]);
+    assert_eq!(
+        (m.global_search.chosen, m.global_search.opening),
+        (None, None)
+    );
+    m.search_on();
+    let req = asked(&mut m).0;
+    answer(
+        &mut m,
+        req,
+        vec![found(CHANNEL, 7), found(1, 40), found(other, 6)],
+        GlobalSearchEnd::Complete,
+    );
+    assert_eq!(keys(&m), [(other, 7), (other, 6)]);
+    let fresh = search(&mut m, "новое");
+    answer(
+        &mut m,
+        fresh,
+        vec![found(CHANNEL, 7)],
+        GlobalSearchEnd::Complete,
+    );
+    assert_eq!(keys(&m), [(CHANNEL, 7)], "not a global deletion");
 }
 
 #[test]

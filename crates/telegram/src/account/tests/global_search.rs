@@ -267,7 +267,7 @@ async fn rows_keep_their_marks_and_those_which_nobody_may_find_are_left_out() {
         at(me(), 16, |m| (m.out, m.from_scheduled) = (true, true)),
         t::MessageEmpty {
             id: 15,
-            peer_id: None,
+            peer_id: Some(me().into()),
         }
         .into(),
         // The account has left this group, and nobody describes that person.
@@ -362,6 +362,16 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         until_date: None,
     };
     let gone_channel = vec![gone_channel.into()];
+    let once = t::MessageMediaPhoto {
+        spoiler: false,
+        live_photo: false,
+        photo: None,
+        ttl_seconds: Some(5),
+        video: None,
+    };
+    let channels = || vec![channel(71, |_| ()), channel(72, |_| ())];
+    let strict =
+        |id, change: fn(&mut t::Message)| at(t::PeerChannel { channel_id: 71 }, id, change);
     let pages = vec![
         // Nobody describes the last chat, so nothing can address it.
         Ok(page(vec![private(5, 10), private(777, 9)], Some(7), vec![])),
@@ -406,6 +416,30 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
         // There are no words in the query.
         Err(Failure::Input),
         Ok(own(110, None)),
+        Ok(page(
+            vec![posted(71, 7), posted(72, 7), posted(71, 8), posted(71, 9)],
+            Some(21),
+            channels(),
+        )),
+        Ok(page(
+            vec![
+                posted(71, 7),
+                at(t::PeerChannel { channel_id: 71 }, 7, |m| {
+                    m.media = Some(once.into())
+                }),
+                strict(8, |m| m.restriction_reason = Some(Vec::new())),
+                t::MessageEmpty {
+                    id: 9,
+                    peer_id: Some(t::PeerChannel { channel_id: 71 }.into()),
+                }
+                .into(),
+                posted(71, 8),
+                posted(71, 9),
+                posted(72, 7),
+            ],
+            None,
+            channels(),
+        )),
     ];
     let (tx, commands) = mpsc::channel(8);
     let run = a.run_with_transport(commands, move |session, _, _| {
@@ -438,7 +472,7 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             assert!(matches!(events.recv().await, Some(Event::Auth(actual)) if actual == auth));
         }
         let mut request = 0;
-        let mut answer = async |after| {
+        let mut answer = async |after, check_strict: bool| {
             request += 1;
             let lease = Arc::new(());
             let dispatch = Dispatch {
@@ -450,7 +484,27 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             loop {
                 match events.recv().await.expect("the worker runs") {
                     Event::Auth(_) => panic!("a page has ended the connection"),
-                    Event::GlobalSearch { rows, end, .. } => break Ok((ids(&rows), end)),
+                    Event::GlobalSearch {
+                        rows,
+                        end,
+                        redactions,
+                        ..
+                    } => {
+                        if check_strict {
+                            let mut removed = redactions
+                                .messages
+                                .into_iter()
+                                .map(|(p, id)| (p.0, id.0))
+                                .collect::<Vec<_>>();
+                            removed.sort_unstable();
+                            removed.dedup();
+                            assert_eq!(removed, [7, 8, 9].map(|id| (number(71).0, id)));
+                            assert!(redactions.peers.is_empty());
+                            assert_eq!(rows.len(), 1);
+                            assert_eq!(rows[0].message.peer, number(72));
+                        }
+                        break Ok((ids(&rows), end));
+                    }
                     Event::GlobalSearchFailed { error, .. } => break Err(error),
                     _ => (),
                 }
@@ -460,24 +514,29 @@ async fn global_pagination_failures_do_not_disconnect_the_account() {
             (10, Ok((vec![], End::Partial))),
             (20, Ok((vec![20], End::Partial))),
             (30, Ok((vec![], End::Partial))),
-            (40, Ok((vec![], End::Complete))),
+            (40, Ok((vec![], End::Invalidated))),
             (50, Err(Failure::Unsupported)),
             (60, Ok((vec![], End::Partial))),
             (70, Err(Failure::Slow)),
             (80, Err(Failure::Unsupported)),
             (90, Ok((vec![91], End::Complete))),
             (100, Ok((vec![], End::Partial))),
-            (101, Err(Failure::Unsupported)),
+            (101, Ok((vec![], End::Invalidated))),
         ] {
-            let Ok((rows, End::More(next))) = answer(None).await else {
+            let Ok((rows, End::More(next))) = answer(None, false).await else {
                 panic!("another page follows")
             };
             assert_eq!(rows, [first]);
-            assert_eq!(answer(Some(next)).await, second);
+            assert_eq!(answer(Some(next), false).await, second);
         }
-        assert_eq!(answer(None).await, Err(Failure::Denied));
-        assert_eq!(answer(None).await, Ok((vec![], End::Complete)));
-        assert_eq!(answer(None).await, Ok((vec![110], End::Complete)));
+        assert_eq!(answer(None, false).await, Err(Failure::Denied));
+        assert_eq!(answer(None, false).await, Ok((vec![], End::Complete)));
+        assert_eq!(answer(None, false).await, Ok((vec![110], End::Complete)));
+        let Ok((rows, End::More(next))) = answer(None, false).await else {
+            panic!("no first page")
+        };
+        assert_eq!(rows, [7, 7, 8, 9]);
+        assert_eq!(answer(Some(next), true).await, Ok((vec![7], End::Complete)));
     };
     tokio::select! {
         biased;

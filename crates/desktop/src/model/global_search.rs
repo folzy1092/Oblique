@@ -5,9 +5,9 @@
 use super::{Command, Event, Find, Message, MessageId, Model, PeerId, content::sooner};
 use oblique_telegram::{
     Auth, Failure, FoundMessage, GLOBAL_QUERY, GlobalSearchCursor as Cursor, GlobalSearchEnd, Head,
-    Kind, Who,
+    Kind, SearchRedactions, Who,
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -65,6 +65,9 @@ pub(crate) struct Search {
     /// Where the pages have ended. A place which comes again leads in a circle.
     ends: Vec<Cursor>,
     pub(crate) rows: Vec<Row>,
+    // Scoped to the submitted query; at most MAX_PAGES bounded reply pages.
+    removed: HashSet<Key>,
+    revoked: HashSet<PeerId>,
     /// Telegram has found more than what stands here.
     pub(crate) hidden: bool,
     /// How many messages there are, as Telegram has said it with the last page.
@@ -120,7 +123,7 @@ fn line(message: &Message, query: &str) -> String {
 
 /// These never stand among the results.
 fn closed(message: &Message) -> bool {
-    matches!(message.extra.kind, Kind::Once { .. })
+    matches!(message.extra.kind, Kind::Once { .. } | Kind::Unavailable)
 }
 
 impl Search {
@@ -232,7 +235,7 @@ impl Search {
     fn put(&mut self, title: Option<String>, message: &Message) {
         let key = (message.peer, message.id);
         let place = self.rows.iter().position(|row| row.key == key);
-        if closed(message) {
+        if self.removed.contains(&key) || self.revoked.contains(&key.0) || closed(message) {
             self.remove(|row| row == key);
         } else if let Some(place) = place {
             let row = &mut self.rows[place];
@@ -362,6 +365,7 @@ impl Model {
         &mut self,
         request: u64,
         found: Vec<FoundMessage>,
+        redactions: SearchRedactions,
         end: GlobalSearchEnd,
         hidden: bool,
         count: Option<usize>,
@@ -370,6 +374,20 @@ impl Model {
         if !matches!(search.stage, Stage::Waits { request: own, .. } if own == request) {
             return;
         }
+        if end == GlobalSearchEnd::Invalidated {
+            search.remove(|_| true);
+            search.ends.clear();
+            search.count = None;
+            search.hidden = true;
+            search.stage = Stage::Outdated;
+            return;
+        }
+        // Apply negatives atomically before projecting any sibling (or newer
+        // page) into the list. Never invalidate a different active request.
+        search
+            .remove(|key| redactions.peers.contains(&key.0) || redactions.messages.contains(&key));
+        search.removed.extend(redactions.messages);
+        search.revoked.extend(redactions.peers);
         for FoundMessage { title, message } in found {
             search.put(Some(title), &message);
         }

@@ -2244,12 +2244,13 @@ impl Model {
                 error,
             } => self.find_failed(peer, request, error),
             Event::GlobalSearch {
+                redactions,
                 request,
                 rows,
                 end,
                 hidden,
                 count,
-            } => self.found_everywhere(request, rows, end, hidden, count),
+            } => self.found_everywhere(request, rows, redactions, end, hidden, count),
             Event::GlobalSearchFailed { request, error } => {
                 self.everywhere_failed(request, error);
             }

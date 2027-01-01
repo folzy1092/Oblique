@@ -4,7 +4,8 @@
 //! page is asked for by a person, and the window sends back where the last one
 //! ended, so nothing about a search is kept here.
 use crate::{
-    Failure, FoundMessage, GlobalSearchCursor, GlobalSearchEnd, Kind, MessageId,
+    Failure, FoundMessage, GlobalSearchCursor, GlobalSearchEnd, Kind, MessageId, PeerId,
+    SearchRedactions,
     authors::Names,
     chats::{self, PrivateRestrictions},
     wire::Wire,
@@ -17,6 +18,7 @@ const PAGE: usize = 50;
 
 pub(crate) struct Page {
     pub rows: Vec<FoundMessage>,
+    pub redactions: SearchRedactions,
     pub end: GlobalSearchEnd,
     /// Telegram has found more than these rows.
     pub hidden: bool,
@@ -25,16 +27,22 @@ pub(crate) struct Page {
 }
 
 impl Page {
-    /// Nothing can address the last chat any more. The rows before it are good,
-    /// only the way to the next ones is lost.
+    /// Terminal partial page without a new positional boundary.
     pub(crate) fn cut() -> Self {
         Self {
             rows: Vec::new(),
+            redactions: SearchRedactions::default(),
             end: GlobalSearchEnd::Partial,
             hidden: false,
             count: None,
             chats: Vec::new(),
         }
+    }
+    pub(crate) fn revoked(peer: PeerId) -> Self {
+        let mut page = Self::cut();
+        page.redactions.peers.push(peer);
+        page.hidden = true;
+        page
     }
 }
 
@@ -54,7 +62,7 @@ pub(crate) async fn page(
         Some(after) => match chats::resolve(wire, after.peer).await {
             Ok(peer) => peer.into(),
             Err(Failure::UnknownPeer | Failure::Denied | Failure::Changed) => {
-                return Ok(Page::cut());
+                return Ok(Page::revoked(after.peer));
             }
             Err(error) => return Err(error),
         },
@@ -89,33 +97,70 @@ pub(crate) async fn page(
             return Ok(Page { end, ..Page::cut() });
         }
         // The words were good for the page before, so this is about its end.
-        Err(Failure::Denied) if after.is_some() => return Ok(Page::cut()),
+        Err(Failure::Denied) => {
+            return after.map_or(Err(Failure::Denied), |after| Ok(Page::revoked(after.peer)));
+        }
         Err(error) => return Err(error),
     };
     if messages.len() > PAGE {
         return Err(Failure::Unsupported);
     }
     chats::cache(wire, &users, &chats).await.map_err(apart)?;
+    // Validate identities before projection drops MessageEmpty. If a row
+    // cannot be addressed, even a previously shown result may be stale.
+    let mut redactions = SearchRedactions::default();
+    for raw in &messages {
+        let (peer, id) = chats::row_key(raw);
+        let Some(peer) = peer
+            .and_then(|peer| chats::peer_id(peer).ok())
+            .filter(|_| id > 0)
+        else {
+            return Ok(Page {
+                end: GlobalSearchEnd::Invalidated,
+                hidden: true,
+                ..Page::cut()
+            });
+        };
+        if matches!(raw, e::Message::Empty(_)) {
+            redactions.messages.push((peer, MessageId(id)));
+        }
+    }
     wire.keep_statuses(&users);
     names.learn(&users, &chats);
     let end = end(&messages, rate, after);
     let all = messages.len();
     let titles = chats::names(users, chats.clone());
     let rows = chats::rows(messages, names, known, owner).map_err(apart)?;
-    let rows = rows.into_iter().filter_map(|message| {
-        let chat = titles.get(&message.peer)?;
-        let group = chat.group.as_deref();
-        let lost = group.is_some_and(|group| group.lost(message.peer));
-        let once = matches!(message.extra.kind, Kind::Once { .. });
-        (!lost && !once).then(|| FoundMessage {
-            title: chat.title.clone(),
-            message,
-        })
+    let mut found = Vec::with_capacity(rows.len());
+    for message in rows {
+        let key = (message.peer, message.id);
+        let chat = titles.get(&message.peer);
+        if chat.is_some_and(|chat| chat.group.as_deref().is_some_and(|g| g.lost(message.peer))) {
+            if !redactions.peers.contains(&message.peer) {
+                redactions.peers.push(message.peer);
+            }
+        } else if let Some(chat) = chat
+            && !matches!(message.extra.kind, Kind::Once { .. } | Kind::Unavailable)
+        {
+            found.push(FoundMessage {
+                title: chat.title.clone(),
+                message,
+            });
+        } else {
+            redactions.messages.push(key);
+        }
+    }
+    // A later restrictive copy wins regardless of order, before any text is emitted.
+    found.retain(|row| {
+        !redactions
+            .messages
+            .contains(&(row.message.peer, row.message.id))
+            && !redactions.peers.contains(&row.message.peer)
     });
-    let rows: Vec<_> = rows.collect();
     Ok(Page {
-        hidden: rows.len() < all,
-        rows,
+        hidden: found.len() < all,
+        rows: found,
+        redactions,
         end,
         count,
         chats,

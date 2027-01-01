@@ -553,10 +553,21 @@ pub struct GlobalSearchCursor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobalSearchEnd {
+    /// An unaddressable hit may erase a result from any earlier page.
+    /// No rows or positional boundary from this search remain trustworthy.
+    Invalidated,
     More(GlobalSearchCursor),
     Complete,
     /// There may be more messages, but no way leads to them.
     Partial,
+}
+
+/// Negative evidence from this page, scoped to this one search. Message IDs
+/// alone are ambiguous across channels. A denied continuation revokes its peer.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct SearchRedactions {
+    pub messages: Vec<(PeerId, MessageId)>,
+    pub peers: Vec<PeerId>,
 }
 
 /// A message of that search. Its chat need not be in the list.
@@ -806,6 +817,7 @@ pub enum Event {
     GlobalSearch {
         request: u64,
         rows: Vec<FoundMessage>,
+        redactions: SearchRedactions,
         end: GlobalSearchEnd,
         /// Telegram has found more on this page than the rows show.
         hidden: bool,

@@ -24,8 +24,8 @@ impl Connected<'_> {
         let last = after.map(|after| after.peer);
         let last = last.filter(|last| last.0 < -1_000_000_000_000);
         let lost = |last| self.groups.get(last).is_some_and(|group| group.lost(last));
-        let page = if last.is_some_and(lost) {
-            Ok(global_search::Page::cut())
+        let page = if let Some(peer) = last.filter(|peer| lost(*peer)) {
+            Ok(global_search::Page::revoked(peer))
         } else {
             let names = &mut self.targets.names;
             let known = &self.restrictions;
@@ -56,13 +56,23 @@ impl Connected<'_> {
         // Telegram can still find what is in a chat the account has lost.
         let all = page.rows.len();
         let (groups, chats) = (&self.groups, &page.chats);
-        page.rows
-            .retain(|row| !groups.closed(row.message.peer, chats));
+        page.rows.retain(|row| {
+            let peer = row.message.peer;
+            if groups.closed(peer, chats) {
+                if !page.redactions.peers.contains(&peer) {
+                    page.redactions.peers.push(peer);
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.account
             .emit(Event::GlobalSearch {
                 request,
                 hidden: page.hidden || page.rows.len() < all,
                 rows: page.rows,
+                redactions: page.redactions,
                 end: page.end,
                 count: page.count,
             })
