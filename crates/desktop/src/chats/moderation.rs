@@ -146,6 +146,71 @@ impl<V: Roster> Panel<V> {
         }
         None
     }
+    /// Revoke from immutable backend input before worker ingress, before
+    /// painting, and before dispatch. An earlier widget may have consumed the
+    /// mutable Escape/focus events. The root viewport is the only owner of
+    /// the moderation action.
+    pub(crate) fn sync_input(
+        ctx: &egui::Context,
+        panel: &mut Option<Self>,
+        current: Option<Target>,
+    ) -> (bool, Option<Notice>) {
+        let focused_root = ctx.input(|i| {
+            let raw = &i.raw;
+            raw.viewport_id == egui::ViewportId::ROOT
+                && raw.focused
+                && i.focused
+                && raw.viewports.get(&egui::ViewportId::ROOT).is_some_and(|v| {
+                    v.focused != Some(false)
+                        && v.visible() != Some(false)
+                        && v.minimized != Some(true)
+                        && !v.close_requested()
+                })
+                && !raw.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::WindowFocused(false)
+                            | egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                ..
+                            }
+                    )
+                })
+        });
+        if !focused_root {
+            return (false, panel.take().and_then(Self::close));
+        }
+        let notice = Self::revoke(panel, current);
+        (panel.is_some(), notice)
+    }
+    /// The caller invokes this again immediately before dispatching a queued
+    /// action, using the current drawn target rather than its old snapshot.
+    pub(crate) fn admit_action(
+        ctx: &egui::Context,
+        panel: &mut Option<Self>,
+        current: Option<Target>,
+        action: &Action<V>,
+    ) -> (bool, Option<Notice>) {
+        let (active, notice) = Self::sync_input(ctx, panel, current);
+        let admitted = active
+            && panel.as_ref().is_some_and(|p| match (action, &p.state) {
+                (
+                    Action::Open {
+                        request, target, ..
+                    },
+                    State::Loading { request: own, .. },
+                )
+                | (
+                    Action::Remove {
+                        request, target, ..
+                    },
+                    State::Removing { request: own, .. },
+                ) => *target == p.target && request == own,
+                _ => false,
+            });
+        (admitted, notice)
+    }
     pub(crate) fn close(self) -> Option<Notice> {
         matches!(self.state, State::Removing { .. }).then_some(Notice::Unknown)
     }
@@ -288,27 +353,19 @@ pub(crate) fn show<V: Roster>(
     current: Option<Target>,
     next_request: impl FnOnce() -> u64,
 ) -> (Option<Action<V>>, Option<Notice>) {
-    if let Some(notice) = Panel::revoke(panel, current) {
-        return (None, Some(notice));
+    let (active, notice) = Panel::sync_input(ctx, panel, current);
+    if !active {
+        return (None, notice);
     }
     let Some(p) = panel.as_mut() else {
-        return (None, None);
+        return (None, notice);
     };
-    let (active, neutral, escape, repeated) = ctx.input(|i| {
+    let (neutral, repeated) = ctx.input(|i| {
         (
-            i.focused
-                && i.viewport().visible() != Some(false)
-                && i.viewport().focused != Some(false)
-                && i.viewport().minimized != Some(true)
-                && !i.viewport().close_requested()
-                && !i
-                    .events
-                    .iter()
-                    .any(|e| matches!(e, egui::Event::WindowFocused(false))),
             !i.pointer.any_down()
                 && !i.key_down(egui::Key::Enter)
                 && !i.key_down(egui::Key::Space)
-                && !i.events.iter().any(|e| {
+                && !i.raw.events.iter().any(|e| {
                     matches!(
                         e,
                         egui::Event::PointerButton { .. }
@@ -318,8 +375,7 @@ pub(crate) fn show<V: Roster>(
                             }
                     )
                 }),
-            i.key_pressed(egui::Key::Escape),
-            i.events.iter().any(|e| {
+            i.raw.events.iter().any(|e| {
                 matches!(
                     e,
                     egui::Event::Key {
@@ -332,9 +388,6 @@ pub(crate) fn show<V: Roster>(
             }),
         )
     });
-    if !active || escape {
-        return (None, panel.take().and_then(Panel::close));
-    }
     let mut click = Click::None;
     let dialog = egui::Modal::new(egui::Id::unique((
         "moderation",
@@ -451,7 +504,11 @@ pub(crate) fn show<V: Roster>(
         Click::Refresh => p.refresh(current, next_request()),
         _ => None,
     };
-    (action, None)
+    if let Some(action) = action {
+        let (admitted, notice) = Panel::admit_action(ctx, panel, current, &action);
+        return (admitted.then_some(action), notice);
+    }
+    (None, None)
 }
 
 #[cfg(test)]
@@ -733,5 +790,112 @@ mod tests {
             output.textures_delta.clear();
             assert!(panel.is_none());
         }
+    }
+    #[test]
+    fn raw_consumed_cancellation_revokes_before_ingress_and_queued_dispatch() {
+        use egui::{Event, Key, Modifiers, RawInput, ViewportId, ViewportInfo};
+        for mode in 0..7 {
+            let ctx = egui::Context::default();
+            let t = target();
+            let mut p = ready();
+            p.ask(Some(t), 1);
+            let State::Asking { armed, .. } = &mut p.state else {
+                panic!()
+            };
+            *armed = true;
+            let act = p.confirm(Some(t), 2).unwrap();
+            let mut panel = Some(p);
+            let mut raw = RawInput {
+                focused: true,
+                ..Default::default()
+            };
+            match mode {
+                0 => raw.events.push(Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }),
+                1 => raw
+                    .events
+                    .extend([Event::WindowFocused(false), Event::WindowFocused(true)]),
+                2 => {
+                    let other = ViewportId::from_hash_of("secondary");
+                    raw.viewport_id = other;
+                    raw.viewports.insert(
+                        other,
+                        ViewportInfo {
+                            focused: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                }
+                3 => raw.viewports.get_mut(&ViewportId::ROOT).unwrap().focused = Some(false),
+                4 => raw.viewports.get_mut(&ViewportId::ROOT).unwrap().minimized = Some(true),
+                5 => raw
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(egui::ViewportEvent::Close),
+                _ => raw.focused = false,
+            }
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.ctx().input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Escape);
+                    i.events.retain(|e| !matches!(e, Event::WindowFocused(_)));
+                });
+                assert_eq!(
+                    Panel::admit_action(ui.ctx(), &mut panel, Some(t), &act),
+                    (false, Some(Notice::Unknown)),
+                    "mode {mode}"
+                );
+                assert!(panel.is_none());
+                assert_eq!(
+                    Panel::sync_input(ui.ctx(), &mut panel, Some(t)),
+                    (false, None)
+                );
+                // No panel remains to receive a late roster or removal receipt.
+                assert!(panel.is_none());
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn queued_action_requires_exact_current_request_and_target() {
+        let t = target();
+        let ctx = egui::Context::default();
+        let (p, action) = Panel::<View>::begin(t, 12);
+        let mut panel = Some(p);
+        let (_, wrong) = Panel::<View>::begin(t, 13);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(
+                    Panel::admit_action(ui.ctx(), &mut panel, Some(t), &wrong),
+                    (false, None)
+                );
+                assert_eq!(
+                    Panel::admit_action(ui.ctx(), &mut panel, Some(t), &action),
+                    (true, None)
+                );
+                assert_eq!(
+                    Panel::admit_action(
+                        ui.ctx(),
+                        &mut panel,
+                        Some(Target { epoch: 2, ..t }),
+                        &action
+                    ),
+                    (false, None)
+                );
+                assert!(panel.is_none());
+            },
+        );
+        output.textures_delta.clear();
     }
 }
