@@ -60,6 +60,7 @@ impl Timeline {
             // Rebase the input on the row visible in the previous frame.
             self.anchor = self.visible_while_restoring;
             self.restore = self.anchor.is_some();
+            self.note_old_end();
         }
     }
 

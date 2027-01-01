@@ -185,10 +185,13 @@ impl Timeline {
         let Some((seen, newest)) = std::mem::take(&mut self.covered).end else {
             return;
         };
-        // Something above the newest row can have come too.
-        let missing = self.holes.after.contains(&seen);
-        let last = if missing { newest } else { seen };
-        let new = self.rows.partition_point(|row| row.id.0 <= last.0);
+        let paged = self.renewal.as_ref().is_some_and(|r| r.from.is_some());
+        let came = paged || self.rows.back().is_some_and(|row| row.id.0 > newest.0);
+        if !came && self.holes.after.contains(&seen) {
+            // What stands below the open hole has been on the screen before.
+            return;
+        }
+        let new = self.rows.partition_point(|row| row.id.0 <= seen.0);
         if let Some(id) = self.rows.get(new).map(|row| row.id) {
             self.begin_at_new(id);
             self.covered.left = true;
@@ -227,21 +230,33 @@ impl Timeline {
     /// The frame is over, and the text of its first row begins there. The view
     /// has stood at the old end before it, and has got another size.
     pub(crate) fn drew(&mut self, text: Option<f32>, old_end: bool, resized: bool) {
-        let first = self.anchor.zip(text);
-        self.drawn.text = first.map(|((id, _), text)| (id, text));
+        let first = self.anchor.zip(text).map(|((id, _), text)| (id, text));
+        let last = std::mem::replace(&mut self.drawn.text, first);
+        // The first row gets a name or a gap when the one above it goes.
+        let grown = match (last, first) {
+            (Some((old, from)), Some((new, to))) if old == new => (to - from).max(0.),
+            _ => 0.,
+        };
         // Rows which get lower, or go, pull the older ones down. The person can
-        // only have gone the other way.
-        let key = |place: Place| place.map(|(id, y)| (id.0, y));
-        let pulled = |place| self.at_bottom && key(self.anchor) <= key(place);
+        // only have gone the other way. Half a point comes from rounding.
+        let key = |place: Place, more| place.map(|(id, y)| (id.0, y + more));
+        let pulled = |place| self.at_bottom && key(self.anchor, 0.) <= key(place, grown + 0.5);
         if old_end && (resized || self.holes.end.is_some_and(|(_, place)| pulled(place))) {
             self.keep_old_end();
         }
-        if std::mem::take(&mut self.covered.left)
-            && self.at_bottom
+        if std::mem::take(&mut self.covered.left) {
+            // If all of it fits, this is the same end at another place.
+            self.note_old_end();
+        }
+    }
+
+    /// The view stands here from now on. Before the first page this is the old
+    /// end if the end is on the screen.
+    pub(super) fn note_old_end(&mut self) {
+        if self.at_bottom
             && let Some(renewal) = &self.renewal
             && renewal.from.is_none()
         {
-            // All of it fits, so this is the same end at another place.
             self.holes.end = Some((self.seen_to(renewal.kept), self.anchor));
         }
     }
